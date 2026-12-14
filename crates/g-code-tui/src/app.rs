@@ -276,17 +276,10 @@ impl AppState {
         }
     }
 
-    /// Toggles Secret Mode (stealth theme + disables writing chat history to disk).
+    /// Toggles Secret Mode (stealth theme + starts a fresh empty chat with zero disk persistence).
     pub fn toggle_secret_mode(&mut self) {
         self.secret_mode = !self.secret_mode;
-        if self.secret_mode {
-            self.active_session_id = None;
-            self.status_notice = "Secret Mode (no disk history)".into();
-            self.push_system("Secret Mode ON: stealth theme enabled; new messages are not saved to disk.");
-        } else {
-            self.status_notice = "Ready".into();
-            self.push_system("Secret Mode OFF: chat saving resumed for new turns.");
-        }
+        self.clear_chat();
     }
 
     /// Opens the Session Resume picker populated from `SessionStore`.
@@ -506,7 +499,7 @@ impl AppState {
             self.active_profile = name.to_string();
             self.active_model = model;
             self.status_notice = if self.secret_mode {
-                "Secret Mode".into()
+                "Secret Mode (no disk history)".into()
             } else if profile
                 .resolve_api_key_with_sources(name, &self.dotenv, &self.auth)
                 .is_ok()
@@ -517,7 +510,7 @@ impl AppState {
             };
         } else {
             self.status_notice = if self.secret_mode {
-                "Secret Mode".into()
+                "Secret Mode (no disk history)".into()
             } else {
                 "Ready".into()
             };
@@ -839,10 +832,11 @@ impl AppState {
             return Some(ClickAction::OpenModelPicker(profile));
         }
 
-        if self
-            .hitboxes
-            .secret_badge
-            .is_some_and(|r| r.contains(pos))
+        if !self.is_streaming
+            && self
+                .hitboxes
+                .secret_badge
+                .is_some_and(|r| r.contains(pos))
         {
             self.toggle_secret_mode();
             return Some(ClickAction::Redraw);
@@ -1494,5 +1488,37 @@ mod tests {
         assert_eq!(resumed.active_model, "z-ai/glm-4.5-air:free");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entering_and_exiting_secret_mode_clears_chat_and_resets_session() {
+        let mut state = test_state();
+        state.composer.set("Normal question");
+        assert!(state.submit_input().is_some());
+        state.on_provider_event(ProviderEvent::TextDelta("Normal answer".into()));
+        state.on_provider_event(ProviderEvent::Done(StopReason::EndTurn));
+        state.apply_model_selection("openrouter", "z-ai/glm-4.5-air:free".into());
+        assert!(!state.entries.is_empty());
+        assert!(!state.history.is_empty());
+
+        state.toggle_secret_mode();
+        assert!(state.secret_mode);
+        assert!(state.entries.is_empty());
+        assert!(state.history.is_empty());
+        assert!(state.active_session_id.is_none());
+        assert_eq!(state.active_profile, "nvidia");
+        assert_eq!(state.status_notice, "Secret Mode (no disk history)");
+
+        state.composer.set("Secret question 🚀");
+        assert!(state.submit_input().is_some());
+        state.on_provider_event(ProviderEvent::TextDelta("Secret answer".into()));
+        state.on_provider_event(ProviderEvent::Done(StopReason::EndTurn));
+        assert!(!state.entries.is_empty());
+
+        state.toggle_secret_mode();
+        assert!(!state.secret_mode);
+        assert!(state.entries.is_empty());
+        assert!(state.history.is_empty());
+        assert_eq!(state.status_notice, "Ready");
     }
 }

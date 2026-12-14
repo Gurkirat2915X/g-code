@@ -379,19 +379,19 @@ fn render_command_palette(
 
 fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let prefix = "❯ ";
-    let prefix_len = prefix.chars().count();
+    let prefix_len = widgets::str_display_width(prefix);
     let btn_label = if state.is_streaming {
         " Cancel ■ "
     } else {
         " Send ↵ "
     };
-    let btn_w = btn_label.chars().count();
+    let btn_w = widgets::str_display_width(btn_label);
 
     let inner_w = area.width.saturating_sub(4).max(1) as usize;
     let avail_for_input = inner_w.saturating_sub(prefix_len + btn_w + 1).max(1);
 
-    let prefix_chars = state.composer.cursor.min(state.composer.len_chars());
-    let h_scroll = prefix_chars.saturating_sub(avail_for_input.saturating_sub(1));
+    let (h_scroll, clipped, clipped_cols, cursor_col_abs) =
+        state.composer.visible_window(avail_for_input);
 
     state.hitboxes.composer_text_area = Some(Rect::new(
         area.x + 2 + prefix_len as u16,
@@ -404,8 +404,6 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
     let btn_x = area.x + area.width.saturating_sub(2 + btn_w as u16);
     state.hitboxes.send_or_cancel_btn = Some(Rect::new(btn_x, area.y + 1, btn_w as u16, 1));
 
-    let visible_text: String = state.composer.text.chars().skip(h_scroll).collect();
-    let shown_len = visible_text.chars().count();
     let border_color = if state.is_streaming {
         theme.muted
     } else {
@@ -426,7 +424,7 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
         } else {
             "Ask anything or type / for commands..."
         };
-        let ph_len = placeholder.chars().count();
+        let ph_len = widgets::str_display_width(placeholder);
         let pad = inner_w
             .saturating_sub(prefix_len + ph_len + btn_w)
             .max(1);
@@ -437,10 +435,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
             Span::styled(btn_label, btn_style),
         ])
     } else {
-        let clipped: String = visible_text.chars().take(avail_for_input).collect();
-        let clipped_len = clipped.chars().count().min(shown_len);
         let pad = inner_w
-            .saturating_sub(prefix_len + clipped_len + btn_w)
+            .saturating_sub(prefix_len + clipped_cols + btn_w)
             .max(1);
         Line::from(vec![
             Span::styled(prefix, theme.title_bold(border_color)),
@@ -453,7 +449,7 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
     let block = widgets::rounded_panel(None, border_color, 1);
     frame.render_widget(Paragraph::new(line).block(block), area);
 
-    let cursor_col = prefix_len + (prefix_chars - h_scroll);
+    let cursor_col = prefix_len + cursor_col_abs.saturating_sub(h_scroll);
     let cursor_x = area.x + 2 + (cursor_col as u16).min(avail_for_input as u16 + prefix_len as u16);
     let cursor_y = area.y + 1;
     frame.set_cursor_position(Position::new(cursor_x, cursor_y));

@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "g-code-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "g-code-core",
  "g-code-tui",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "g-code-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "reqwest",
  "serde",
@@ -592,13 +592,14 @@ dependencies = [
 
 [[package]]
 name = "g-code-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "g-code-core",
  "pulldown-cmark",
  "ratatui",
  "tokio",
+ "unicode-width",
 ]
 
 [[package]]

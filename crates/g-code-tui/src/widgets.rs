@@ -6,6 +6,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Centralized color and typography tokens shared across all TUI views.
 #[derive(Debug, Clone, Copy)]
@@ -121,6 +122,16 @@ impl TextInput {
         self.cursor += 1;
     }
 
+    /// Inserts a multi-character UTF-8 string (e.g. emojis or pasted text) at the cursor.
+    pub fn insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let byte_idx = byte_index_for_char(&self.text, self.cursor);
+        self.text.insert_str(byte_idx, s);
+        self.cursor += s.chars().count();
+    }
+
     pub fn backspace(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -159,10 +170,60 @@ impl TextInput {
         self.cursor = self.len_chars();
     }
 
-    /// Sets cursor based on a horizontal click relative to the visible text start and `h_scroll`.
-    pub fn set_cursor_from_click(&mut self, area_x: u16, click_x: u16, h_scroll: usize) {
-        let rel = click_x.saturating_sub(area_x) as usize;
-        self.cursor = (h_scroll + rel).min(self.len_chars());
+    /// Sets cursor based on a horizontal click relative to visible text start and `h_scroll_cols`.
+    pub fn set_cursor_from_click(&mut self, area_x: u16, click_x: u16, h_scroll_cols: usize) {
+        let target_col = h_scroll_cols + click_x.saturating_sub(area_x) as usize;
+        let mut col = 0usize;
+        let mut idx = 0usize;
+        for ch in self.text.chars() {
+            let cw = char_display_width(ch);
+            if col >= target_col {
+                break;
+            }
+            col += cw;
+            idx += 1;
+        }
+        self.cursor = idx.min(self.len_chars());
+    }
+
+    /// Computes `(h_scroll_cols, visible_text, visible_cols, cursor_col)` fitted to `max_cols`.
+    pub fn visible_window(&self, max_cols: usize) -> (usize, String, usize, usize) {
+        let max_cols = max_cols.max(1);
+        let cursor_idx = self.cursor.min(self.len_chars());
+        let cursor_col: usize = self
+            .text
+            .chars()
+            .take(cursor_idx)
+            .map(char_display_width)
+            .sum();
+
+        let target_scroll = cursor_col.saturating_sub(max_cols.saturating_sub(1));
+        let mut skipped_cols = 0usize;
+        let mut start_byte = self.text.len();
+        for (bidx, ch) in self.text.char_indices() {
+            if skipped_cols >= target_scroll {
+                start_byte = bidx;
+                break;
+            }
+            skipped_cols += char_display_width(ch);
+        }
+        if target_scroll == 0 {
+            start_byte = 0;
+            skipped_cols = 0;
+        }
+
+        let mut visible = String::new();
+        let mut visible_cols = 0usize;
+        for ch in self.text[start_byte..].chars() {
+            let cw = char_display_width(ch);
+            if visible_cols > 0 && visible_cols + cw > max_cols {
+                break;
+            }
+            visible.push(ch);
+            visible_cols += cw;
+        }
+
+        (skipped_cols, visible, visible_cols, cursor_col)
     }
 
     /// Handles common single-line editing keys; returns `true` if text was modified.
@@ -200,6 +261,16 @@ fn byte_index_for_char(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(byte_idx, _)| byte_idx)
         .unwrap_or(s.len())
+}
+
+/// Terminal display width of a single Unicode scalar value.
+pub fn char_display_width(ch: char) -> usize {
+    ch.width().unwrap_or(0)
+}
+
+/// Terminal display width of a UTF-8 string (accounts for 2-column emojis).
+pub fn str_display_width(s: &str) -> usize {
+    s.width()
 }
 
 /// Creates a rounded `Block` with optional styled title and horizontal padding.
@@ -387,6 +458,17 @@ mod tests {
 
         input.set_cursor_from_click(5, 7, 0);
         assert_eq!(input.cursor, 2);
+
+        // Wide emoji occupies 2 terminal columns cleanly.
+        input.clear();
+        input.insert_str("hi 🚀!");
+        assert_eq!(input.text, "hi 🚀!");
+        let (_, vis, cols, cur_col) = input.visible_window(20);
+        assert_eq!(vis, "hi 🚀!");
+        assert_eq!(cols, 6);
+        assert_eq!(cur_col, 6);
+        input.set_cursor_from_click(0, 5, 0);
+        assert_eq!(input.cursor, 4);
     }
 
     #[test]

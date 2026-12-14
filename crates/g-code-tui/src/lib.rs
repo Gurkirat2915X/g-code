@@ -15,8 +15,8 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -48,7 +48,12 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = stdout.flush();
         let _ = disable_raw_mode();
     }
@@ -64,7 +69,12 @@ pub async fn run_tui(
 ) -> Result<(), Box<dyn std::error::Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     stdout.flush()?;
     let _guard = TerminalGuard;
 
@@ -104,7 +114,7 @@ pub async fn run_tui(
 
     let (term_tx, mut term_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        while let Ok(ev) = crossterm::event::read() {
+        while let Ok(ev) = read_next_terminal_event() {
             if term_tx.send(ev).is_err() {
                 break;
             }
@@ -358,6 +368,10 @@ async fn handle_terminal_event(
             }
             _ => (false, false),
         },
+        Event::Paste(text) => {
+            let changed = handle_paste_text(&text, state);
+            (false, changed)
+        }
         Event::Resize(_, _) => (false, true),
         _ => (false, false),
     }
@@ -1079,4 +1093,298 @@ fn ensure_catalog_loaded(
         let result = provider.list_models().await.map_err(|e| e.to_string());
         let _ = tx.send((name_owned, result));
     });
+}
+
+fn handle_paste_text(raw: &str, state: &mut AppState) -> bool {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    if clean.is_empty() || state.help.open {
+        return false;
+    }
+
+    if state.setup.open {
+        match &mut state.setup.mode {
+            SetupMode::EditingKey { input, .. } => {
+                input.insert_str(&clean);
+                return true;
+            }
+            SetupMode::AddingCustom {
+                field,
+                name,
+                base_url,
+                default_model,
+                api_key,
+            } => {
+                let target = match field {
+                    crate::setup::CustomField::Name => name,
+                    crate::setup::CustomField::BaseUrl => base_url,
+                    crate::setup::CustomField::DefaultModel => default_model,
+                    crate::setup::CustomField::ApiKey => api_key,
+                };
+                target.insert_str(&clean);
+                return true;
+            }
+            SetupMode::Browse => return false,
+        }
+    }
+
+    if state.sessions_picker.open {
+        state.sessions_picker.search.insert_str(&clean);
+        state.sessions_picker.selected_idx = 0;
+        return true;
+    }
+
+    if state.picker.open {
+        match state.picker.focus {
+            PickerFocus::Providers => state.picker.provider_search.insert_str(&clean),
+            PickerFocus::Models => state.picker.search.insert_str(&clean),
+        }
+        state.picker.selected_idx = 0;
+        return true;
+    }
+
+    if !state.is_streaming {
+        state.composer.insert_str(&clean);
+        return true;
+    }
+    false
+}
+
+fn read_next_terminal_event() -> io::Result<Event> {
+    #[cfg(target_os = "windows")]
+    if let Some(ev) = win_input::try_read_surrogate_event() {
+        return Ok(ev);
+    }
+    crossterm::event::read()
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+struct WinKeyEventRecord {
+    b_key_down: i32,
+    w_repeat_count: u16,
+    w_virtual_key_code: u16,
+    w_virtual_scan_code: u16,
+    unicode_char: u16,
+    dw_control_key_state: u32,
+}
+
+fn is_utf16_surrogate(u: u16) -> bool {
+    (0xD800..=0xDFFF).contains(&u)
+}
+
+fn decode_windows_surrogate_records(records: &[WinKeyEventRecord]) -> String {
+    let units: Vec<u16> = records
+        .iter()
+        .filter(|r| r.b_key_down != 0 && is_utf16_surrogate(r.unicode_char))
+        .map(|r| r.unicode_char)
+        .collect();
+    std::char::decode_utf16(units)
+        .filter_map(Result::ok)
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+mod win_input {
+    use super::{WinKeyEventRecord, decode_windows_surrogate_records, is_utf16_surrogate};
+    use crossterm::event::Event;
+    use std::time::Duration;
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const KEY_EVENT: u16 = 0x0001;
+    const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    union WinInputUnion {
+        key_event: WinKeyEventRecord,
+        _padding: [u32; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct WinInputRecord {
+        event_type: u16,
+        event: WinInputUnion,
+    }
+
+    impl Default for WinInputRecord {
+        fn default() -> Self {
+            Self {
+                event_type: 0,
+                event: WinInputUnion { _padding: [0; 4] },
+            }
+        }
+    }
+
+    unsafe extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> isize;
+        fn WaitForSingleObject(hHandle: isize, dwMilliseconds: u32) -> u32;
+        fn PeekConsoleInputW(
+            hConsoleInput: isize,
+            lpBuffer: *mut WinInputRecord,
+            nLength: u32,
+            lpNumberOfEventsRead: *mut u32,
+        ) -> i32;
+        fn ReadConsoleInputW(
+            hConsoleInput: isize,
+            lpBuffer: *mut WinInputRecord,
+            nLength: u32,
+            lpNumberOfEventsRead: *mut u32,
+        ) -> i32;
+    }
+
+    fn is_surrogate_record(rec: &WinInputRecord) -> bool {
+        if rec.event_type != KEY_EVENT {
+            return false;
+        }
+        let ke = unsafe { rec.event.key_event };
+        is_utf16_surrogate(ke.unicode_char)
+    }
+
+    pub fn try_read_surrogate_event() -> Option<Event> {
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if handle == 0 || handle == -1 {
+            return None;
+        }
+
+        loop {
+            let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+            if wait != WAIT_OBJECT_0 {
+                return None;
+            }
+
+            let mut buf = [WinInputRecord::default(); 16];
+            let mut peeked: u32 = 0;
+            let ok = unsafe {
+                PeekConsoleInputW(handle, buf.as_mut_ptr(), buf.len() as u32, &mut peeked)
+            };
+            if ok == 0 {
+                return None;
+            }
+            if peeked == 0 {
+                continue;
+            }
+
+            if !is_surrogate_record(&buf[0]) {
+                return None;
+            }
+
+            // Allow SendInput a few milliseconds to enqueue the low surrogate half if needed.
+            for _ in 0..8 {
+                let run_len = buf[..peeked as usize]
+                    .iter()
+                    .take_while(|r| is_surrogate_record(r))
+                    .count();
+                let key_downs: Vec<u16> = buf[..run_len]
+                    .iter()
+                    .filter_map(|r| {
+                        let ke = unsafe { r.event.key_event };
+                        (ke.b_key_down != 0).then_some(ke.unicode_char)
+                    })
+                    .collect();
+                let has_unpaired_high = key_downs
+                    .last()
+                    .is_some_and(|u| (0xD800..=0xDBFF).contains(u));
+                if !has_unpaired_high {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                peeked = 0;
+                let ok2 = unsafe {
+                    PeekConsoleInputW(handle, buf.as_mut_ptr(), buf.len() as u32, &mut peeked)
+                };
+                if ok2 == 0 || peeked == 0 {
+                    break;
+                }
+            }
+
+            let run_len = buf[..peeked as usize]
+                .iter()
+                .take_while(|r| is_surrogate_record(r))
+                .count()
+                .max(1);
+            let mut consumed = vec![WinInputRecord::default(); run_len];
+            let mut read_cnt: u32 = 0;
+            let ok_read = unsafe {
+                ReadConsoleInputW(
+                    handle,
+                    consumed.as_mut_ptr(),
+                    run_len as u32,
+                    &mut read_cnt,
+                )
+            };
+            if ok_read == 0 || read_cnt == 0 {
+                return None;
+            }
+
+            let key_recs: Vec<WinKeyEventRecord> = consumed[..read_cnt as usize]
+                .iter()
+                .filter(|r| r.event_type == KEY_EVENT)
+                .map(|r| unsafe { r.event.key_event })
+                .collect();
+            let decoded = decode_windows_surrogate_records(&key_recs);
+            if !decoded.is_empty() {
+                return Some(Event::Paste(decoded));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_windows_surrogate_pairs_ignoring_key_up_halves() {
+        // Simulates Win+. emoji input for 🚀 (U+1F680 = D83D DE80) with interleaved KeyUp records.
+        let records = [
+            WinKeyEventRecord {
+                b_key_down: 1,
+                unicode_char: 0xD83D,
+                ..Default::default()
+            },
+            WinKeyEventRecord {
+                b_key_down: 0,
+                unicode_char: 0xD83D,
+                ..Default::default()
+            },
+            WinKeyEventRecord {
+                b_key_down: 1,
+                unicode_char: 0xDE80,
+                ..Default::default()
+            },
+            WinKeyEventRecord {
+                b_key_down: 0,
+                unicode_char: 0xDE80,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(decode_windows_surrogate_records(&records), "🚀");
+    }
+
+    #[test]
+    fn paste_inserts_emojis_into_composer_and_search() {
+        let cfg = AppConfig::default();
+        let dotenv = BTreeMap::new();
+        let auth = AuthStore::default();
+        let mut state = AppState::new(
+            cfg,
+            dotenv,
+            auth,
+            AppPaths::detect(),
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+        assert!(handle_paste_text("Hello 🚀\nRust!", &mut state));
+        assert_eq!(state.composer.text, "Hello 🚀 Rust!");
+
+        state.open_model_picker("nvidia", "");
+        assert!(handle_paste_text("✨", &mut state));
+        assert_eq!(state.picker.search.text, "✨");
+    }
 }

@@ -22,7 +22,7 @@ A fast, lightweight AI coding assistant & terminal workspace written in **Rust**
 
 ### Option 1: Download Prebuilt Windows Binary (Recommended)
 
-1. Download **`g-code.exe`** from the [v0.1.0 Release](https://github.com/Gurkirat2915X/g-code/releases/tag/v0.1.0) (or [Latest Release](https://github.com/Gurkirat2915X/g-code/releases/latest)).
+1. Download **`g-code.exe`** from the [Latest Release (`v0.1.1`)](https://github.com/Gurkirat2915X/g-code/releases/latest).
 2. Double-click `g-code.exe` (or run `.\g-code.exe install` from PowerShell):
    - Installs to `%LOCALAPPDATA%\Programs\g-code\bin\g-code.exe` and adds it to your User `PATH`.
    - If `g-code` is already present in your `PATH`, re-running setup/install replaces the `.exe` in place without duplicating `PATH` entries.
