@@ -1,8 +1,8 @@
 # g-code
 
-A fast, lightweight AI coding assistant & terminal workspace written in **Rust** (`ratatui` + `tokio` + `reqwest`).
+A fast, lightweight autonomous AI coding agent & terminal workspace written in **Rust** (`ratatui` + `tokio` + `reqwest`) — supporting **Anthropic (Claude)**, **OpenRouter**, **NVIDIA NIM**, **OpenAI**, and custom OpenAI-compatible APIs with built-in file/shell tools, colored diff approvals, and zero browser or Node/Electron overhead.
 
-![g-code UI demo](assets/demo.gif)
+![g-code v0.2.0 UI demo](assets/demo.gif)
 
 ---
 
@@ -13,6 +13,21 @@ A fast, lightweight AI coding assistant & terminal workspace written in **Rust**
 - **Multi-Provider Support (OpenAI-Compat + Anthropic Claude):** Native **`AnthropicProvider`** (`/v1/messages`, `/v1/models`) alongside **NVIDIA NIM**, **OpenRouter**, **OpenAI**, and custom endpoints via `/setup` and `Ctrl+M`.
 - **Fast Native TUI & Markdown:** Pure-Rust `ratatui` + `crossterm` UI with fixed-height scrollable command palette (`↑↓` / wheel), 200k context ring + `Ctrl+U` breakdown modal, top-right version indicator, GitHub release self-updater (`/update`), and **Secret Mode** (`Ctrl+P` / `/secret`).
 - **Chat-Scoped Sessions (`Ctrl+S` / `/sessions`):** Crash-safe append-only JSONL history preserving messages, tool calls, tool results, and linked model per chat across `-c` / `-r` resumes.
+
+---
+
+## Built-in Agent Tools & Permissions
+
+Every prompt runs inside a workspace-aware coding loop (`cwd`, OS/shell, Git branch/dirty count, top-level files) with collapsible tool cards and live colored unified diffs:
+
+| Tool | Capabilities | `Ask` (default) | `Auto` (`--auto`) | `Yolo` (`--yolo`) |
+| :--- | :--- | :---: | :---: | :---: |
+| `read_file` | 1-based line slices + `start_line` continuation hint | Auto (workspace) | Auto | Auto |
+| `list_files` | Bounded depth walk, glob `pattern`, `.gitignore` aware | Auto (workspace) | Auto | Auto |
+| `grep` | `file_pattern`, `files_only`, `context_lines`, `.gitignore` | Auto (workspace) | Auto | Auto |
+| `write_file` | Create/overwrite UTF-8 files + parent dir creation + diff | Prompt `[Y/A/N]` | Auto (workspace) | Auto |
+| `edit_file` | CRLF-safe exact & multi-hunk `edits` + unified diff | Prompt `[Y/A/N]` | Auto (workspace) | Auto |
+| `run_command` | Timeout + head/tail cap + live streamed output + prefix scope | Prompt `[Y/A/N]` | Prompt `[Y/A/N]` | Auto |
 
 ---
 
