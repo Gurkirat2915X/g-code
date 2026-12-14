@@ -21,6 +21,11 @@ impl HttpPool {
     pub fn new() -> Self {
         Self(reqwest::Client::new())
     }
+
+    /// Returns a reference to the underlying `reqwest::Client`.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.0
+    }
 }
 
 /// Provider adapter for `/v1/chat/completions` streaming endpoints.

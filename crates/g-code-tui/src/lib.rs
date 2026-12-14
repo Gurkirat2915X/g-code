@@ -11,7 +11,9 @@ pub mod ui;
 pub mod widgets;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::event::{
@@ -26,6 +28,13 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
+use g_code_core::installer::{
+    install_downloaded_binary, looks_like_dev_cargo_run, relaunch_and_wait,
+};
+use g_code_core::updater::{
+    DEFAULT_RELEASE_REPO, ReleaseInfo, UpdateCheckResult, check_for_update,
+    download_and_verify_release,
+};
 use g_code_core::{
     AppConfig, AppPaths, AuthStore, HttpPool, LlmProvider, ModelInfo, OpenAiCompatProvider,
     ProviderStream,
@@ -59,6 +68,28 @@ impl Drop for TerminalGuard {
     }
 }
 
+enum UpdateEvent {
+    Found {
+        release: ReleaseInfo,
+        manual: bool,
+    },
+    UpToDate {
+        manual: bool,
+    },
+    CheckFailed {
+        err: String,
+        manual: bool,
+    },
+    Downloaded {
+        release: ReleaseInfo,
+        tmp_path: PathBuf,
+    },
+    DownloadFailed {
+        tag: String,
+        err: String,
+    },
+}
+
 /// Launches the opening `G-CODE` splash animation followed by the interactive Chat TUI.
 pub async fn run_tui(
     config: AppConfig,
@@ -67,156 +98,257 @@ pub async fn run_tui(
     paths: AppPaths,
     opts: TuiLaunchOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )?;
-    stdout.flush()?;
-    let _guard = TerminalGuard;
+    let mut relaunch_after_exit: Option<(PathBuf, String)> = None;
 
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
+    {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+        stdout.flush()?;
+        let _guard = TerminalGuard;
 
-    let current_cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| ".".into());
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.clear()?;
 
-    let mut state = AppState::new(config, dotenv, auth, paths, current_cwd.clone(), true, &opts);
+        let current_cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".into());
 
-    // Handle CLI launch modes (-c / -r / setup).
-    if let Some(ref resume_id) = opts.resume_session_id {
-        state.resume_session(resume_id);
-    } else if opts.continue_latest {
-        if let Some(store) = &state.session_store {
-            if let Ok(Some(latest)) = store.latest_for_cwd(&current_cwd) {
-                state.resume_session(&latest.id);
+        let mut state = AppState::new(config, dotenv, auth, paths, current_cwd.clone(), true, &opts);
+
+        // Handle CLI launch modes (-c / -r / setup).
+        if let Some(ref resume_id) = opts.resume_session_id {
+            state.resume_session(resume_id);
+        } else if opts.continue_latest {
+            if let Some(store) = &state.session_store {
+                if let Ok(Some(latest)) = store.latest_for_cwd(&current_cwd) {
+                    state.resume_session(&latest.id);
+                }
             }
         }
-    }
-    if opts.open_sessions_on_start {
-        state.open_session_picker();
-    }
-    if opts.open_setup_on_start {
-        state.setup.open_with(&state.config, true);
-    }
-
-    let http_pool = HttpPool::new();
-    let mut active_stream: Option<ProviderStream> = None;
-    let (catalog_tx, mut catalog_rx) =
-        mpsc::unbounded_channel::<(String, Result<Vec<ModelInfo>, String>)>();
-    let (key_test_tx, mut key_test_rx) =
-        mpsc::unbounded_channel::<(String, Result<usize, String>)>();
-
-    let (term_tx, mut term_rx) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        while let Ok(ev) = read_next_terminal_event() {
-            if term_tx.send(ev).is_err() {
-                break;
-            }
+        if opts.open_sessions_on_start {
+            state.open_session_picker();
         }
-    });
+        if opts.open_setup_on_start {
+            state.setup.open_with(&state.config, true);
+        }
 
-    if !opts.open_setup_on_start && run_splash_intro(&mut terminal, &mut term_rx, &state).await? {
-        return Ok(());
-    }
+        let http_pool = HttpPool::new();
+        let mut active_stream: Option<ProviderStream> = None;
+        let (catalog_tx, mut catalog_rx) =
+            mpsc::unbounded_channel::<(String, Result<Vec<ModelInfo>, String>)>();
+        let (key_test_tx, mut key_test_rx) =
+            mpsc::unbounded_channel::<(String, Result<usize, String>)>();
+        let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateEvent>();
+        let mut deferred_update: Option<(ReleaseInfo, PathBuf)> = None;
 
-    terminal.draw(|frame| ui::render(frame, &mut state))?;
+        if !opts.disable_update_check {
+            spawn_update_check(&http_pool, &update_tx, false);
+        }
 
-    loop {
-        let is_loading = state.is_streaming
-            || matches!(
-                state.picker.cache.get(state.picker.active_provider()),
-                Some(CatalogEntry::Loading)
-            )
-            || state
-                .setup
-                .test_results
-                .values()
-                .any(|v| matches!(v, KeyTestStatus::Testing));
-
-        tokio::select! {
-            maybe_ev = term_rx.recv() => {
-                let Some(ev) = maybe_ev else {
+        let (term_tx, mut term_rx) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            while let Ok(ev) = read_next_terminal_event() {
+                if term_tx.send(ev).is_err() {
                     break;
-                };
-                let (mut quit, mut redraw) = handle_terminal_event(
-                    ev,
-                    &mut state,
-                    &mut active_stream,
-                    &http_pool,
-                    &catalog_tx,
-                    &key_test_tx,
-                ).await;
+                }
+            }
+        });
 
-                while !quit {
-                    let Ok(queued) = term_rx.try_recv() else {
+        if !opts.open_setup_on_start && run_splash_intro(&mut terminal, &mut term_rx, &state).await? {
+            return Ok(());
+        }
+
+        terminal.draw(|frame| ui::render(frame, &mut state))?;
+
+        loop {
+            let is_loading = state.is_streaming
+                || matches!(
+                    state.picker.cache.get(state.picker.active_provider()),
+                    Some(CatalogEntry::Loading)
+                )
+                || state
+                    .setup
+                    .test_results
+                    .values()
+                    .any(|v| matches!(v, KeyTestStatus::Testing));
+
+            tokio::select! {
+                maybe_ev = term_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
                         break;
                     };
-                    let (q, r) = handle_terminal_event(
-                        queued,
+                    let (mut quit, mut redraw) = handle_terminal_event(
+                        ev,
                         &mut state,
                         &mut active_stream,
                         &http_pool,
                         &catalog_tx,
                         &key_test_tx,
+                        &update_tx,
                     ).await;
-                    quit |= q;
-                    redraw |= r;
-                }
 
-                if quit {
-                    break;
-                }
-                if redraw {
-                    terminal.draw(|frame| ui::render(frame, &mut state))?;
-                }
-            }
-            maybe_catalog = catalog_rx.recv() => {
-                if let Some((profile_name, res)) = maybe_catalog {
-                    match res {
-                        Ok(models) => state.picker.set_loaded(&profile_name, models),
-                        Err(err) => state.picker.set_error(&profile_name, err),
+                    while !quit {
+                        let Ok(queued) = term_rx.try_recv() else {
+                            break;
+                        };
+                        let (q, r) = handle_terminal_event(
+                            queued,
+                            &mut state,
+                            &mut active_stream,
+                            &http_pool,
+                            &catalog_tx,
+                            &key_test_tx,
+                            &update_tx,
+                        ).await;
+                        quit |= q;
+                        redraw |= r;
                     }
-                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+
+                    if quit {
+                        break;
+                    }
+                    if redraw {
+                        terminal.draw(|frame| ui::render(frame, &mut state))?;
+                    }
                 }
-            }
-            maybe_test = key_test_rx.recv() => {
-                if let Some((profile_name, res)) = maybe_test {
-                    state.setup.set_test_result(&profile_name, res);
-                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                maybe_catalog = catalog_rx.recv() => {
+                    if let Some((profile_name, res)) = maybe_catalog {
+                        match res {
+                            Ok(models) => state.picker.set_loaded(&profile_name, models),
+                            Err(err) => state.picker.set_error(&profile_name, err),
+                        }
+                        terminal.draw(|frame| ui::render(frame, &mut state))?;
+                    }
                 }
-            }
-            maybe_chunk = recv_stream_chunk(&mut active_stream) => {
-                match maybe_chunk {
-                    Some(Ok(provider_event)) => {
-                        state.on_provider_event(provider_event);
-                        if !state.is_streaming {
+                maybe_test = key_test_rx.recv() => {
+                    if let Some((profile_name, res)) = maybe_test {
+                        state.setup.set_test_result(&profile_name, res);
+                        terminal.draw(|frame| ui::render(frame, &mut state))?;
+                    }
+                }
+                maybe_update = update_rx.recv() => {
+                    if let Some(ev) = maybe_update {
+                        match ev {
+                            UpdateEvent::Found { release, manual } => {
+                                let is_dev = std::env::current_exe()
+                                    .ok()
+                                    .is_some_and(|p| looks_like_dev_cargo_run(&p));
+                                if !manual && is_dev {
+                                    state.push_system_notice(format!(
+                                        "New release {} available (current v{}). Dev build detected — run `/update` or `g-code update` to install.",
+                                        release.tag_name,
+                                        version(),
+                                    ));
+                                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                } else {
+                                    state.status_notice = format!("Updating to {}...", release.tag_name);
+                                    state.push_system_notice(format!(
+                                        "New release {} available (current v{}). Downloading & installing update...",
+                                        release.tag_name,
+                                        version(),
+                                    ));
+                                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                    spawn_update_download(&http_pool, release, &update_tx);
+                                }
+                            }
+                            UpdateEvent::UpToDate { manual } => {
+                                if manual {
+                                    state.push_system_notice(format!(
+                                        "g-code v{} is already up to date.",
+                                        version()
+                                    ));
+                                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                }
+                            }
+                            UpdateEvent::CheckFailed { err, manual } => {
+                                if manual {
+                                    state.push_system_notice(format!("Update check failed: {err}"));
+                                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                }
+                            }
+                            UpdateEvent::Downloaded { release, tmp_path } => {
+                                if state.is_streaming {
+                                    state.push_system_notice(format!(
+                                        "Update {} downloaded & verified — restarting once stream finishes...",
+                                        release.tag_name
+                                    ));
+                                    deferred_update = Some((release, tmp_path));
+                                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                } else if let Some(target) = apply_downloaded_update_and_prepare_restart(
+                                    &mut state,
+                                    &mut terminal,
+                                    release,
+                                    tmp_path,
+                                ) {
+                                    relaunch_after_exit = Some(target);
+                                    break;
+                                }
+                            }
+                            UpdateEvent::DownloadFailed { tag, err } => {
+                                state.status_notice = "Ready".into();
+                                state.push_system_notice(format!(
+                                    "Auto-update to {tag} failed: {err}"
+                                ));
+                                terminal.draw(|frame| ui::render(frame, &mut state))?;
+                            }
+                        }
+                    }
+                }
+                maybe_chunk = recv_stream_chunk(&mut active_stream) => {
+                    match maybe_chunk {
+                        Some(Ok(provider_event)) => {
+                            state.on_provider_event(provider_event);
+                            if !state.is_streaming {
+                                active_stream = None;
+                            }
+                        }
+                        Some(Err(err)) => {
                             active_stream = None;
+                            state.fail_stream(&err.to_string());
+                        }
+                        None => {
+                            active_stream = None;
+                            if state.is_streaming {
+                                state.cancel_stream();
+                            }
                         }
                     }
-                    Some(Err(err)) => {
-                        active_stream = None;
-                        state.fail_stream(&err.to_string());
-                    }
-                    None => {
-                        active_stream = None;
-                        if state.is_streaming {
-                            state.cancel_stream();
+                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+
+                    if !state.is_streaming {
+                        if let Some((release, tmp_path)) = deferred_update.take() {
+                            if let Some(target) = apply_downloaded_update_and_prepare_restart(
+                                &mut state,
+                                &mut terminal,
+                                release,
+                                tmp_path,
+                            ) {
+                                relaunch_after_exit = Some(target);
+                                break;
+                            }
                         }
                     }
                 }
-                terminal.draw(|frame| ui::render(frame, &mut state))?;
-            }
-            _ = tokio::time::sleep(Duration::from_millis(80)), if is_loading => {
-                state.tick();
-                terminal.draw(|frame| ui::render(frame, &mut state))?;
+                _ = tokio::time::sleep(Duration::from_millis(80)), if is_loading => {
+                    state.tick();
+                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                }
             }
         }
+    }
+
+    if let Some((exe, tag)) = relaunch_after_exit {
+        println!("Updated g-code to {tag}. Restarting...");
+        let orig_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let code = relaunch_and_wait(&exe, &orig_args)?;
+        std::process::exit(code);
     }
 
     Ok(())
@@ -276,15 +408,23 @@ async fn handle_terminal_event(
     http_pool: &HttpPool,
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+    update_tx: &mpsc::UnboundedSender<UpdateEvent>,
 ) -> (bool, bool) {
     match event {
         Event::Key(key) => {
             if key.kind == KeyEventKind::Release {
                 return (false, false);
             }
-            let quit =
-                handle_key_event(key, state, active_stream, http_pool, catalog_tx, key_test_tx)
-                    .await;
+            let quit = handle_key_event(
+                key,
+                state,
+                active_stream,
+                http_pool,
+                catalog_tx,
+                key_test_tx,
+                update_tx,
+            )
+            .await;
             (quit, !quit)
         }
         Event::Mouse(mouse) => match mouse.kind {
@@ -331,6 +471,11 @@ async fn handle_terminal_event(
                                 ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
                                 (false, true)
                             }
+                            SubmitOutcome::CheckForUpdates => {
+                                state.push_system_notice("Checking GitHub for newer releases...");
+                                spawn_update_check(http_pool, update_tx, true);
+                                (false, true)
+                            }
                             SubmitOutcome::Handled => (false, true),
                         }
                     }
@@ -351,6 +496,7 @@ async fn handle_terminal_event(
                             http_pool,
                             catalog_tx,
                             key_test_tx,
+                            update_tx,
                         )
                         .await
                         {
@@ -384,6 +530,7 @@ async fn handle_key_event(
     http_pool: &HttpPool,
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+    update_tx: &mpsc::UnboundedSender<UpdateEvent>,
 ) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
@@ -396,8 +543,16 @@ async fn handle_key_event(
     }
 
     if state.help.open {
-        return handle_help_key(key, state, active_stream, http_pool, catalog_tx, key_test_tx)
-            .await;
+        return handle_help_key(
+            key,
+            state,
+            active_stream,
+            http_pool,
+            catalog_tx,
+            key_test_tx,
+            update_tx,
+        )
+        .await;
     }
 
     if state.setup.open {
@@ -465,6 +620,10 @@ async fn handle_key_event(
             SubmitOutcome::OpenPicker(profile) => {
                 ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
             }
+            SubmitOutcome::CheckForUpdates => {
+                state.push_system_notice("Checking GitHub for newer releases...");
+                spawn_update_check(http_pool, update_tx, true);
+            }
             SubmitOutcome::Handled => {}
         },
         KeyCode::PageUp => state.scroll_up(10),
@@ -486,6 +645,7 @@ async fn handle_help_key(
     http_pool: &HttpPool,
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+    update_tx: &mpsc::UnboundedSender<UpdateEvent>,
 ) -> bool {
     match key.code {
         KeyCode::Esc => state.help.close(),
@@ -501,6 +661,7 @@ async fn handle_help_key(
                     http_pool,
                     catalog_tx,
                     key_test_tx,
+                    update_tx,
                 )
                 .await;
             } else {
@@ -519,6 +680,7 @@ async fn execute_menu_command(
     http_pool: &HttpPool,
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+    update_tx: &mpsc::UnboundedSender<UpdateEvent>,
 ) -> bool {
     match cmd {
         "picker:focus" => {
@@ -612,6 +774,11 @@ async fn execute_menu_command(
                     ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
                     false
                 }
+                SubmitOutcome::CheckForUpdates => {
+                    state.push_system_notice("Checking GitHub for newer releases...");
+                    spawn_update_check(http_pool, update_tx, true);
+                    false
+                }
                 SubmitOutcome::Handled => false,
             }
         }
@@ -621,6 +788,7 @@ async fn execute_menu_command(
 enum SubmitOutcome {
     Quit,
     OpenPicker(String),
+    CheckForUpdates,
     Handled,
 }
 
@@ -633,6 +801,7 @@ async fn submit_and_start_stream(
         Some(SubmitAction::Quit) => SubmitOutcome::Quit,
         Some(SubmitAction::OpenModelPicker { profile }) => SubmitOutcome::OpenPicker(profile),
         Some(SubmitAction::OpenSetup) => SubmitOutcome::Handled,
+        Some(SubmitAction::CheckForUpdates) => SubmitOutcome::CheckForUpdates,
         Some(SubmitAction::StartStream {
             profile_name,
             profile,
@@ -1093,6 +1262,83 @@ fn ensure_catalog_loaded(
         let result = provider.list_models().await.map_err(|e| e.to_string());
         let _ = tx.send((name_owned, result));
     });
+}
+
+fn spawn_update_check(
+    http_pool: &HttpPool,
+    update_tx: &mpsc::UnboundedSender<UpdateEvent>,
+    manual: bool,
+) {
+    let pool = http_pool.clone();
+    let tx = update_tx.clone();
+    tokio::spawn(async move {
+        let ev = match check_for_update(&pool, DEFAULT_RELEASE_REPO, version()).await {
+            Ok(UpdateCheckResult::UpdateAvailable(release)) => UpdateEvent::Found { release, manual },
+            Ok(UpdateCheckResult::UpToDate) => UpdateEvent::UpToDate { manual },
+            Err(err) => UpdateEvent::CheckFailed { err, manual },
+        };
+        let _ = tx.send(ev);
+    });
+}
+
+fn spawn_update_download(
+    http_pool: &HttpPool,
+    release: ReleaseInfo,
+    update_tx: &mpsc::UnboundedSender<UpdateEvent>,
+) {
+    let pool = http_pool.clone();
+    let tx = update_tx.clone();
+    tokio::spawn(async move {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "g-code-update-{}-{}",
+            std::process::id(),
+            release.asset_name
+        ));
+        let ev = match download_and_verify_release(&pool, &release, &tmp_path, version()).await {
+            Ok(()) => UpdateEvent::Downloaded { release, tmp_path },
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                UpdateEvent::DownloadFailed {
+                    tag: release.tag_name,
+                    err,
+                }
+            }
+        };
+        let _ = tx.send(ev);
+    });
+}
+
+fn apply_downloaded_update_and_prepare_restart(
+    state: &mut AppState,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    release: ReleaseInfo,
+    tmp_path: PathBuf,
+) -> Option<(PathBuf, String)> {
+    let res = install_downloaded_binary(&tmp_path, &state.paths);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    match res {
+        Ok(exe) => {
+            state.status_notice = format!("Installed {} — restarting...", release.tag_name);
+            state.push_system_notice(format!(
+                "Installed {} ({}). Restarting g-code...",
+                release.tag_name,
+                exe.display(),
+            ));
+            let _ = terminal.draw(|frame| ui::render(frame, state));
+            std::thread::sleep(Duration::from_millis(450));
+            Some((exe, release.tag_name))
+        }
+        Err(err) => {
+            state.status_notice = "Ready".into();
+            state.push_system_notice(format!(
+                "Failed to install update {}: {err}",
+                release.tag_name
+            ));
+            let _ = terminal.draw(|frame| ui::render(frame, state));
+            None
+        }
+    }
 }
 
 fn handle_paste_text(raw: &str, state: &mut AppState) -> bool {

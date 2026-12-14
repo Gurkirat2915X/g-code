@@ -78,6 +78,11 @@ const CHAT_SHORTCUTS: &[ShortcutEntry] = &[
         command: None,
     },
     ShortcutEntry {
+        keys: "/update",
+        desc: "Check for newer release & auto-install",
+        command: Some("/update"),
+    },
+    ShortcutEntry {
         keys: "Ctrl+C  /exit  /quit",
         desc: "Cancel stream or exit g-code",
         command: Some("/exit"),

@@ -22,7 +22,7 @@ A fast, lightweight AI coding assistant & terminal workspace written in **Rust**
 
 ### Option 1: Download Prebuilt Windows Binary (Recommended)
 
-1. Download **`g-code.exe`** from the [Latest Release (`v0.1.1`)](https://github.com/Gurkirat2915X/g-code/releases/latest).
+1. Download **`g-code.exe`** from the [Latest Release](https://github.com/Gurkirat2915X/g-code/releases/latest).
 2. Double-click `g-code.exe` (or run `.\g-code.exe install` from PowerShell):
    - Installs to `%LOCALAPPDATA%\Programs\g-code\bin\g-code.exe` and adds it to your User `PATH`.
    - If `g-code` is already present in your `PATH`, re-running setup/install replaces the `.exe` in place without duplicating `PATH` entries.
@@ -78,13 +78,15 @@ g-code doctor
 g-code [OPTIONS] [profile[:model]]     Launch interactive Chat TUI
 g-code setup                           Open Provider, Default Model & API Key Setup Wizard
 g-code doctor                          Check config/data paths, API keys, and live /models
+g-code update                          Check GitHub Releases, verify SHA-256, and update binary
 g-code install                         Install or replace g-code.exe and register User PATH
 g-code uninstall                       Remove installed g-code.exe and clean up User PATH
 g-code help | -h | --help              Show CLI help message
-g-code -V | --version                  Show version (`g-code v0.1.0`)
+g-code -V | --version                  Show version
 g-code -c | --continue                 Resume the latest saved chat in this folder
 g-code -r | --resume [id]              Open Session Picker or resume a specific session ID
 g-code --secret                        Start in Secret Mode (stealth theme, no disk history)
+g-code --no-update-check               Skip background GitHub release check on launch
 g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the terminal
 ```
 
@@ -99,6 +101,7 @@ g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the ter
 | Expand / minimize thinking blocks | `Ctrl+T` | `/thinking` |
 | Start a new chat (resets to default) | `Ctrl+L` | `/new`, `/clear` |
 | Toggle Secret Mode / return normal | `Ctrl+P` | `/secret`, `/normal` |
+| Check & install GitHub release | — | `/update` |
 | Exit `g-code` (or cancel stream) | `Ctrl+C` | `/exit`, `/quit` |
 
 ---

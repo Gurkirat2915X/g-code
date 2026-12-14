@@ -29,6 +29,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
     ("/clear", "Clear current chat (Ctrl+L)"),
     ("/help", "Open contextual options & shortcuts dialog (Ctrl+H)"),
+    ("/update", "Check GitHub for newer release & auto-install"),
     ("/exit", "Exit g-code"),
     ("/quit", "Exit g-code"),
 ];
@@ -42,6 +43,7 @@ pub struct TuiLaunchOptions {
     pub open_sessions_on_start: bool,
     pub resume_session_id: Option<String>,
     pub open_setup_on_start: bool,
+    pub disable_update_check: bool,
 }
 
 /// Visual role of an item in the TUI transcript pane.
@@ -73,6 +75,7 @@ pub enum SubmitAction {
         profile: String,
     },
     OpenSetup,
+    CheckForUpdates,
     Quit,
 }
 
@@ -1135,6 +1138,7 @@ impl AppState {
                 return Some(SubmitAction::OpenSetup);
             }
             "/help" => self.help.toggle(ScreenContext::Chat),
+            "/update" => return Some(SubmitAction::CheckForUpdates),
             "/model" => return self.handle_model_command(arg),
             other => {
                 self.push_system(format!(
@@ -1187,6 +1191,10 @@ impl AppState {
         Some(SubmitAction::OpenModelPicker {
             profile: target_profile,
         })
+    }
+
+    pub fn push_system_notice(&mut self, text: impl Into<String>) {
+        self.push_system(text);
     }
 
     fn push_system(&mut self, text: impl Into<String>) {

@@ -1,0 +1,334 @@
+//! GitHub Release checker, semantic version comparison, and SHA-256 verified binary downloader.
+
+use std::cmp::Ordering;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::installer::exe_filename;
+use crate::openai_compat::HttpPool;
+
+/// Upstream GitHub repository slug (`owner/name`) checked for new releases.
+pub const DEFAULT_RELEASE_REPO: &str = "Gurkirat2915X/g-code";
+
+/// Parsed `MAJOR.MINOR.PATCH[-pre]` semantic version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
+}
+
+impl SemVer {
+    /// Parses tags like `"v0.1.2"`, `"0.1.2"`, or `"v0.2.0-rc.1"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let no_v = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let no_build = no_v.split('+').next().unwrap_or(no_v);
+        let (core, pre) = match no_build.split_once('-') {
+            Some((c, p)) if !p.trim().is_empty() => (c, Some(p.trim().to_string())),
+            _ => (no_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Returns `true` when `remote_tag` parses cleanly and is strictly greater than `current_version`.
+pub fn is_newer_version(remote_tag: &str, current_version: &str) -> bool {
+    match (SemVer::parse(remote_tag), SemVer::parse(current_version)) {
+        (Some(remote), Some(current)) => remote > current,
+        _ => false,
+    }
+}
+
+/// Metadata & download URLs for an eligible GitHub Release asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub tag_name: String,
+    pub version: SemVer,
+    pub html_url: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_size: u64,
+    pub sha256_url: Option<String>,
+}
+
+/// Outcome of querying GitHub Releases for a newer version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckResult {
+    UpToDate,
+    UpdateAvailable(ReleaseInfo),
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseDto {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GithubAssetDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAssetDto {
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Parses GitHub `/releases/latest` JSON and selects the binary matching `expected_asset`.
+pub fn parse_github_release_json(
+    body: &str,
+    expected_asset: &str,
+) -> Result<Option<ReleaseInfo>, String> {
+    let dto: GithubReleaseDto =
+        serde_json::from_str(body).map_err(|e| format!("invalid GitHub release JSON: {e}"))?;
+    if dto.draft || dto.prerelease {
+        return Ok(None);
+    }
+    let Some(version) = SemVer::parse(&dto.tag_name) else {
+        return Ok(None);
+    };
+    let Some(bin_asset) = dto
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(expected_asset) && !a.browser_download_url.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let expected_sha = format!("{expected_asset}.sha256");
+    let sha256_url = dto
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&expected_sha) && !a.browser_download_url.is_empty())
+        .map(|a| a.browser_download_url.clone());
+
+    Ok(Some(ReleaseInfo {
+        tag_name: dto.tag_name,
+        version,
+        html_url: dto.html_url,
+        asset_name: bin_asset.name.clone(),
+        asset_url: bin_asset.browser_download_url.clone(),
+        asset_size: bin_asset.size,
+        sha256_url,
+    }))
+}
+
+/// Queries GitHub Releases (`releases/latest`) and compares against `current_version`.
+pub async fn check_for_update(
+    pool: &HttpPool,
+    repo: &str,
+    current_version: &str,
+) -> Result<UpdateCheckResult, String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let resp = pool
+        .client()
+        .get(&url)
+        .timeout(Duration::from_secs(8))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", format!("g-code/{current_version}"))
+        .send()
+        .await
+        .map_err(|e| format!("update check request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed reading update response: {e}"))?;
+
+    let Some(info) = parse_github_release_json(&body, exe_filename())? else {
+        return Ok(UpdateCheckResult::UpToDate);
+    };
+
+    let Some(current) = SemVer::parse(current_version) else {
+        return Ok(UpdateCheckResult::UpToDate);
+    };
+
+    if info.version > current {
+        Ok(UpdateCheckResult::UpdateAvailable(info))
+    } else {
+        Ok(UpdateCheckResult::UpToDate)
+    }
+}
+
+/// Extracts a 64-character lowercase SHA-256 hex digest from a `.sha256` checksum line.
+pub fn parse_sha256_digest(contents: &str) -> Option<String> {
+    let token = contents.split_whitespace().next()?.trim();
+    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Verifies `bytes` against an optional expected SHA-256 hex string.
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let expected = parse_sha256_digest(expected_hex)
+        .ok_or_else(|| "invalid SHA-256 checksum format in release".to_string())?;
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if actual != expected {
+        return Err(format!(
+            "checksum mismatch (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads `release.asset_url` to `dest_path`, verifying SHA-256 if `.sha256` asset exists.
+pub async fn download_and_verify_release(
+    pool: &HttpPool,
+    release: &ReleaseInfo,
+    dest_path: &Path,
+    current_version: &str,
+) -> Result<(), String> {
+    let bin_resp = pool
+        .client()
+        .get(&release.asset_url)
+        .timeout(Duration::from_secs(120))
+        .header("User-Agent", format!("g-code/{current_version}"))
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+
+    if !bin_resp.status().is_success() {
+        return Err(format!("binary download HTTP {}", bin_resp.status()));
+    }
+
+    let bytes = bin_resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed reading downloaded binary: {e}"))?;
+    if bytes.is_empty() {
+        return Err("downloaded release binary was empty".into());
+    }
+
+    if let Some(sha_url) = &release.sha256_url {
+        let sha_resp = pool
+            .client()
+            .get(sha_url)
+            .timeout(Duration::from_secs(15))
+            .header("User-Agent", format!("g-code/{current_version}"))
+            .send()
+            .await
+            .map_err(|e| format!("checksum download failed: {e}"))?;
+        if !sha_resp.status().is_success() {
+            return Err(format!("checksum download HTTP {}", sha_resp.status()));
+        }
+        let sha_text = sha_resp
+            .text()
+            .await
+            .map_err(|e| format!("failed reading checksum file: {e}"))?;
+        verify_sha256(&bytes, &sha_text)?;
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    fs::write(dest_path, &bytes).map_err(|e| format!("write failed: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_prereleases() {
+        assert!(is_newer_version("v0.1.2", "0.1.1"));
+        assert!(is_newer_version("0.2.0", "0.1.9"));
+        assert!(is_newer_version("v0.2.0", "0.2.0-rc.1"));
+        assert!(!is_newer_version("v0.1.1", "0.1.1"));
+        assert!(!is_newer_version("v0.1.0", "0.1.1"));
+        assert!(!is_newer_version("v0.2.0-rc.1", "0.2.0"));
+    }
+
+    #[test]
+    fn parses_github_release_payload_and_selects_platform_asset() {
+        let payload = format!(
+            r#"{{
+                "tag_name": "v0.1.2",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/Gurkirat2915X/g-code/releases/tag/v0.1.2",
+                "assets": [
+                    {{
+                        "name": "{bin}",
+                        "browser_download_url": "https://example.invalid/{bin}",
+                        "size": 6200000
+                    }},
+                    {{
+                        "name": "{bin}.sha256",
+                        "browser_download_url": "https://example.invalid/{bin}.sha256",
+                        "size": 77
+                    }}
+                ]
+            }}"#,
+            bin = exe_filename()
+        );
+
+        let info = parse_github_release_json(&payload, exe_filename())
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.tag_name, "v0.1.2");
+        assert_eq!(info.version, SemVer::parse("0.1.2").unwrap());
+        assert_eq!(info.asset_name, exe_filename());
+        assert!(info.sha256_url.is_some());
+    }
+
+    #[test]
+    fn sha256_verification_accepts_valid_and_rejects_tampered_bytes() {
+        let data = b"g-code test binary bytes";
+        let expected = format!("{:x} *g-code.exe\n", Sha256::digest(data));
+        assert!(verify_sha256(data, &expected).is_ok());
+        assert!(verify_sha256(b"tampered", &expected).is_err());
+    }
+}

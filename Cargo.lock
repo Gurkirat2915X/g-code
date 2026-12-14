@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "g-code-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "g-code-core",
  "g-code-tui",
@@ -580,11 +580,12 @@ dependencies = [
 
 [[package]]
 name = "g-code-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "toml",
@@ -592,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "g-code-tui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crossterm",
  "g-code-core",

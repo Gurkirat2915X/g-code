@@ -7,9 +7,12 @@ use std::io::Write;
 use std::path::Path;
 
 use g_code_core::config::load_dotenv_file;
+use g_code_core::updater::{
+    DEFAULT_RELEASE_REPO, UpdateCheckResult, check_for_update, download_and_verify_release,
+};
 use g_code_core::{
-    AppConfig, AppPaths, AuthStore, CompletionRequest, LlmProvider, Message, OpenAiCompatProvider,
-    ProviderEvent, ProviderKind, StreamAccumulator,
+    AppConfig, AppPaths, AuthStore, CompletionRequest, HttpPool, LlmProvider, Message,
+    OpenAiCompatProvider, ProviderEvent, ProviderKind, StreamAccumulator,
 };
 use g_code_tui::TuiLaunchOptions;
 
@@ -18,6 +21,7 @@ enum CliAction {
     Help,
     Version,
     Doctor,
+    Update,
     Install,
     Uninstall,
     Setup,
@@ -27,6 +31,7 @@ enum CliAction {
         continue_latest: bool,
         open_sessions: bool,
         resume_id: Option<String>,
+        disable_update_check: bool,
     },
     OneShot {
         target: String,
@@ -42,6 +47,7 @@ fn parse_args(args: &[String]) -> CliAction {
             continue_latest: false,
             open_sessions: false,
             resume_id: None,
+            disable_update_check: false,
         };
     }
 
@@ -54,6 +60,7 @@ fn parse_args(args: &[String]) -> CliAction {
     match args[0].as_str() {
         "--version" | "-V" => return CliAction::Version,
         "doctor" => return CliAction::Doctor,
+        "update" => return CliAction::Update,
         "install" => return CliAction::Install,
         "uninstall" => return CliAction::Uninstall,
         "setup" => return CliAction::Setup,
@@ -64,12 +71,14 @@ fn parse_args(args: &[String]) -> CliAction {
     let mut continue_latest = false;
     let mut open_sessions = false;
     let mut resume_id: Option<String> = None;
+    let mut disable_update_check = false;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--secret" | "--incognito" | "--no-save" => secret_mode = true,
+            "--no-update-check" => disable_update_check = true,
             "-c" | "--continue" => continue_latest = true,
             "-r" | "--resume" => {
                 if let Some(next) = args.get(i + 1) {
@@ -101,6 +110,7 @@ fn parse_args(args: &[String]) -> CliAction {
         continue_latest,
         open_sessions,
         resume_id,
+        disable_update_check,
     }
 }
 
@@ -133,6 +143,13 @@ async fn main() {
     }
 
     let paths = AppPaths::detect();
+    installer::cleanup_stale_old_binary(&paths);
+
+    if matches!(action, CliAction::Update) {
+        let code = run_cli_update(&paths).await;
+        std::process::exit(code);
+    }
+
     let installed_now = if matches!(action, CliAction::Tui { .. }) {
         installer::maybe_prompt_first_boot_install(&paths)
     } else {
@@ -204,6 +221,7 @@ async fn main() {
             continue_latest,
             open_sessions,
             resume_id,
+            disable_update_check,
         } => {
             let no_keys = !config.has_any_configured_key(&dotenv, &auth);
             let opts = TuiLaunchOptions {
@@ -213,6 +231,7 @@ async fn main() {
                 open_sessions_on_start: open_sessions,
                 resume_session_id: resume_id,
                 open_setup_on_start: installed_now || no_keys,
+                disable_update_check,
             };
             if let Err(err) = g_code_tui::run_tui(config, dotenv, auth, paths, opts).await {
                 eprintln!("TUI error: {err}");
@@ -222,7 +241,11 @@ async fn main() {
         CliAction::OneShot { target, prompt } => {
             run_one_shot(&config, &dotenv, &auth, &target, prompt).await;
         }
-        CliAction::Help | CliAction::Version | CliAction::Install | CliAction::Uninstall => {}
+        CliAction::Help
+        | CliAction::Version
+        | CliAction::Install
+        | CliAction::Uninstall
+        | CliAction::Update => {}
     }
 }
 
@@ -335,6 +358,7 @@ fn print_help() {
     println!("Commands:");
     println!("  setup       Open interactive Provider, Default Model & API Key Setup Wizard");
     println!("  doctor      Check config/data paths, API keys, and live provider connectivity");
+    println!("  update      Check GitHub Releases, auto-install newer version, and report result");
     println!("  install     Install/replace g-code.exe and register User PATH if missing");
     println!("  uninstall   Remove installed g-code.exe and clean up User PATH");
     println!("  help        Show this CLI help message\n");
@@ -343,7 +367,8 @@ fn print_help() {
     println!("  -V, --version              Print version and exit");
     println!("  -c, --continue             Resume the latest saved chat in this folder");
     println!("  -r, --resume [id]          Open Session Picker or resume a specific session ID");
-    println!("      --secret               Secret Mode (stealth theme, no disk history)\n");
+    println!("      --secret               Secret Mode (stealth theme, no disk history)");
+    println!("      --no-update-check      Skip background GitHub release check on startup\n");
     println!("TUI Slash Commands:");
     println!("  /new, /clear   Start a new chat (resets to global default model)");
     println!("  /model         Open searchable Provider + Model switcher (Ctrl+M)");
@@ -351,6 +376,7 @@ fn print_help() {
     println!("  /setup         Configure providers, test keys, or set default model");
     println!("  /secret        Toggle Secret Mode (or /normal / Ctrl+P to exit)");
     println!("  /thinking      Expand or minimize thinking blocks (Ctrl+T)");
+    println!("  /update        Check for a newer release, install it, and restart");
     println!("  /help          Open Options & Shortcuts dialog (Ctrl+H / F1)");
     println!("  /exit, /quit   Exit g-code (Ctrl+C)\n");
     println!("Examples:");
@@ -358,6 +384,61 @@ fn print_help() {
     println!("  g-code -c");
     println!("  g-code --secret");
     println!("  g-code openrouter \"Explain ownership in Rust\"");
+}
+
+async fn run_cli_update(paths: &AppPaths) -> i32 {
+    let current = g_code_tui::version();
+    println!("Checking GitHub Releases for updates (current v{current})...");
+    let pool = HttpPool::new();
+    match check_for_update(&pool, DEFAULT_RELEASE_REPO, current).await {
+        Ok(UpdateCheckResult::UpToDate) => {
+            println!("g-code v{current} is already up to date.");
+            0
+        }
+        Ok(UpdateCheckResult::UpdateAvailable(release)) => {
+            println!(
+                "New release available: {} (current v{current}) — {}",
+                release.tag_name, release.html_url
+            );
+            println!(
+                "Downloading {} ({} bytes)...",
+                release.asset_name, release.asset_size
+            );
+            let tmp_path = std::env::temp_dir().join(format!(
+                "g-code-cli-update-{}-{}",
+                std::process::id(),
+                release.asset_name
+            ));
+            if let Err(err) =
+                download_and_verify_release(&pool, &release, &tmp_path, current).await
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                eprintln!("Update download failed: {err}");
+                return 1;
+            }
+            let install_res = installer::install_downloaded_binary(&tmp_path, paths);
+            let _ = std::fs::remove_file(&tmp_path);
+            match install_res {
+                Ok(dest) => {
+                    println!(
+                        "Updated g-code to {} at {}.",
+                        release.tag_name,
+                        dest.display()
+                    );
+                    println!("Run `g-code --version` to verify.");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("Update install failed: {err}");
+                    1
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("Update check failed: {err}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -375,16 +456,18 @@ mod tests {
         );
         assert_eq!(parse_args(&["--version".into()]), CliAction::Version);
         assert_eq!(parse_args(&["doctor".into()]), CliAction::Doctor);
+        assert_eq!(parse_args(&["update".into()]), CliAction::Update);
         assert_eq!(parse_args(&["setup".into()]), CliAction::Setup);
         assert_eq!(parse_args(&["install".into()]), CliAction::Install);
         assert_eq!(
-            parse_args(&["--secret".into(), "-c".into()]),
+            parse_args(&["--secret".into(), "-c".into(), "--no-update-check".into()]),
             CliAction::Tui {
                 target: None,
                 secret_mode: true,
                 continue_latest: true,
                 open_sessions: false,
                 resume_id: None,
+                disable_update_check: true,
             }
         );
         assert_eq!(
@@ -395,6 +478,7 @@ mod tests {
                 continue_latest: false,
                 open_sessions: true,
                 resume_id: None,
+                disable_update_check: false,
             }
         );
         assert_eq!(
