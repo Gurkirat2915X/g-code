@@ -1,0 +1,441 @@
+//! Crash-safe append-only JSONL chat session storage and resume support.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{ContentBlock, Message, Role};
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Header record stored on line 1 of every `<id>.jsonl` chat file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub id: String,
+    pub title: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub cwd: String,
+    pub profile: String,
+    pub model: String,
+}
+
+/// One append-only JSONL entry inside a session file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionRecord {
+    Meta(SessionMeta),
+    Turn {
+        timestamp: u64,
+        role: Role,
+        #[serde(default)]
+        thinking: String,
+        content: String,
+    },
+    ModelChanged {
+        timestamp: u64,
+        profile: String,
+        model: String,
+    },
+}
+
+/// Compact summary shown in the Session Picker list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub cwd: String,
+    pub profile: String,
+    pub model: String,
+    pub turn_count: usize,
+}
+
+/// Single restored turn reconstructed from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredTurn {
+    pub role: Role,
+    pub thinking: String,
+    pub content: String,
+}
+
+/// Complete restored session ready to load into the TUI and LLM history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSession {
+    pub meta: SessionMeta,
+    pub current_profile: String,
+    pub current_model: String,
+    pub turns: Vec<RestoredTurn>,
+}
+
+impl LoadedSession {
+    /// Converts stored turns back into canonical [`Message`] history for the LLM.
+    pub fn to_messages(&self) -> Vec<Message> {
+        self.turns
+            .iter()
+            .filter_map(|t| match t.role {
+                Role::User => Some(Message::user(t.content.clone())),
+                Role::Assistant => {
+                    let mut content = Vec::new();
+                    if !t.thinking.is_empty() {
+                        content.push(ContentBlock::Thinking {
+                            thinking: t.thinking.clone(),
+                        });
+                    }
+                    if !t.content.is_empty() {
+                        content.push(ContentBlock::Text {
+                            text: t.content.clone(),
+                        });
+                    }
+                    (!content.is_empty()).then_some(Message {
+                        role: Role::Assistant,
+                        content,
+                    })
+                }
+                Role::System | Role::Tool => None,
+            })
+            .collect()
+    }
+}
+
+/// File-backed JSONL session store under `%LOCALAPPDATA%\g-code\sessions`.
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    dir: PathBuf,
+}
+
+impl SessionStore {
+    /// Creates a store rooted at `dir`.
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Creates a new `.jsonl` session file with a derived title from `first_prompt`.
+    pub fn create_session(
+        &self,
+        first_prompt: &str,
+        cwd: &str,
+        profile: &str,
+        model: &str,
+    ) -> io::Result<SessionMeta> {
+        fs::create_dir_all(&self.dir)?;
+        let now = unix_now_secs();
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{now}-{:x}-{seq:02}", std::process::id());
+        let meta = SessionMeta {
+            id: id.clone(),
+            title: derive_title(first_prompt),
+            created_at: now,
+            updated_at: now,
+            cwd: cwd.to_string(),
+            profile: profile.to_string(),
+            model: model.to_string(),
+        };
+        self.append_record(&id, &SessionRecord::Meta(meta.clone()))?;
+        Ok(meta)
+    }
+
+    /// Appends one user or assistant message turn to an existing session.
+    pub fn append_turn(
+        &self,
+        session_id: &str,
+        role: Role,
+        thinking: &str,
+        content: &str,
+    ) -> io::Result<u64> {
+        let now = unix_now_secs();
+        self.append_record(
+            session_id,
+            &SessionRecord::Turn {
+                timestamp: now,
+                role,
+                thinking: thinking.to_string(),
+                content: content.to_string(),
+            },
+        )?;
+        Ok(now)
+    }
+
+    /// Records a mid-session `/model` switch so resuming restores the latest active model.
+    pub fn append_model_change(
+        &self,
+        session_id: &str,
+        profile: &str,
+        model: &str,
+    ) -> io::Result<()> {
+        let now = unix_now_secs();
+        self.append_record(
+            session_id,
+            &SessionRecord::ModelChanged {
+                timestamp: now,
+                profile: profile.to_string(),
+                model: model.to_string(),
+            },
+        )
+    }
+
+    /// Loads a session's metadata, latest model, and turns from disk.
+    pub fn load_session(&self, session_id: &str) -> io::Result<LoadedSession> {
+        let path = self.session_path(session_id);
+        let file = File::open(&path)?;
+        let reader = BufReader::new(file);
+
+        let mut meta: Option<SessionMeta> = None;
+        let mut current_profile = String::new();
+        let mut current_model = String::new();
+        let mut turns = Vec::new();
+
+        for line_res in reader.lines() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(record) = serde_json::from_str::<SessionRecord>(trimmed) else {
+                // Tolerate a truncated trailing line after an abrupt crash.
+                continue;
+            };
+            match record {
+                SessionRecord::Meta(m) => {
+                    current_profile = m.profile.clone();
+                    current_model = m.model.clone();
+                    meta = Some(m);
+                }
+                SessionRecord::Turn {
+                    timestamp,
+                    role,
+                    thinking,
+                    content,
+                } => {
+                    if let Some(m) = &mut meta {
+                        m.updated_at = m.updated_at.max(timestamp);
+                    }
+                    turns.push(RestoredTurn {
+                        role,
+                        thinking,
+                        content,
+                    });
+                }
+                SessionRecord::ModelChanged {
+                    timestamp,
+                    profile,
+                    model,
+                } => {
+                    if let Some(m) = &mut meta {
+                        m.updated_at = m.updated_at.max(timestamp);
+                    }
+                    current_profile = profile;
+                    current_model = model;
+                }
+            }
+        }
+
+        let meta = meta.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("session '{session_id}' missing meta header"),
+            )
+        })?;
+
+        Ok(LoadedSession {
+            meta,
+            current_profile,
+            current_model,
+            turns,
+        })
+    }
+
+    /// Lists all valid sessions sorted newest-first by `updated_at`.
+    pub fn list_sessions(&self) -> io::Result<Vec<SessionSummary>> {
+        if !self.dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let mut summaries = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(loaded) = self.load_session(stem) {
+                summaries.push(SessionSummary {
+                    id: loaded.meta.id,
+                    title: loaded.meta.title,
+                    created_at: loaded.meta.created_at,
+                    updated_at: loaded.meta.updated_at,
+                    cwd: loaded.meta.cwd,
+                    profile: loaded.current_profile,
+                    model: loaded.current_model,
+                    turn_count: loaded.turns.len(),
+                });
+            }
+        }
+
+        summaries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(summaries)
+    }
+
+    /// Returns the most recent session matching `cwd`, or the most recent global session.
+    pub fn latest_for_cwd(&self, cwd: &str) -> io::Result<Option<SessionSummary>> {
+        let all = self.list_sessions()?;
+        if let Some(matched) = all.iter().find(|s| s.cwd.eq_ignore_ascii_case(cwd)) {
+            return Ok(Some(matched.clone()));
+        }
+        Ok(all.into_iter().next())
+    }
+
+    /// Deletes a stored session `.jsonl` file.
+    pub fn delete_session(&self, session_id: &str) -> io::Result<()> {
+        let path = self.session_path(session_id);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn session_path(&self, session_id: &str) -> PathBuf {
+        self.dir.join(format!("{session_id}.jsonl"))
+    }
+
+    fn append_record(&self, session_id: &str, record: &SessionRecord) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.session_path(session_id))?;
+        let json = serde_json::to_string(record).map_err(io::Error::other)?;
+        writeln!(file, "{json}")?;
+        file.flush()
+    }
+}
+
+/// Formats a compact human-readable relative age (`just now`, `5m ago`, `2h ago`, `3d ago`).
+pub fn format_relative_age(updated_at: u64, now: u64) -> String {
+    let diff = now.saturating_sub(updated_at);
+    if diff < 60 {
+        "just now".into()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn derive_title(prompt: &str) -> String {
+    let first_line = prompt.lines().next().unwrap_or("").trim();
+    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title: String = collapsed.chars().take(54).collect();
+    if collapsed.chars().count() > 54 {
+        title.push_str("...");
+    }
+    if title.is_empty() {
+        "Untitled chat".into()
+    } else {
+        title
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> SessionStore {
+        let dir = std::env::temp_dir().join(format!(
+            "g_code_test_{name}_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        SessionStore::new(dir)
+    }
+
+    #[test]
+    fn creates_appends_lists_resumes_and_deletes_sessions() {
+        let store = temp_store("crud");
+
+        let meta = store
+            .create_session(
+                "Explain Rust lifetimes with a tiny example",
+                r"C:\Github\g-code",
+                "nvidia",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            )
+            .unwrap();
+        assert_eq!(meta.title, "Explain Rust lifetimes with a tiny example");
+
+        store
+            .append_turn(&meta.id, Role::User, "", "Explain Rust lifetimes")
+            .unwrap();
+        store
+            .append_turn(&meta.id, Role::Assistant, "Think about &'a", "A lifetime ties borrows.")
+            .unwrap();
+        store
+            .append_model_change(&meta.id, "openrouter", "nvidia/nemotron-3.5-super-vl:free")
+            .unwrap();
+
+        let list = store.list_sessions().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].turn_count, 2);
+        assert_eq!(list[0].profile, "openrouter");
+        assert_eq!(list[0].model, "nvidia/nemotron-3.5-super-vl:free");
+
+        let loaded = store.load_session(&meta.id).unwrap();
+        assert_eq!(loaded.turns.len(), 2);
+        let msgs = loaded.to_messages();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text(), "Explain Rust lifetimes");
+        assert_eq!(msgs[1].text(), "A lifetime ties borrows.");
+
+        store.delete_session(&meta.id).unwrap();
+        assert!(store.list_sessions().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn tolerates_truncated_crash_line_at_end_of_jsonl() {
+        let store = temp_store("crash_tail");
+        let meta = store
+            .create_session("Crash test", "/work", "nvidia", "m1")
+            .unwrap();
+        store.append_turn(&meta.id, Role::User, "", "hi").unwrap();
+
+        // Simulate abrupt power loss mid-write.
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(store.dir().join(format!("{}.jsonl", meta.id)))
+            .unwrap();
+        writeln!(file, "{{\"type\":\"turn\",\"broken\":").unwrap();
+
+        let loaded = store.load_session(&meta.id).unwrap();
+        assert_eq!(loaded.turns.len(), 1);
+
+        let _ = fs::remove_dir_all(store.dir());
+    }
+}

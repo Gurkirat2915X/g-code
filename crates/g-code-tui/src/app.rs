@@ -1,0 +1,1498 @@
+//! Pure state machine, session persistence hooks, slash-command handling, and unit tests.
+
+use std::collections::BTreeMap;
+
+use ratatui::layout::{Position, Rect};
+
+use g_code_core::storage::unix_now_secs;
+use g_code_core::{
+    AppConfig, AppPaths, AuthStore, CompletionRequest, Message, ProviderEvent, ProviderKind,
+    ProviderProfile, Role, SessionStore, StopReason, StreamAccumulator, TokenUsage,
+};
+
+use crate::help::{HelpModalState, ScreenContext};
+use crate::picker::{ModelPickerState, PickerFocus};
+use crate::sessions::SessionPickerState;
+use crate::setup::{SetupMode, SetupWizardState};
+use crate::widgets::TextInput;
+
+const CHAT_SYSTEM_PROMPT: &str =
+    "You are g-code, a helpful, concise Rust and software engineering assistant.";
+
+/// Built-in slash commands shown in `/` autocomplete suggestions.
+pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/new", "Start a new chat session (Ctrl+L)"),
+    ("/model", "Open provider & model picker (Ctrl+M)"),
+    ("/sessions", "Resume or manage saved chats (Ctrl+S)"),
+    ("/setup", "Configure providers & test API keys"),
+    ("/secret", "Toggle Secret Mode (stealth theme, no saving)"),
+    ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
+    ("/clear", "Clear current chat (Ctrl+L)"),
+    ("/help", "Open contextual options & shortcuts dialog (Ctrl+H)"),
+    ("/exit", "Exit g-code"),
+    ("/quit", "Exit g-code"),
+];
+
+/// Launch-time options passed from `g-code-cli` into `run_tui`.
+#[derive(Debug, Clone, Default)]
+pub struct TuiLaunchOptions {
+    pub initial_target: Option<String>,
+    pub secret_mode: bool,
+    pub continue_latest: bool,
+    pub open_sessions_on_start: bool,
+    pub resume_session_id: Option<String>,
+    pub open_setup_on_start: bool,
+}
+
+/// Visual role of an item in the TUI transcript pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    User,
+    Assistant,
+    System,
+}
+
+/// Single rendered turn or notice shown in the chat transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatEntry {
+    pub role: ChatRole,
+    pub thinking: String,
+    pub content: String,
+}
+
+/// Action returned to the async event loop after submitting composer text.
+#[derive(Debug)]
+pub enum SubmitAction {
+    StartStream {
+        profile_name: String,
+        profile: ProviderProfile,
+        api_key: String,
+        request: CompletionRequest,
+    },
+    OpenModelPicker {
+        profile: String,
+    },
+    OpenSetup,
+    Quit,
+}
+
+/// Action returned to the async event loop after a left mouse click.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClickAction {
+    Redraw,
+    SubmitComposer,
+    CancelStream,
+    OpenModelPicker(String),
+    FetchCatalog(String),
+    RefreshCatalog(String),
+    RunCommand(&'static str),
+    SetupAction(&'static str),
+}
+
+/// Screen rectangles recorded during rendering so mouse clicks hit exact UI controls.
+#[derive(Debug, Default, Clone)]
+pub struct UiHitboxes {
+    pub model_badge: Option<Rect>,
+    pub thinking_badge: Option<Rect>,
+    pub secret_badge: Option<Rect>,
+    pub scrollbar_track: Option<Rect>,
+    pub composer_text_area: Option<Rect>,
+    pub composer_h_scroll: usize,
+    pub send_or_cancel_btn: Option<Rect>,
+    pub thinking_rows: Vec<Rect>,
+    pub command_rows: Vec<(Rect, &'static str)>,
+    pub footer_actions: Vec<(Rect, &'static str)>,
+    pub picker_modal: Option<Rect>,
+    pub picker_provider_panel: Option<Rect>,
+    pub picker_model_panel: Option<Rect>,
+    pub picker_provider_search: Option<Rect>,
+    pub picker_provider_tabs: Vec<(Rect, String)>,
+    pub picker_free_toggle: Option<Rect>,
+    pub picker_refresh_btn: Option<Rect>,
+    pub picker_search_area: Option<Rect>,
+    pub picker_model_rows: Vec<(Rect, usize)>,
+    pub picker_use_btn: Option<Rect>,
+    pub picker_focus_btn: Option<Rect>,
+    pub picker_close_btn: Option<Rect>,
+    pub picker_add_provider_btn: Option<Rect>,
+    pub sessions_modal: Option<Rect>,
+    pub sessions_cwd_toggle: Option<Rect>,
+    pub sessions_new_btn: Option<Rect>,
+    pub sessions_search_area: Option<Rect>,
+    pub sessions_rows: Vec<(Rect, usize)>,
+    pub sessions_resume_btn: Option<Rect>,
+    pub sessions_delete_btn: Option<Rect>,
+    pub sessions_close_btn: Option<Rect>,
+    pub setup_modal: Option<Rect>,
+    pub setup_rows: Vec<(Rect, usize)>,
+    pub setup_actions: Vec<(Rect, &'static str)>,
+    pub help_modal: Option<Rect>,
+    pub help_rows: Vec<(Rect, usize)>,
+    pub help_run_btn: Option<Rect>,
+    pub help_close_btn: Option<Rect>,
+}
+
+/// UI and conversation state backed by optional JSONL session persistence.
+#[derive(Debug)]
+pub struct AppState {
+    pub config: AppConfig,
+    pub dotenv: BTreeMap<String, String>,
+    pub auth: AuthStore,
+    pub paths: AppPaths,
+    pub current_cwd: String,
+    pub session_store: Option<SessionStore>,
+    pub active_session_id: Option<String>,
+    pub secret_mode: bool,
+    pub active_profile: String,
+    pub active_model: String,
+    pub history: Vec<Message>,
+    pub entries: Vec<ChatEntry>,
+    pub composer: TextInput,
+    pub scroll_from_bottom: u16,
+    pub max_scroll: u16,
+    pub show_thinking: bool,
+    pub is_streaming: bool,
+    pub tick_count: usize,
+    pub last_usage: Option<TokenUsage>,
+    pub last_stop: Option<StopReason>,
+    pub status_notice: String,
+    pub picker: ModelPickerState,
+    pub sessions_picker: SessionPickerState,
+    pub setup: SetupWizardState,
+    pub help: HelpModalState,
+    pub hitboxes: UiHitboxes,
+    accumulator: Option<StreamAccumulator>,
+}
+
+impl AppState {
+    /// Initializes TUI state from global config, `.env`, auth store, and launch options.
+    pub fn new(
+        config: AppConfig,
+        dotenv: BTreeMap<String, String>,
+        auth: AuthStore,
+        paths: AppPaths,
+        current_cwd: String,
+        enable_storage: bool,
+        opts: &TuiLaunchOptions,
+    ) -> Self {
+        let mut entries = Vec::new();
+        let session_store = enable_storage.then(|| SessionStore::new(paths.sessions_dir()));
+
+        let (active_profile, active_model, status_notice) =
+            match config.resolve_target(opts.initial_target.as_deref()) {
+                Ok((name, profile, model)) => {
+                    let notice = match profile.resolve_api_key_with_sources(name, &dotenv, &auth) {
+                        Ok(_) => "Ready".to_string(),
+                        Err(err) => {
+                            if !opts.open_setup_on_start {
+                                entries.push(ChatEntry {
+                                    role: ChatRole::System,
+                                    thinking: String::new(),
+                                    content: format!("{err} (run /setup to add a key)"),
+                                });
+                            }
+                            format!("Missing {}", profile.api_key_env)
+                        }
+                    };
+                    (name.to_string(), model, notice)
+                }
+                Err(err) => {
+                    entries.push(ChatEntry {
+                        role: ChatRole::System,
+                        thinking: String::new(),
+                        content: format!("{err}; falling back to default profile."),
+                    });
+                    let fallback = &config.default_profile;
+                    let model = config
+                        .profiles
+                        .get(fallback)
+                        .map(|p| p.default_model.clone())
+                        .unwrap_or_default();
+                    (fallback.clone(), model, "Ready".to_string())
+                }
+            };
+
+        let picker = ModelPickerState::new(&config, &dotenv, &auth);
+
+        Self {
+            config,
+            dotenv,
+            auth,
+            paths,
+            current_cwd,
+            session_store,
+            active_session_id: None,
+            secret_mode: opts.secret_mode,
+            active_profile,
+            active_model,
+            history: Vec::new(),
+            entries,
+            composer: TextInput::default(),
+            scroll_from_bottom: 0,
+            max_scroll: 0,
+            show_thinking: false,
+            is_streaming: false,
+            tick_count: 0,
+            last_usage: None,
+            last_stop: None,
+            status_notice,
+            picker,
+            sessions_picker: SessionPickerState::default(),
+            setup: SetupWizardState::default(),
+            help: HelpModalState::default(),
+            hitboxes: UiHitboxes::default(),
+            accumulator: None,
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.tick_count = self.tick_count.wrapping_add(1);
+    }
+
+    pub fn current_screen(&self) -> ScreenContext {
+        if self.setup.open {
+            ScreenContext::SetupWizard
+        } else if self.sessions_picker.open {
+            ScreenContext::SessionPicker
+        } else if self.picker.open {
+            ScreenContext::ModelPicker
+        } else {
+            ScreenContext::Chat
+        }
+    }
+
+    /// Refreshes provider list and status notice after saving Setup Wizard edits.
+    pub fn refresh_after_config_change(&mut self) {
+        self.picker
+            .sync_providers(&self.config, &self.dotenv, &self.auth);
+        self.setup.sync_providers(&self.config);
+        if let Some(prof) = self.config.profiles.get(&self.active_profile) {
+            if prof
+                .resolve_api_key_with_sources(&self.active_profile, &self.dotenv, &self.auth)
+                .is_ok()
+            {
+                self.status_notice = "Ready".into();
+            }
+        }
+    }
+
+    /// Toggles Secret Mode (stealth theme + disables writing chat history to disk).
+    pub fn toggle_secret_mode(&mut self) {
+        self.secret_mode = !self.secret_mode;
+        if self.secret_mode {
+            self.active_session_id = None;
+            self.status_notice = "Secret Mode (no disk history)".into();
+            self.push_system("Secret Mode ON: stealth theme enabled; new messages are not saved to disk.");
+        } else {
+            self.status_notice = "Ready".into();
+            self.push_system("Secret Mode OFF: chat saving resumed for new turns.");
+        }
+    }
+
+    /// Opens the Session Resume picker populated from `SessionStore`.
+    pub fn open_session_picker(&mut self) {
+        let sessions = self
+            .session_store
+            .as_ref()
+            .and_then(|s| s.list_sessions().ok())
+            .unwrap_or_default();
+        self.sessions_picker
+            .open_with(sessions, self.current_cwd.clone(), unix_now_secs());
+    }
+
+    /// Loads a stored session from disk into the active chat view.
+    pub fn resume_session(&mut self, session_id: &str) {
+        let Some(store) = &self.session_store else {
+            return;
+        };
+        match store.load_session(session_id) {
+            Ok(loaded) => {
+                self.history = loaded.to_messages();
+                self.entries = loaded
+                    .turns
+                    .into_iter()
+                    .map(|t| ChatEntry {
+                        role: match t.role {
+                            Role::User => ChatRole::User,
+                            Role::Assistant => ChatRole::Assistant,
+                            Role::System | Role::Tool => ChatRole::System,
+                        },
+                        thinking: t.thinking,
+                        content: t.content,
+                    })
+                    .collect();
+                self.active_session_id = Some(loaded.meta.id);
+                self.secret_mode = false;
+                self.scroll_from_bottom = 0;
+                if let Some(prof) = self.config.profiles.get(&loaded.current_profile) {
+                    self.active_profile = loaded.current_profile;
+                    self.active_model = loaded.current_model;
+                    self.status_notice = if prof
+                        .resolve_api_key_with_sources(&self.active_profile, &self.dotenv, &self.auth)
+                        .is_ok()
+                    {
+                        "Resumed".into()
+                    } else {
+                        format!("Missing {}", prof.api_key_env)
+                    };
+                } else {
+                    self.status_notice = "Resumed".into();
+                }
+            }
+            Err(err) => {
+                self.push_system(format!("Failed to resume session '{session_id}': {err}"));
+            }
+        }
+    }
+
+    /// Deletes a session file and removes it from the Session Picker list.
+    pub fn delete_selected_session(&mut self) {
+        let Some(id) = self.sessions_picker.selected_session_id() else {
+            return;
+        };
+        if let Some(store) = &self.session_store {
+            if let Err(err) = store.delete_session(&id) {
+                self.push_system(format!("Failed to delete session: {err}"));
+                return;
+            }
+        }
+        if self.active_session_id.as_deref() == Some(id.as_str()) {
+            self.active_session_id = None;
+        }
+        self.sessions_picker.remove_by_id(&id);
+    }
+
+    /// Returns matching slash commands when the user is typing a `/...` command prefix.
+    pub fn matching_commands(&self) -> Vec<(&'static str, &'static str)> {
+        if self.is_streaming
+            || !self.composer.text.starts_with('/')
+            || self.composer.text.contains(' ')
+        {
+            return Vec::new();
+        }
+        let prefix = self.composer.text.as_str();
+        SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|(cmd, _)| cmd.starts_with(prefix))
+            .collect()
+    }
+
+    pub fn autocomplete_command(&mut self) {
+        if let Some((cmd, _)) = self.matching_commands().first().copied() {
+            self.composer.set(cmd);
+        }
+    }
+
+    pub fn open_model_picker(&mut self, profile: &str, query: &str) {
+        self.picker
+            .sync_providers(&self.config, &self.dotenv, &self.auth);
+        self.picker.open_for(profile, query);
+    }
+
+    pub fn open_default_model_picker(&mut self, profile: &str, return_to_setup: bool) {
+        self.picker
+            .sync_providers(&self.config, &self.dotenv, &self.auth);
+        self.picker.open_for_default(profile, return_to_setup);
+    }
+
+    pub fn close_picker(&mut self) {
+        let return_to_setup = self.picker.return_to_setup;
+        self.picker.close();
+        if return_to_setup {
+            self.setup.sync_providers(&self.config);
+            self.setup.mode = SetupMode::Browse;
+            self.setup.open = true;
+        }
+    }
+
+    pub fn confirm_picker_selection(&mut self) {
+        let Some((profile_name, model_id)) = self.picker.selected_target() else {
+            return;
+        };
+        let pick_default = self.picker.pick_default_mode;
+        let return_to_setup = self.picker.return_to_setup;
+        self.picker.close();
+        if pick_default {
+            self.apply_default_model_selection(&profile_name, model_id, return_to_setup);
+        } else {
+            self.apply_model_selection(&profile_name, model_id);
+        }
+    }
+
+    pub fn apply_default_model_selection(
+        &mut self,
+        profile_name: &str,
+        model: String,
+        return_to_setup: bool,
+    ) {
+        let Some(prof) = self.config.profiles.get_mut(profile_name) else {
+            self.push_system(format!("Unknown provider profile '{profile_name}'"));
+            return;
+        };
+        prof.default_model = model.clone();
+        self.config.default_profile = profile_name.to_string();
+        self.setup.default_explicitly_chosen = true;
+
+        let save_err = self.config.save_to_path(&self.paths.config_file()).err();
+        self.apply_model_selection(profile_name, model.clone());
+        if let Some(ref err) = save_err {
+            self.push_system(format!("Default updated in memory (config save failed: {err})"));
+        } else {
+            self.push_system(format!("Default saved: {profile_name}:{model}"));
+        }
+
+        if return_to_setup {
+            self.setup.sync_providers(&self.config);
+            self.setup.mode = SetupMode::Browse;
+            self.setup.open = true;
+            self.setup.status_line = if let Some(err) = save_err {
+                format!("Default set to {profile_name}:{model} (save failed: {err})")
+            } else {
+                format!("Default set to {profile_name}:{model}.")
+            };
+        }
+    }
+
+    pub fn apply_model_selection(&mut self, profile_name: &str, model: String) {
+        let Some(profile) = self.config.profiles.get(profile_name) else {
+            self.push_system(format!("Unknown provider profile '{profile_name}'"));
+            return;
+        };
+
+        let (notice, warning) =
+            match profile.resolve_api_key_with_sources(profile_name, &self.dotenv, &self.auth) {
+                Ok(_) => ("Ready".to_string(), None),
+                Err(err) => (
+                    format!("Missing {}", profile.api_key_env),
+                    Some(format!("Warning: {err}")),
+                ),
+            };
+        if let Some(msg) = warning {
+            self.push_system(msg);
+        }
+
+        self.active_profile = profile_name.to_string();
+        self.active_model = model.clone();
+        self.status_notice = notice;
+
+        if !self.secret_mode {
+            if let (Some(store), Some(id)) = (&self.session_store, &self.active_session_id) {
+                let _ = store.append_model_change(id, profile_name, &model);
+            }
+        }
+        self.push_system(format!("Switched to {profile_name}:{model}"));
+    }
+
+    pub fn toggle_thinking(&mut self) {
+        self.show_thinking = !self.show_thinking;
+        if !self.is_streaming {
+            self.status_notice = if self.show_thinking {
+                "Thinking expanded".into()
+            } else {
+                "Thinking minimized".into()
+            };
+        }
+    }
+
+    pub fn clear_chat(&mut self) {
+        self.history.clear();
+        self.entries.clear();
+        self.active_session_id = None;
+        self.last_usage = None;
+        self.last_stop = None;
+        self.scroll_from_bottom = 0;
+        if let Ok((name, profile, model)) = self.config.resolve_target(None) {
+            self.active_profile = name.to_string();
+            self.active_model = model;
+            self.status_notice = if self.secret_mode {
+                "Secret Mode".into()
+            } else if profile
+                .resolve_api_key_with_sources(name, &self.dotenv, &self.auth)
+                .is_ok()
+            {
+                "Ready".into()
+            } else {
+                format!("Missing {}", profile.api_key_env)
+            };
+        } else {
+            self.status_notice = if self.secret_mode {
+                "Secret Mode".into()
+            } else {
+                "Ready".into()
+            };
+        }
+    }
+
+    pub fn scroll_up(&mut self, lines: u16) {
+        self.scroll_from_bottom = self
+            .scroll_from_bottom
+            .saturating_add(lines)
+            .min(self.max_scroll);
+    }
+
+    pub fn scroll_down(&mut self, lines: u16) {
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
+    }
+
+    pub fn clamp_scroll(&mut self, max_scroll: u16) {
+        self.max_scroll = max_scroll;
+        self.scroll_from_bottom = self.scroll_from_bottom.min(max_scroll);
+    }
+
+    pub fn set_cursor_from_click(&mut self, click_x: u16) {
+        if let Some(area) = self.hitboxes.composer_text_area {
+            self.composer
+                .set_cursor_from_click(area.x, click_x, self.hitboxes.composer_h_scroll);
+        }
+    }
+
+    /// Processes a left mouse click against recorded [`UiHitboxes`].
+    pub fn handle_left_click(&mut self, col: u16, row: u16) -> Option<ClickAction> {
+        let pos = Position::new(col, row);
+
+        if self.help.open {
+            if self
+                .hitboxes
+                .help_close_btn
+                .is_some_and(|r| r.contains(pos))
+                || self.hitboxes.help_modal.is_some_and(|m| !m.contains(pos))
+            {
+                self.help.close();
+                return Some(ClickAction::Redraw);
+            }
+            if self.hitboxes.help_run_btn.is_some_and(|r| r.contains(pos)) {
+                if let Some(cmd) = self.help.selected_command() {
+                    self.help.close();
+                    return Some(ClickAction::RunCommand(cmd));
+                }
+                return None;
+            }
+            for (rect, idx) in &self.hitboxes.help_rows {
+                if rect.contains(pos) {
+                    if self.help.selected_idx == *idx {
+                        if let Some(cmd) = self.help.selected_command() {
+                            self.help.close();
+                            return Some(ClickAction::RunCommand(cmd));
+                        }
+                    } else {
+                        self.help.selected_idx = *idx;
+                    }
+                    return Some(ClickAction::Redraw);
+                }
+            }
+            return None;
+        }
+
+        if self.setup.open {
+            for (rect, cmd) in &self.hitboxes.footer_actions {
+                if rect.contains(pos) && *cmd == "/help" {
+                    self.help.toggle(ScreenContext::SetupWizard);
+                    return Some(ClickAction::Redraw);
+                }
+            }
+            for (rect, action) in &self.hitboxes.setup_actions {
+                if rect.contains(pos) {
+                    return Some(ClickAction::SetupAction(*action));
+                }
+            }
+            if matches!(self.setup.mode, SetupMode::Browse) {
+                for (rect, idx) in &self.hitboxes.setup_rows {
+                    if rect.contains(pos) {
+                        if self.setup.selected_idx == *idx {
+                            return Some(ClickAction::SetupAction("setup_edit"));
+                        }
+                        self.setup.selected_idx = *idx;
+                        return Some(ClickAction::Redraw);
+                    }
+                }
+            }
+            if self.hitboxes.setup_modal.is_some_and(|m| !m.contains(pos)) {
+                return Some(ClickAction::SetupAction("setup_save"));
+            }
+            return None;
+        }
+
+        if self.sessions_picker.open {
+            for (rect, cmd) in &self.hitboxes.footer_actions {
+                if rect.contains(pos) && *cmd == "/help" {
+                    self.help.toggle(ScreenContext::SessionPicker);
+                    return Some(ClickAction::Redraw);
+                }
+            }
+            if self
+                .hitboxes
+                .sessions_cwd_toggle
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.sessions_picker.toggle_cwd_only();
+                return Some(ClickAction::Redraw);
+            }
+            if self
+                .hitboxes
+                .sessions_new_btn
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.sessions_picker.close();
+                self.clear_chat();
+                return Some(ClickAction::Redraw);
+            }
+            if self
+                .hitboxes
+                .sessions_resume_btn
+                .is_some_and(|r| r.contains(pos))
+            {
+                if let Some(id) = self.sessions_picker.selected_session_id() {
+                    self.sessions_picker.close();
+                    self.resume_session(&id);
+                }
+                return Some(ClickAction::Redraw);
+            }
+            if self
+                .hitboxes
+                .sessions_delete_btn
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.delete_selected_session();
+                return Some(ClickAction::Redraw);
+            }
+            if self
+                .hitboxes
+                .sessions_close_btn
+                .is_some_and(|r| r.contains(pos))
+                || self
+                    .hitboxes
+                    .sessions_modal
+                    .is_some_and(|m| !m.contains(pos))
+            {
+                self.sessions_picker.close();
+                return Some(ClickAction::Redraw);
+            }
+            if let Some(search_rect) = self.hitboxes.sessions_search_area {
+                if search_rect.contains(pos) {
+                    self.sessions_picker
+                        .search
+                        .set_cursor_from_click(search_rect.x, col, 0);
+                    return Some(ClickAction::Redraw);
+                }
+            }
+            for (rect, filtered_idx) in &self.hitboxes.sessions_rows {
+                if rect.contains(pos) {
+                    if self.sessions_picker.selected_idx == *filtered_idx {
+                        if let Some(id) = self.sessions_picker.selected_session_id() {
+                            self.sessions_picker.close();
+                            self.resume_session(&id);
+                        }
+                    } else {
+                        self.sessions_picker.selected_idx = *filtered_idx;
+                    }
+                    return Some(ClickAction::Redraw);
+                }
+            }
+            return None;
+        }
+
+        if self.picker.open {
+            for (rect, name) in &self.hitboxes.picker_provider_tabs {
+                if rect.contains(pos) {
+                    let chosen = name.clone();
+                    self.picker.focus = PickerFocus::Providers;
+                    self.picker.select_provider(&chosen);
+                    return Some(ClickAction::FetchCatalog(chosen));
+                }
+            }
+
+            if self
+                .hitboxes
+                .picker_add_provider_btn
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.picker.close();
+                self.setup.open_with(&self.config, false);
+                return Some(ClickAction::Redraw);
+            }
+
+            if self
+                .hitboxes
+                .picker_focus_btn
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.picker.toggle_focus();
+                return Some(ClickAction::Redraw);
+            }
+
+            if let Some(psearch) = self.hitboxes.picker_provider_search {
+                if psearch.contains(pos) {
+                    self.picker.focus = PickerFocus::Providers;
+                    self.picker
+                        .provider_search
+                        .set_cursor_from_click(psearch.x, col, 0);
+                    return Some(ClickAction::Redraw);
+                }
+            }
+
+            if self
+                .hitboxes
+                .picker_free_toggle
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.picker.focus = PickerFocus::Models;
+                self.picker.toggle_free_only();
+                return Some(ClickAction::Redraw);
+            }
+
+            if self
+                .hitboxes
+                .picker_refresh_btn
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.picker.focus = PickerFocus::Models;
+                return Some(ClickAction::RefreshCatalog(
+                    self.picker.active_provider().to_string(),
+                ));
+            }
+
+            if let Some(search_rect) = self.hitboxes.picker_search_area {
+                if search_rect.contains(pos) {
+                    self.picker.focus = PickerFocus::Models;
+                    self.picker
+                        .search
+                        .set_cursor_from_click(search_rect.x, col, 0);
+                    return Some(ClickAction::Redraw);
+                }
+            }
+
+            if self
+                .hitboxes
+                .picker_use_btn
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.confirm_picker_selection();
+                return Some(ClickAction::Redraw);
+            }
+
+            if self
+                .hitboxes
+                .picker_close_btn
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.close_picker();
+                return Some(ClickAction::Redraw);
+            }
+
+            for (rect, cmd) in &self.hitboxes.footer_actions {
+                if rect.contains(pos) && *cmd == "/help" {
+                    self.help.toggle(ScreenContext::ModelPicker);
+                    return Some(ClickAction::Redraw);
+                }
+            }
+
+            for (rect, filtered_idx) in &self.hitboxes.picker_model_rows {
+                if rect.contains(pos) {
+                    self.picker.focus = PickerFocus::Models;
+                    if self.picker.selected_idx == *filtered_idx {
+                        self.confirm_picker_selection();
+                    } else {
+                        self.picker.selected_idx = *filtered_idx;
+                    }
+                    return Some(ClickAction::Redraw);
+                }
+            }
+
+            if self
+                .hitboxes
+                .picker_provider_panel
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.picker.focus = PickerFocus::Providers;
+                return Some(ClickAction::Redraw);
+            }
+            if self
+                .hitboxes
+                .picker_model_panel
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.picker.focus = PickerFocus::Models;
+                return Some(ClickAction::Redraw);
+            }
+
+            if self
+                .hitboxes
+                .picker_modal
+                .is_some_and(|modal| !modal.contains(pos))
+            {
+                self.close_picker();
+                return Some(ClickAction::Redraw);
+            }
+
+            return None;
+        }
+
+        if !self.is_streaming
+            && self
+                .hitboxes
+                .model_badge
+                .is_some_and(|r| r.contains(pos))
+        {
+            let profile = self.active_profile.clone();
+            self.open_model_picker(&profile, "");
+            return Some(ClickAction::OpenModelPicker(profile));
+        }
+
+        if self
+            .hitboxes
+            .secret_badge
+            .is_some_and(|r| r.contains(pos))
+        {
+            self.toggle_secret_mode();
+            return Some(ClickAction::Redraw);
+        }
+
+        if self
+            .hitboxes
+            .thinking_badge
+            .is_some_and(|r| r.contains(pos))
+            || self.hitboxes.thinking_rows.iter().any(|r| r.contains(pos))
+        {
+            self.toggle_thinking();
+            return Some(ClickAction::Redraw);
+        }
+
+        if self
+            .hitboxes
+            .send_or_cancel_btn
+            .is_some_and(|r| r.contains(pos))
+        {
+            return if self.is_streaming {
+                Some(ClickAction::CancelStream)
+            } else {
+                Some(ClickAction::SubmitComposer)
+            };
+        }
+
+        if let Some(track) = self.hitboxes.scrollbar_track {
+            if track.contains(pos) {
+                let mid = track.y + track.height / 2;
+                if row < mid {
+                    self.scroll_up(10);
+                } else {
+                    self.scroll_down(10);
+                }
+                return Some(ClickAction::Redraw);
+            }
+        }
+
+        for (rect, cmd) in &self.hitboxes.command_rows {
+            if rect.contains(pos) {
+                let cmd_str = *cmd;
+                self.composer.set(cmd_str);
+                return Some(ClickAction::RunCommand(cmd_str));
+            }
+        }
+
+        for (rect, cmd) in &self.hitboxes.footer_actions {
+            if rect.contains(pos) {
+                let cmd_str = *cmd;
+                if cmd_str == "cancel" {
+                    return Some(ClickAction::CancelStream);
+                }
+                if cmd_str == "/help" {
+                    self.help.toggle(ScreenContext::Chat);
+                    return Some(ClickAction::Redraw);
+                }
+                if !self.is_streaming || cmd_str == "/thinking" || cmd_str == "/quit" {
+                    self.composer.set(cmd_str);
+                    return Some(ClickAction::RunCommand(cmd_str));
+                }
+                return None;
+            }
+        }
+
+        if self
+            .hitboxes
+            .composer_text_area
+            .is_some_and(|r| r.contains(pos))
+        {
+            self.set_cursor_from_click(col);
+            return Some(ClickAction::Redraw);
+        }
+
+        None
+    }
+
+    /// Submits the current composer buffer as either a slash command or a chat turn.
+    pub fn submit_input(&mut self) -> Option<SubmitAction> {
+        let trimmed = self.composer.text.trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.is_streaming && !trimmed.starts_with("/quit") && !trimmed.starts_with("/exit") {
+            self.status_notice = "Streaming (Esc/Ctrl+C to cancel)".into();
+            return None;
+        }
+
+        self.composer.clear();
+
+        if trimmed.starts_with('/') {
+            return self.handle_slash_command(&trimmed);
+        }
+
+        let target_spec = format!("{}:{}", self.active_profile, self.active_model);
+        let (profile_name, profile, model) = match self.config.resolve_target(Some(&target_spec)) {
+            Ok((name, prof, model)) => (name.to_string(), prof.clone(), model),
+            Err(err) => {
+                self.push_system(format!("Error: {err}"));
+                return None;
+            }
+        };
+
+        if profile.kind != ProviderKind::OpenAiCompat {
+            self.push_system(format!(
+                "Profile '{profile_name}' ({:?}) is not wired yet in v0.1.0; switch with /model.",
+                profile.kind
+            ));
+            return None;
+        }
+
+        let api_key = match profile.resolve_api_key_with_sources(
+            &profile_name,
+            &self.dotenv,
+            &self.auth,
+        ) {
+            Ok((key, _)) => key,
+            Err(err) => {
+                self.push_system(format!("Error: {err} (run /setup to configure)"));
+                self.status_notice = format!("Missing {}", profile.api_key_env);
+                return None;
+            }
+        };
+
+        if !self.secret_mode {
+            if let Some(store) = &self.session_store {
+                if self.active_session_id.is_none() {
+                    if let Ok(meta) = store.create_session(
+                        &trimmed,
+                        &self.current_cwd,
+                        &profile_name,
+                        &model,
+                    ) {
+                        self.active_session_id = Some(meta.id);
+                    }
+                }
+                if let Some(id) = &self.active_session_id {
+                    let _ = store.append_turn(id, Role::User, "", &trimmed);
+                }
+            }
+        }
+
+        self.history.push(Message::user(&trimmed));
+        self.entries.push(ChatEntry {
+            role: ChatRole::User,
+            thinking: String::new(),
+            content: trimmed,
+        });
+        self.entries.push(ChatEntry {
+            role: ChatRole::Assistant,
+            thinking: String::new(),
+            content: String::new(),
+        });
+
+        self.is_streaming = true;
+        self.tick_count = 0;
+        self.scroll_from_bottom = 0;
+        self.status_notice = "Streaming".into();
+        self.accumulator = Some(StreamAccumulator::new());
+
+        let request =
+            CompletionRequest::new(model, self.history.clone()).with_system(CHAT_SYSTEM_PROMPT);
+
+        Some(SubmitAction::StartStream {
+            profile_name,
+            profile,
+            api_key,
+            request,
+        })
+    }
+
+    pub fn on_provider_event(&mut self, event: ProviderEvent) {
+        if let Some(acc) = &mut self.accumulator {
+            acc.push(&event);
+        }
+
+        match event {
+            ProviderEvent::ThinkingDelta(delta) => {
+                if let Some(last) = self.entries.last_mut() {
+                    if last.role == ChatRole::Assistant {
+                        last.thinking.push_str(&delta);
+                    }
+                }
+            }
+            ProviderEvent::TextDelta(delta) => {
+                if let Some(last) = self.entries.last_mut() {
+                    if last.role == ChatRole::Assistant {
+                        last.content.push_str(&delta);
+                    }
+                }
+            }
+            ProviderEvent::Usage(usage) => {
+                self.last_usage = Some(usage);
+            }
+            ProviderEvent::Done(reason) => {
+                self.last_stop = Some(reason);
+                self.finish_stream();
+            }
+            ProviderEvent::ToolCallStart { .. } | ProviderEvent::ToolCallArgsDelta { .. } => {}
+        }
+    }
+
+    pub fn fail_stream(&mut self, err: &str) {
+        self.is_streaming = false;
+        self.accumulator = None;
+        self.pop_unanswered_user_turn();
+        self.push_system(format!("Stream error: {err}"));
+        self.status_notice = "Error".into();
+    }
+
+    pub fn cancel_stream(&mut self) {
+        if !self.is_streaming {
+            return;
+        }
+        self.is_streaming = false;
+        self.accumulator = None;
+        self.pop_unanswered_user_turn();
+
+        if let Some(last) = self.entries.last_mut() {
+            if last.role == ChatRole::Assistant {
+                if last.content.is_empty() && last.thinking.is_empty() {
+                    last.content.push_str("[cancelled]");
+                } else {
+                    last.content.push_str("\n[cancelled]");
+                }
+            }
+        }
+        self.status_notice = "Cancelled".into();
+    }
+
+    fn finish_stream(&mut self) {
+        self.is_streaming = false;
+        if let Some(acc) = self.accumulator.take() {
+            match acc.finish() {
+                Ok(msg) if !msg.content.is_empty() => {
+                    if !self.secret_mode {
+                        if let (Some(store), Some(id)) =
+                            (&self.session_store, &self.active_session_id)
+                        {
+                            let thinking = self
+                                .entries
+                                .last()
+                                .map(|e| e.thinking.as_str())
+                                .unwrap_or("");
+                            let text = msg.text();
+                            let _ = store.append_turn(id, Role::Assistant, thinking, &text);
+                        }
+                    }
+                    self.history.push(msg);
+                }
+                Ok(_) => {
+                    self.pop_unanswered_user_turn();
+                }
+                Err(err) => {
+                    self.pop_unanswered_user_turn();
+                    self.push_system(format!("Finalize error: {err}"));
+                }
+            }
+        }
+        self.status_notice = if self.secret_mode {
+            "Secret Mode".into()
+        } else {
+            "Ready".into()
+        };
+    }
+
+    fn pop_unanswered_user_turn(&mut self) {
+        if matches!(
+            self.history.last(),
+            Some(msg) if msg.role == Role::User
+        ) {
+            self.history.pop();
+        }
+    }
+
+    fn handle_slash_command(&mut self, input: &str) -> Option<SubmitAction> {
+        let mut parts = input.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().map(str::trim).unwrap_or("");
+
+        match cmd {
+            "/quit" | "/exit" => return Some(SubmitAction::Quit),
+            "/new" | "/clear" => self.clear_chat(),
+            "/thinking" => self.toggle_thinking(),
+            "/secret" => self.toggle_secret_mode(),
+            "/normal" => {
+                if self.secret_mode {
+                    self.toggle_secret_mode();
+                } else {
+                    self.push_system("Already in normal mode.");
+                }
+            }
+            "/sessions" | "/resume" => self.open_session_picker(),
+            "/setup" => {
+                self.setup.open_with(&self.config, false);
+                return Some(SubmitAction::OpenSetup);
+            }
+            "/help" => self.help.toggle(ScreenContext::Chat),
+            "/model" => return self.handle_model_command(arg),
+            other => {
+                self.push_system(format!(
+                    "Unknown command '{other}'. Press Ctrl+H or type /help for options."
+                ));
+            }
+        }
+        None
+    }
+
+    fn handle_model_command(&mut self, arg: &str) -> Option<SubmitAction> {
+        if arg.is_empty() {
+            let profile = self.active_profile.clone();
+            self.open_model_picker(&profile, "");
+            return Some(SubmitAction::OpenModelPicker { profile });
+        }
+
+        if arg.contains(':') {
+            if let Ok((name, profile, model)) = self.config.resolve_target(Some(arg)) {
+                if profile.kind != ProviderKind::OpenAiCompat {
+                    self.push_system(format!(
+                        "Profile '{name}' ({:?}) is not supported yet in v0.1.0.",
+                        profile.kind
+                    ));
+                    return None;
+                }
+                let profile_name = name.to_string();
+                self.apply_model_selection(&profile_name, model);
+                return None;
+            }
+        }
+
+        if let Some(profile) = self.config.profiles.get(arg) {
+            if profile.kind != ProviderKind::OpenAiCompat {
+                self.push_system(format!(
+                    "Profile '{arg}' ({:?}) is not supported yet in v0.1.0.",
+                    profile.kind
+                ));
+                return None;
+            }
+            let target_profile = arg.to_string();
+            self.open_model_picker(&target_profile, "");
+            return Some(SubmitAction::OpenModelPicker {
+                profile: target_profile,
+            });
+        }
+
+        let target_profile = self.active_profile.clone();
+        self.open_model_picker(&target_profile, arg);
+        Some(SubmitAction::OpenModelPicker {
+            profile: target_profile,
+        })
+    }
+
+    fn push_system(&mut self, text: impl Into<String>) {
+        self.entries.push(ChatEntry {
+            role: ChatRole::System,
+            thinking: String::new(),
+            content: text.into(),
+        });
+        self.scroll_from_bottom = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> AppState {
+        let mut dotenv = BTreeMap::new();
+        dotenv.insert("NVIDIA_API_KEY".into(), "nvapi-test".into());
+        dotenv.insert("OPENROUTER_API_KEY".into(), "sk-or-test".into());
+        let paths = AppPaths::detect();
+        AppState::new(
+            AppConfig::default(),
+            dotenv,
+            AuthStore::default(),
+            paths,
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        )
+    }
+
+    #[test]
+    fn slash_commands_and_autocomplete_work_cleanly() {
+        let mut state = test_state();
+
+        state.composer.set("/mo");
+        let matches = state.matching_commands();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].0, "/model");
+
+        state.autocomplete_command();
+        assert_eq!(state.composer.text, "/model");
+
+        state
+            .composer
+            .set("/model openrouter:nvidia/nemotron-3.5-super-vl:free");
+        assert!(state.submit_input().is_none());
+        assert_eq!(state.active_profile, "openrouter");
+        assert_eq!(state.active_model, "nvidia/nemotron-3.5-super-vl:free");
+
+        state.composer.set("/secret");
+        assert!(state.submit_input().is_none());
+        assert!(state.secret_mode);
+
+        state.composer.set("/normal");
+        assert!(state.submit_input().is_none());
+        assert!(!state.secret_mode);
+
+        state.composer.set("/thinking");
+        assert!(state.submit_input().is_none());
+        assert!(state.show_thinking);
+
+        state.composer.set("/clear");
+        assert!(state.submit_input().is_none());
+        assert!(state.history.is_empty());
+        assert!(state.entries.is_empty());
+
+        state.composer.set("/ne");
+        assert_eq!(state.matching_commands()[0].0, "/new");
+        state.autocomplete_command();
+        assert_eq!(state.composer.text, "/new");
+        assert!(state.submit_input().is_none());
+        assert!(state.history.is_empty());
+        assert!(state.entries.is_empty());
+
+        state.composer.set("/ex");
+        assert_eq!(state.matching_commands()[0].0, "/exit");
+        state.autocomplete_command();
+        assert_eq!(state.composer.text, "/exit");
+        assert!(matches!(state.submit_input(), Some(SubmitAction::Quit)));
+
+        state.composer.set("/quit");
+        assert!(matches!(state.submit_input(), Some(SubmitAction::Quit)));
+    }
+
+    #[test]
+    fn secret_mode_suppresses_disk_session_persistence() {
+        let dir = std::env::temp_dir().join(format!("g_code_secret_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut dotenv = BTreeMap::new();
+        dotenv.insert("NVIDIA_API_KEY".into(), "nvapi-test".into());
+        let paths = AppPaths {
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            install_dir: dir.join("bin"),
+        };
+        let opts = TuiLaunchOptions {
+            secret_mode: true,
+            ..Default::default()
+        };
+
+        let mut state = AppState::new(
+            AppConfig::default(),
+            dotenv,
+            AuthStore::default(),
+            paths,
+            r"C:\Github\g-code".into(),
+            true,
+            &opts,
+        );
+        state.composer.set("Secret question");
+        assert!(state.submit_input().is_some());
+        state.on_provider_event(ProviderEvent::TextDelta("Secret answer".into()));
+        state.on_provider_event(ProviderEvent::Done(StopReason::EndTurn));
+
+        assert!(state.active_session_id.is_none());
+        assert!(
+            state
+                .session_store
+                .as_ref()
+                .unwrap()
+                .list_sessions()
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_clicks_hit_badges_thinking_rows_composer_and_picker_tabs() {
+        let mut state = test_state();
+        state.hitboxes.model_badge = Some(Rect::new(15, 0, 20, 1));
+        state.hitboxes.thinking_badge = Some(Rect::new(40, 0, 18, 1));
+        state.hitboxes.thinking_rows.push(Rect::new(2, 5, 40, 1));
+        state.hitboxes.composer_text_area = Some(Rect::new(5, 20, 40, 1));
+        state.composer.set("hello");
+
+        assert_eq!(state.handle_left_click(7, 20), Some(ClickAction::Redraw));
+        assert_eq!(state.composer.cursor, 2);
+
+        assert!(!state.show_thinking);
+        assert_eq!(state.handle_left_click(42, 0), Some(ClickAction::Redraw));
+        assert!(state.show_thinking);
+
+        assert_eq!(state.handle_left_click(10, 5), Some(ClickAction::Redraw));
+        assert!(!state.show_thinking);
+
+        assert_eq!(
+            state.handle_left_click(20, 0),
+            Some(ClickAction::OpenModelPicker("nvidia".into()))
+        );
+        assert!(state.picker.open);
+
+        state.hitboxes.picker_modal = Some(Rect::new(10, 2, 60, 18));
+        state.hitboxes.picker_provider_tabs = vec![
+            (Rect::new(12, 4, 8, 1), "nvidia".into()),
+            (Rect::new(12, 5, 8, 1), "openai".into()),
+            (Rect::new(12, 6, 12, 1), "openrouter".into()),
+        ];
+        assert_eq!(
+            state.handle_left_click(14, 6),
+            Some(ClickAction::FetchCatalog("openrouter".into()))
+        );
+        assert_eq!(state.picker.active_provider(), "openrouter");
+
+        assert_eq!(state.handle_left_click(0, 0), Some(ClickAction::Redraw));
+        assert!(!state.picker.open);
+    }
+
+    #[test]
+    fn default_model_picker_updates_profile_default_and_returns_to_setup() {
+        let dir = std::env::temp_dir().join(format!(
+            "g-code-default-pick-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            install_dir: dir.join("bin"),
+        };
+        let mut dotenv = BTreeMap::new();
+        dotenv.insert("OPENROUTER_API_KEY".into(), "sk-or-test".into());
+
+        let mut state = AppState::new(
+            AppConfig::default(),
+            dotenv,
+            AuthStore::default(),
+            paths,
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+
+        state.setup.open_with(&state.config, true);
+        state.setup.open = false;
+        state.open_default_model_picker("openrouter", true);
+        assert!(state.picker.pick_default_mode);
+        assert!(state.picker.return_to_setup);
+
+        state.picker.set_loaded(
+            "openrouter",
+            vec![g_code_core::ModelInfo {
+                id: "qwen/qwen3-coder:free".into(),
+                name: Some("Qwen 3 Coder".into()),
+                is_free: true,
+            }],
+        );
+        state.confirm_picker_selection();
+
+        assert!(!state.picker.open);
+        assert!(!state.picker.pick_default_mode);
+        assert!(state.setup.open);
+        assert!(state.setup.default_explicitly_chosen);
+        assert_eq!(state.config.default_profile, "openrouter");
+        assert_eq!(
+            state.config.profiles["openrouter"].default_model,
+            "qwen/qwen3-coder:free"
+        );
+        assert_eq!(state.active_profile, "openrouter");
+        assert_eq!(state.active_model, "qwen/qwen3-coder:free");
+
+        let saved = AppConfig::load_from_paths(&state.paths).unwrap();
+        assert_eq!(saved.default_profile, "openrouter");
+        assert_eq!(
+            saved.profiles["openrouter"].default_model,
+            "qwen/qwen3-coder:free"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_switch_stays_scoped_to_resumed_chat_and_new_chat_resets_to_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "g-code-chat-scoped-model-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_dir: dir.join("cfg"),
+            data_dir: dir.join("data"),
+            install_dir: dir.join("bin"),
+        };
+        let mut dotenv = BTreeMap::new();
+        dotenv.insert("NVIDIA_API_KEY".into(), "nvapi-test".into());
+        dotenv.insert("OPENROUTER_API_KEY".into(), "sk-or-test".into());
+
+        let mut state = AppState::new(
+            AppConfig::default(),
+            dotenv.clone(),
+            AuthStore::default(),
+            paths.clone(),
+            r"C:\Github\g-code".into(),
+            true,
+            &TuiLaunchOptions::default(),
+        );
+        // Chat 1 starts on default (nvidia), sends a turn, then switches model to openrouter.
+        state.composer.set("Chat 1 message");
+        assert!(state.submit_input().is_some());
+        state.on_provider_event(ProviderEvent::TextDelta("Reply".into()));
+        state.on_provider_event(ProviderEvent::Done(StopReason::EndTurn));
+        let chat1_id = state.active_session_id.clone().unwrap();
+
+        state.apply_model_selection("openrouter", "z-ai/glm-4.5-air:free".into());
+        assert_eq!(state.active_profile, "openrouter");
+        assert_eq!(state.active_model, "z-ai/glm-4.5-air:free");
+
+        // Starting a new chat resets back to configured global default, NOT openrouter.
+        state.clear_chat();
+        assert_eq!(state.active_profile, "nvidia");
+        assert_eq!(
+            state.active_model,
+            state.config.profiles["nvidia"].default_model
+        );
+
+        // Fresh startup also uses global default rather than leaking Chat 1's switch.
+        let fresh = AppState::new(
+            AppConfig::default(),
+            dotenv,
+            AuthStore::default(),
+            paths,
+            r"C:\Github\g-code".into(),
+            true,
+            &TuiLaunchOptions::default(),
+        );
+        assert_eq!(fresh.active_profile, "nvidia");
+
+        // Resuming Chat 1 restores Chat 1's own switched provider & model.
+        let mut resumed = fresh;
+        resumed.resume_session(&chat1_id);
+        assert_eq!(resumed.active_profile, "openrouter");
+        assert_eq!(resumed.active_model, "z-ai/glm-4.5-air:free");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

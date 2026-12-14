@@ -1,0 +1,12 @@
+[package]
+name = "g-code-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossterm.workspace = true
+g-code-core.workspace = true
+pulldown-cmark.workspace = true
+ratatui.workspace = true
+tokio.workspace = true

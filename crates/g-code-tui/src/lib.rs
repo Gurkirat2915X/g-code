@@ -1,0 +1,1082 @@
+//! `ratatui` + `crossterm` Chat TUI runner for `g-code` v0.1.0.
+
+pub mod app;
+pub mod help;
+pub mod markdown;
+pub mod picker;
+pub mod sessions;
+pub mod setup;
+pub mod splash;
+pub mod ui;
+pub mod widgets;
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::time::Duration;
+
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::sync::mpsc;
+
+use g_code_core::{
+    AppConfig, AppPaths, AuthStore, HttpPool, LlmProvider, ModelInfo, OpenAiCompatProvider,
+    ProviderStream,
+};
+
+pub use crate::app::TuiLaunchOptions;
+use crate::app::{AppState, ClickAction, SubmitAction};
+use crate::picker::{CatalogEntry, PickerFocus};
+use crate::setup::{KeyTestStatus, SetupMode};
+use crate::splash::SplashState;
+
+/// Returns the crate version string for smoke checks and status banners.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Restores raw mode, alternate screen, and mouse capture unconditionally on exit or panic.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = stdout.flush();
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Launches the opening `G-CODE` splash animation followed by the interactive Chat TUI.
+pub async fn run_tui(
+    config: AppConfig,
+    dotenv: BTreeMap<String, String>,
+    auth: AuthStore,
+    paths: AppPaths,
+    opts: TuiLaunchOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    stdout.flush()?;
+    let _guard = TerminalGuard;
+
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let current_cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".into());
+
+    let mut state = AppState::new(config, dotenv, auth, paths, current_cwd.clone(), true, &opts);
+
+    // Handle CLI launch modes (-c / -r / setup).
+    if let Some(ref resume_id) = opts.resume_session_id {
+        state.resume_session(resume_id);
+    } else if opts.continue_latest {
+        if let Some(store) = &state.session_store {
+            if let Ok(Some(latest)) = store.latest_for_cwd(&current_cwd) {
+                state.resume_session(&latest.id);
+            }
+        }
+    }
+    if opts.open_sessions_on_start {
+        state.open_session_picker();
+    }
+    if opts.open_setup_on_start {
+        state.setup.open_with(&state.config, true);
+    }
+
+    let http_pool = HttpPool::new();
+    let mut active_stream: Option<ProviderStream> = None;
+    let (catalog_tx, mut catalog_rx) =
+        mpsc::unbounded_channel::<(String, Result<Vec<ModelInfo>, String>)>();
+    let (key_test_tx, mut key_test_rx) =
+        mpsc::unbounded_channel::<(String, Result<usize, String>)>();
+
+    let (term_tx, mut term_rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Ok(ev) = crossterm::event::read() {
+            if term_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    if !opts.open_setup_on_start && run_splash_intro(&mut terminal, &mut term_rx, &state).await? {
+        return Ok(());
+    }
+
+    terminal.draw(|frame| ui::render(frame, &mut state))?;
+
+    loop {
+        let is_loading = state.is_streaming
+            || matches!(
+                state.picker.cache.get(state.picker.active_provider()),
+                Some(CatalogEntry::Loading)
+            )
+            || state
+                .setup
+                .test_results
+                .values()
+                .any(|v| matches!(v, KeyTestStatus::Testing));
+
+        tokio::select! {
+            maybe_ev = term_rx.recv() => {
+                let Some(ev) = maybe_ev else {
+                    break;
+                };
+                let (mut quit, mut redraw) = handle_terminal_event(
+                    ev,
+                    &mut state,
+                    &mut active_stream,
+                    &http_pool,
+                    &catalog_tx,
+                    &key_test_tx,
+                ).await;
+
+                while !quit {
+                    let Ok(queued) = term_rx.try_recv() else {
+                        break;
+                    };
+                    let (q, r) = handle_terminal_event(
+                        queued,
+                        &mut state,
+                        &mut active_stream,
+                        &http_pool,
+                        &catalog_tx,
+                        &key_test_tx,
+                    ).await;
+                    quit |= q;
+                    redraw |= r;
+                }
+
+                if quit {
+                    break;
+                }
+                if redraw {
+                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                }
+            }
+            maybe_catalog = catalog_rx.recv() => {
+                if let Some((profile_name, res)) = maybe_catalog {
+                    match res {
+                        Ok(models) => state.picker.set_loaded(&profile_name, models),
+                        Err(err) => state.picker.set_error(&profile_name, err),
+                    }
+                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                }
+            }
+            maybe_test = key_test_rx.recv() => {
+                if let Some((profile_name, res)) = maybe_test {
+                    state.setup.set_test_result(&profile_name, res);
+                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+                }
+            }
+            maybe_chunk = recv_stream_chunk(&mut active_stream) => {
+                match maybe_chunk {
+                    Some(Ok(provider_event)) => {
+                        state.on_provider_event(provider_event);
+                        if !state.is_streaming {
+                            active_stream = None;
+                        }
+                    }
+                    Some(Err(err)) => {
+                        active_stream = None;
+                        state.fail_stream(&err.to_string());
+                    }
+                    None => {
+                        active_stream = None;
+                        if state.is_streaming {
+                            state.cancel_stream();
+                        }
+                    }
+                }
+                terminal.draw(|frame| ui::render(frame, &mut state))?;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(80)), if is_loading => {
+                state.tick();
+                terminal.draw(|frame| ui::render(frame, &mut state))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_splash_intro(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    term_rx: &mut mpsc::UnboundedReceiver<Event>,
+    state: &AppState,
+) -> Result<bool, io::Error> {
+    let mut splash = SplashState::new(&state.active_profile, &state.active_model);
+    let mut ticker = tokio::time::interval(Duration::from_millis(30));
+
+    while !splash.is_done() {
+        terminal.draw(|frame| splash.render(frame))?;
+
+        tokio::select! {
+            _ = ticker.tick() => {
+                splash.tick();
+            }
+            maybe_ev = term_rx.recv() => {
+                match maybe_ev {
+                    Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                        let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'));
+                        if ctrl_c {
+                            return Ok(true);
+                        }
+                        splash.skip();
+                    }
+                    Some(Event::Mouse(m)) if matches!(m.kind, MouseEventKind::Down(_)) => {
+                        splash.skip();
+                    }
+                    None => return Ok(true),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+async fn recv_stream_chunk(
+    active_stream: &mut Option<ProviderStream>,
+) -> Option<Result<g_code_core::ProviderEvent, g_code_core::ProviderError>> {
+    match active_stream {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn handle_terminal_event(
+    event: Event,
+    state: &mut AppState,
+    active_stream: &mut Option<ProviderStream>,
+    http_pool: &HttpPool,
+    catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
+    key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+) -> (bool, bool) {
+    match event {
+        Event::Key(key) => {
+            if key.kind == KeyEventKind::Release {
+                return (false, false);
+            }
+            let quit =
+                handle_key_event(key, state, active_stream, http_pool, catalog_tx, key_test_tx)
+                    .await;
+            (quit, !quit)
+        }
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if state.help.open {
+                    state.help.move_up();
+                } else if state.setup.open && matches!(state.setup.mode, SetupMode::Browse) {
+                    state.setup.move_up();
+                } else if state.sessions_picker.open {
+                    state.sessions_picker.move_up();
+                } else if state.picker.open {
+                    state.picker.move_up();
+                } else {
+                    state.scroll_up(3);
+                }
+                (false, true)
+            }
+            MouseEventKind::ScrollDown => {
+                if state.help.open {
+                    state.help.move_down();
+                } else if state.setup.open && matches!(state.setup.mode, SetupMode::Browse) {
+                    state.setup.move_down();
+                } else if state.sessions_picker.open {
+                    state.sessions_picker.move_down();
+                } else if state.picker.open {
+                    state.picker.move_down();
+                } else {
+                    state.scroll_down(3);
+                }
+                (false, true)
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                match state.handle_left_click(mouse.column, mouse.row) {
+                    Some(ClickAction::Redraw) => (false, true),
+                    Some(ClickAction::CancelStream) => {
+                        *active_stream = None;
+                        state.cancel_stream();
+                        (false, true)
+                    }
+                    Some(ClickAction::SubmitComposer) => {
+                        match submit_and_start_stream(state, active_stream, http_pool).await {
+                            SubmitOutcome::Quit => (true, false),
+                            SubmitOutcome::OpenPicker(profile) => {
+                                ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+                                (false, true)
+                            }
+                            SubmitOutcome::Handled => (false, true),
+                        }
+                    }
+                    Some(ClickAction::OpenModelPicker(profile))
+                    | Some(ClickAction::FetchCatalog(profile)) => {
+                        ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+                        (false, true)
+                    }
+                    Some(ClickAction::RefreshCatalog(profile)) => {
+                        ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, true);
+                        (false, true)
+                    }
+                    Some(ClickAction::RunCommand(cmd)) => {
+                        if execute_menu_command(
+                            cmd,
+                            state,
+                            active_stream,
+                            http_pool,
+                            catalog_tx,
+                            key_test_tx,
+                        )
+                        .await
+                        {
+                            (true, false)
+                        } else {
+                            (false, true)
+                        }
+                    }
+                    Some(ClickAction::SetupAction(action)) => {
+                        run_setup_action(action, state, http_pool, catalog_tx, key_test_tx);
+                        (false, true)
+                    }
+                    None => (false, false),
+                }
+            }
+            _ => (false, false),
+        },
+        Event::Resize(_, _) => (false, true),
+        _ => (false, false),
+    }
+}
+
+async fn handle_key_event(
+    key: KeyEvent,
+    state: &mut AppState,
+    active_stream: &mut Option<ProviderStream>,
+    http_pool: &HttpPool,
+    catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
+    key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if (ctrl && matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H')))
+        || key.code == KeyCode::F(1)
+    {
+        let ctx = state.current_screen();
+        state.help.toggle(ctx);
+        return false;
+    }
+
+    if state.help.open {
+        return handle_help_key(key, state, active_stream, http_pool, catalog_tx, key_test_tx)
+            .await;
+    }
+
+    if state.setup.open {
+        return handle_setup_key(key, ctrl, state, http_pool, catalog_tx, key_test_tx);
+    }
+
+    if state.sessions_picker.open {
+        return handle_sessions_key(key, ctrl, state);
+    }
+
+    if state.picker.open {
+        return handle_picker_key(key, ctrl, state, http_pool, catalog_tx);
+    }
+
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        if state.is_streaming {
+            *active_stream = None;
+            state.cancel_stream();
+            return false;
+        }
+        return true;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+        return true;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+        state.toggle_thinking();
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+        state.toggle_secret_mode();
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('l') | KeyCode::Char('L')) {
+        if !state.is_streaming {
+            state.clear_chat();
+        }
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+        if !state.is_streaming {
+            state.open_session_picker();
+        }
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
+        if !state.is_streaming {
+            let profile = state.active_profile.clone();
+            state.open_model_picker(&profile, "");
+            ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+        }
+        return false;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            if state.is_streaming {
+                *active_stream = None;
+                state.cancel_stream();
+            }
+        }
+        KeyCode::Tab => state.autocomplete_command(),
+        KeyCode::Enter => match submit_and_start_stream(state, active_stream, http_pool).await {
+            SubmitOutcome::Quit => return true,
+            SubmitOutcome::OpenPicker(profile) => {
+                ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+            }
+            SubmitOutcome::Handled => {}
+        },
+        KeyCode::PageUp => state.scroll_up(10),
+        KeyCode::PageDown => state.scroll_down(10),
+        KeyCode::Up => state.scroll_up(2),
+        KeyCode::Down => state.scroll_down(2),
+        code => {
+            state.composer.handle_edit_key(code, ctrl);
+        }
+    }
+
+    false
+}
+
+async fn handle_help_key(
+    key: KeyEvent,
+    state: &mut AppState,
+    active_stream: &mut Option<ProviderStream>,
+    http_pool: &HttpPool,
+    catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
+    key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+) -> bool {
+    match key.code {
+        KeyCode::Esc => state.help.close(),
+        KeyCode::Up => state.help.move_up(),
+        KeyCode::Down => state.help.move_down(),
+        KeyCode::Enter => {
+            if let Some(cmd) = state.help.selected_command() {
+                state.help.close();
+                return execute_menu_command(
+                    cmd,
+                    state,
+                    active_stream,
+                    http_pool,
+                    catalog_tx,
+                    key_test_tx,
+                )
+                .await;
+            } else {
+                state.help.close();
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+async fn execute_menu_command(
+    cmd: &str,
+    state: &mut AppState,
+    active_stream: &mut Option<ProviderStream>,
+    http_pool: &HttpPool,
+    catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
+    key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+) -> bool {
+    match cmd {
+        "picker:focus" => {
+            state.picker.toggle_focus();
+            false
+        }
+        "picker:next_provider" => {
+            let profile = state.picker.next_provider().to_string();
+            ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+            false
+        }
+        "picker:setup" => {
+            state.picker.close();
+            state.setup.open_with(&state.config, false);
+            false
+        }
+        "picker:use" => {
+            state.confirm_picker_selection();
+            false
+        }
+        "picker:set_default" => {
+            if let Some((profile_name, model_id)) = state.picker.selected_target() {
+                let return_to_setup = state.picker.return_to_setup;
+                state.picker.close();
+                state.apply_default_model_selection(&profile_name, model_id, return_to_setup);
+            }
+            false
+        }
+        "picker:free" => {
+            state.picker.toggle_free_only();
+            false
+        }
+        "picker:refresh" => {
+            let profile = state.picker.active_provider().to_string();
+            ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, true);
+            false
+        }
+        "picker:close" => {
+            state.close_picker();
+            false
+        }
+        "sess:cwd" => {
+            state.sessions_picker.toggle_cwd_only();
+            false
+        }
+        "sess:resume" => {
+            if let Some(id) = state.sessions_picker.selected_session_id() {
+                state.sessions_picker.close();
+                state.resume_session(&id);
+            }
+            false
+        }
+        "sess:delete" => {
+            state.delete_selected_session();
+            false
+        }
+        "sess:new" => {
+            state.sessions_picker.close();
+            state.clear_chat();
+            false
+        }
+        "sess:close" => {
+            state.sessions_picker.close();
+            false
+        }
+        "setup:edit" => {
+            run_setup_action("setup_edit", state, http_pool, catalog_tx, key_test_tx);
+            false
+        }
+        "setup:test" => {
+            run_setup_action("setup_test", state, http_pool, catalog_tx, key_test_tx);
+            false
+        }
+        "setup:default" => {
+            run_setup_action("setup_default", state, http_pool, catalog_tx, key_test_tx);
+            false
+        }
+        "setup:import" => {
+            run_setup_action("setup_import", state, http_pool, catalog_tx, key_test_tx);
+            false
+        }
+        "setup:save" => {
+            run_setup_action("setup_save", state, http_pool, catalog_tx, key_test_tx);
+            false
+        }
+        slash => {
+            state.composer.set(slash);
+            match submit_and_start_stream(state, active_stream, http_pool).await {
+                SubmitOutcome::Quit => true,
+                SubmitOutcome::OpenPicker(profile) => {
+                    ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+                    false
+                }
+                SubmitOutcome::Handled => false,
+            }
+        }
+    }
+}
+
+enum SubmitOutcome {
+    Quit,
+    OpenPicker(String),
+    Handled,
+}
+
+async fn submit_and_start_stream(
+    state: &mut AppState,
+    active_stream: &mut Option<ProviderStream>,
+    http_pool: &HttpPool,
+) -> SubmitOutcome {
+    match state.submit_input() {
+        Some(SubmitAction::Quit) => SubmitOutcome::Quit,
+        Some(SubmitAction::OpenModelPicker { profile }) => SubmitOutcome::OpenPicker(profile),
+        Some(SubmitAction::OpenSetup) => SubmitOutcome::Handled,
+        Some(SubmitAction::StartStream {
+            profile_name,
+            profile,
+            api_key,
+            request,
+        }) => {
+            let provider =
+                OpenAiCompatProvider::with_pool(profile_name, http_pool, profile, api_key);
+            match provider.stream_chat(request).await {
+                Ok(stream) => *active_stream = Some(stream),
+                Err(err) => state.fail_stream(&err.to_string()),
+            }
+            SubmitOutcome::Handled
+        }
+        None => SubmitOutcome::Handled,
+    }
+}
+
+fn handle_picker_key(
+    key: KeyEvent,
+    ctrl: bool,
+    state: &mut AppState,
+    http_pool: &HttpPool,
+    catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
+) -> bool {
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        state.picker.close();
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
+        state.picker.close();
+        state.setup.open_with(&state.config, false);
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Left | KeyCode::Right) {
+        state.picker.toggle_focus();
+        return false;
+    }
+    if ctrl && key.code == KeyCode::Up {
+        let profile = state.picker.prev_provider().to_string();
+        ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+        return false;
+    }
+    if ctrl && key.code == KeyCode::Down {
+        let profile = state.picker.next_provider().to_string();
+        ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F')) {
+        state.picker.toggle_free_only();
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')) {
+        let profile = state.picker.active_provider().to_string();
+        ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, true);
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+        if let Some((profile_name, model_id)) = state.picker.selected_target() {
+            let return_to_setup = state.picker.return_to_setup;
+            state.picker.close();
+            state.apply_default_model_selection(&profile_name, model_id, return_to_setup);
+        }
+        return false;
+    }
+
+    match key.code {
+        KeyCode::Esc => state.close_picker(),
+        KeyCode::Tab | KeyCode::BackTab => state.picker.toggle_focus(),
+        KeyCode::Up => match state.picker.focus {
+            PickerFocus::Providers => {
+                let profile = state.picker.prev_provider().to_string();
+                ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+            }
+            PickerFocus::Models => state.picker.move_up(),
+        },
+        KeyCode::Down => match state.picker.focus {
+            PickerFocus::Providers => {
+                let profile = state.picker.next_provider().to_string();
+                ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+            }
+            PickerFocus::Models => state.picker.move_down(),
+        },
+        KeyCode::Enter => match state.picker.focus {
+            PickerFocus::Providers => {
+                let profile = state.picker.active_provider().to_string();
+                ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+                state.picker.focus = PickerFocus::Models;
+            }
+            PickerFocus::Models => {
+                state.confirm_picker_selection();
+            }
+        },
+        code => match state.picker.focus {
+            PickerFocus::Providers => {
+                if state.picker.provider_search.handle_edit_key(code, ctrl) {
+                    if let Some(first) = state.picker.filtered_providers().first().copied() {
+                        let first = first.to_string();
+                        state.picker.select_provider(&first);
+                        ensure_catalog_loaded(&first, state, http_pool, catalog_tx, false);
+                    }
+                }
+            }
+            PickerFocus::Models => {
+                if state.picker.search.handle_edit_key(code, ctrl) {
+                    state.picker.selected_idx = 0;
+                }
+            }
+        },
+    }
+    false
+}
+
+fn handle_sessions_key(key: KeyEvent, ctrl: bool, state: &mut AppState) -> bool {
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        state.sessions_picker.close();
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F')) {
+        state.sessions_picker.toggle_cwd_only();
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+        state.sessions_picker.close();
+        state.clear_chat();
+        return false;
+    }
+
+    match key.code {
+        KeyCode::Esc => state.sessions_picker.close(),
+        KeyCode::Up => state.sessions_picker.move_up(),
+        KeyCode::Down => state.sessions_picker.move_down(),
+        KeyCode::Delete => state.delete_selected_session(),
+        KeyCode::Enter => {
+            if let Some(id) = state.sessions_picker.selected_session_id() {
+                state.sessions_picker.close();
+                state.resume_session(&id);
+            }
+        }
+        code => {
+            if state.sessions_picker.search.handle_edit_key(code, ctrl) {
+                state.sessions_picker.selected_idx = 0;
+            }
+        }
+    }
+    false
+}
+
+fn handle_setup_key(
+    key: KeyEvent,
+    ctrl: bool,
+    state: &mut AppState,
+    http_pool: &HttpPool,
+    catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
+    key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+) -> bool {
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        run_setup_action("setup_save", state, http_pool, catalog_tx, key_test_tx);
+        return false;
+    }
+
+    let in_browse = matches!(state.setup.mode, SetupMode::Browse);
+    if in_browse {
+        if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+            run_setup_action("setup_test", state, http_pool, catalog_tx, key_test_tx);
+            return false;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+            run_setup_action("setup_default", state, http_pool, catalog_tx, key_test_tx);
+            return false;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I')) {
+            run_setup_action("setup_import", state, http_pool, catalog_tx, key_test_tx);
+            return false;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                run_setup_action("setup_save", state, http_pool, catalog_tx, key_test_tx);
+            }
+            KeyCode::Up => state.setup.move_up(),
+            KeyCode::Down => state.setup.move_down(),
+            KeyCode::Enter => {
+                run_setup_action("setup_edit", state, http_pool, catalog_tx, key_test_tx);
+            }
+            _ => {}
+        }
+        return false;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            run_setup_action("setup_back", state, http_pool, catalog_tx, key_test_tx);
+        }
+        KeyCode::Tab => {
+            if let SetupMode::AddingCustom { field, .. } = &mut state.setup.mode {
+                *field = field.next();
+            }
+        }
+        KeyCode::Enter => {
+            run_setup_action("setup_commit", state, http_pool, catalog_tx, key_test_tx);
+        }
+        code => match &mut state.setup.mode {
+            SetupMode::EditingKey { input, .. } => {
+                input.handle_edit_key(code, ctrl);
+            }
+            SetupMode::AddingCustom {
+                field,
+                name,
+                base_url,
+                default_model,
+                api_key,
+            } => {
+                let target = match field {
+                    crate::setup::CustomField::Name => name,
+                    crate::setup::CustomField::BaseUrl => base_url,
+                    crate::setup::CustomField::DefaultModel => default_model,
+                    crate::setup::CustomField::ApiKey => api_key,
+                };
+                target.handle_edit_key(code, ctrl);
+            }
+            SetupMode::Browse => {}
+        },
+    }
+    false
+}
+
+fn run_setup_action(
+    action: &str,
+    state: &mut AppState,
+    http_pool: &HttpPool,
+    catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
+    key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
+) {
+    match action {
+        "setup_edit" => {
+            let existing = state
+                .setup
+                .selected_provider()
+                .and_then(|p| state.auth.get_key(p))
+                .map(ToOwned::to_owned);
+            state.setup.begin_edit_selected(existing.as_deref());
+        }
+        "setup_back" => state.setup.mode = SetupMode::Browse,
+        "setup_commit" => {
+            let mode = std::mem::replace(&mut state.setup.mode, SetupMode::Browse);
+            match mode {
+                SetupMode::EditingKey { profile, input } => {
+                    state.auth.set_key(&profile, input.text);
+                    state.setup.status_line = format!("Updated key for '{profile}'.");
+                    state.refresh_after_config_change();
+                }
+                SetupMode::AddingCustom {
+                    name,
+                    base_url,
+                    default_model,
+                    api_key,
+                    ..
+                } => {
+                    let pname = name.text.trim().to_lowercase();
+                    let url = base_url.text.trim().to_string();
+                    let model = default_model.text.trim().to_string();
+                    if pname.is_empty() || url.is_empty() || model.is_empty() {
+                        state.setup.status_line =
+                            "Provider ID, Base URL, and Default Model are required.".into();
+                        state.setup.mode = SetupMode::AddingCustom {
+                            field: crate::setup::CustomField::Name,
+                            name,
+                            base_url,
+                            default_model,
+                            api_key,
+                        };
+                        return;
+                    }
+                    state
+                        .config
+                        .upsert_custom_openai_profile(&pname, url, model);
+                    if !api_key.text.trim().is_empty() {
+                        state.auth.set_key(&pname, api_key.text);
+                    }
+                    state.refresh_after_config_change();
+                    state.setup.status_line = format!("Added custom provider '{pname}'.");
+                }
+                SetupMode::Browse => {}
+            }
+        }
+        "setup_default" => {
+            if let Some(name) = state.setup.selected_provider().map(ToOwned::to_owned) {
+                if let Some(prof) = state.config.profiles.get(&name) {
+                    if prof
+                        .resolve_api_key_with_sources(&name, &state.dotenv, &state.auth)
+                        .is_err()
+                    {
+                        state.setup.status_line = format!(
+                            "Add an API key for '{name}' first (Enter), then choose its default model."
+                        );
+                    } else {
+                        state.setup.open = false;
+                        state.open_default_model_picker(&name, true);
+                        ensure_catalog_loaded(&name, state, http_pool, catalog_tx, false);
+                    }
+                }
+            } else {
+                state.setup.status_line =
+                    "Highlight a configured provider row first, then press Ctrl+D.".into();
+            }
+        }
+        "setup_import" => {
+            if let Some(opencode_path) = AppPaths::opencode_auth_file() {
+                match state.auth.import_opencode_keys(&opencode_path) {
+                    Ok(n) => {
+                        state.refresh_after_config_change();
+                        state.setup.status_line = format!("Imported {n} key(s) from OpenCode.");
+                    }
+                    Err(err) => {
+                        state.setup.status_line = format!("Import failed: {err}");
+                    }
+                }
+            }
+        }
+        "setup_test" => {
+            let Some(profile_name) = state.setup.selected_provider().map(ToOwned::to_owned) else {
+                return;
+            };
+            let Some(profile) = state.config.profiles.get(&profile_name).cloned() else {
+                return;
+            };
+            let api_key = match profile.resolve_api_key_with_sources(
+                &profile_name,
+                &state.dotenv,
+                &state.auth,
+            ) {
+                Ok((k, _)) => k,
+                Err(err) => {
+                    state.setup.set_test_result(&profile_name, Err(err.to_string()));
+                    return;
+                }
+            };
+            state.setup.set_testing(&profile_name);
+            let provider =
+                OpenAiCompatProvider::with_pool(&profile_name, http_pool, profile, api_key);
+            let tx = key_test_tx.clone();
+            tokio::spawn(async move {
+                let res = provider
+                    .list_models()
+                    .await
+                    .map(|m| m.len())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((profile_name, res));
+            });
+        }
+        "setup_save" => {
+            let default_has_key = state
+                .config
+                .profiles
+                .get(&state.config.default_profile)
+                .is_some_and(|p| {
+                    p.resolve_api_key_with_sources(
+                        &state.config.default_profile,
+                        &state.dotenv,
+                        &state.auth,
+                    )
+                    .is_ok()
+                });
+            let mut auto_switched_default = false;
+            if !default_has_key {
+                if let Some(keyed_name) = state
+                    .setup
+                    .providers
+                    .iter()
+                    .find(|name| {
+                        state.config.profiles.get(name.as_str()).is_some_and(|p| {
+                            p.resolve_api_key_with_sources(name, &state.dotenv, &state.auth)
+                                .is_ok()
+                        })
+                    })
+                    .cloned()
+                {
+                    if let Some(prof) = state.config.profiles.get(&keyed_name) {
+                        state.config.default_profile = keyed_name.clone();
+                        state.active_profile = keyed_name;
+                        state.active_model = prof.default_model.clone();
+                        auto_switched_default = true;
+                    }
+                }
+            }
+
+            let was_first_boot = state.setup.first_boot;
+            let picked = state.setup.default_explicitly_chosen;
+            let cfg_res = state.config.save_to_path(&state.paths.config_file());
+            let auth_res = state.auth.save(&state.paths.auth_file());
+            state.refresh_after_config_change();
+            match cfg_res.and(auth_res) {
+                Ok(()) => {
+                    state.setup.close();
+                    let def_profile = state.config.default_profile.clone();
+                    let def_has_key = state
+                        .config
+                        .profiles
+                        .get(&def_profile)
+                        .is_some_and(|p| {
+                            p.resolve_api_key_with_sources(&def_profile, &state.dotenv, &state.auth)
+                                .is_ok()
+                        });
+                    if (was_first_boot || auto_switched_default) && !picked && def_has_key {
+                        state.open_default_model_picker(&def_profile, false);
+                        ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
+                        state.status_notice = format!("Pick default model for {def_profile}");
+                    } else {
+                        state.status_notice = "Setup saved".into();
+                    }
+                }
+                Err(err) => {
+                    state.setup.status_line = format!("Failed to save config/auth: {err}");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ensure_catalog_loaded(
+    profile_name: &str,
+    state: &mut AppState,
+    http_pool: &HttpPool,
+    catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
+    force: bool,
+) {
+    if !force && !state.picker.needs_fetch(profile_name) {
+        return;
+    }
+    let Some(profile) = state.config.profiles.get(profile_name).cloned() else {
+        state
+            .picker
+            .set_error(profile_name, format!("Unknown profile '{profile_name}'"));
+        return;
+    };
+
+    let api_key =
+        match profile.resolve_api_key_with_sources(profile_name, &state.dotenv, &state.auth) {
+            Ok((key, _)) => key,
+            Err(err) => {
+                if profile.base_url.contains("openrouter.ai") {
+                    String::new()
+                } else {
+                    state.picker.set_error(profile_name, err.to_string());
+                    return;
+                }
+            }
+        };
+
+    state.picker.set_loading(profile_name);
+    let provider = OpenAiCompatProvider::with_pool(profile_name, http_pool, profile, api_key);
+    let name_owned = profile_name.to_string();
+    let tx = catalog_tx.clone();
+
+    tokio::spawn(async move {
+        let result = provider.list_models().await.map_err(|e| e.to_string());
+        let _ = tx.send((name_owned, result));
+    });
+}

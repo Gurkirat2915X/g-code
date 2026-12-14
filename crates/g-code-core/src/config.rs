@@ -1,0 +1,569 @@
+//! Provider profile configuration, built-in presets, and env-var key lookup.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::AppPaths;
+use crate::provider::ProviderError;
+
+/// Wire protocol family spoken by a provider endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    OpenAiCompat,
+    Anthropic,
+}
+
+/// Optional protocol quirks and custom headers for a provider profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderQuirks {
+    pub extra_headers: BTreeMap<String, String>,
+    pub send_stream_usage: bool,
+}
+
+impl Default for ProviderQuirks {
+    fn default() -> Self {
+        Self {
+            extra_headers: BTreeMap::new(),
+            send_stream_usage: true,
+        }
+    }
+}
+
+/// Where a resolved API key came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeySource {
+    ProcessEnv,
+    DotEnv,
+    AuthStore,
+}
+
+impl ApiKeySource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ProcessEnv => "env",
+            Self::DotEnv => ".env",
+            Self::AuthStore => "auth.json",
+        }
+    }
+}
+
+/// Persisted global API keys stored under `%APPDATA%\g-code\auth.json`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthStore {
+    pub keys: BTreeMap<String, String>,
+}
+
+impl AuthStore {
+    /// Loads `auth.json` from `path`, returning an empty store if the file does not exist yet.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        let parsed = serde_json::from_str(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(parsed)
+    }
+
+    /// Saves `auth.json` to `path`, creating parent directories and restricting Unix permissions.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        fs::write(path, json)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(())
+    }
+
+    pub fn get_key(&self, profile: &str) -> Option<&str> {
+        self.keys
+            .get(profile)
+            .map(String::as_str)
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    pub fn set_key(&mut self, profile: impl Into<String>, key: impl Into<String>) {
+        let key = key.into().trim().to_string();
+        let profile = profile.into();
+        if key.is_empty() {
+            self.keys.remove(&profile);
+        } else {
+            self.keys.insert(profile, key);
+        }
+    }
+
+    pub fn remove_key(&mut self, profile: &str) {
+        self.keys.remove(profile);
+    }
+
+    pub fn has_any_key(&self) -> bool {
+        self.keys.values().any(|v| !v.trim().is_empty())
+    }
+
+    /// Imports matching provider keys from OpenCode's `auth.json` (`{"nvidia":{"key":"..."}}`).
+    pub fn import_opencode_keys(&mut self, opencode_auth_path: &Path) -> io::Result<usize> {
+        if !opencode_auth_path.exists() {
+            return Ok(0);
+        }
+        let raw = fs::read_to_string(opencode_auth_path)?;
+        let map: BTreeMap<String, serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let mut imported = 0usize;
+        for (name, val) in map {
+            if let Some(key) = val.get("key").and_then(|k| k.as_str()) {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() && self.get_key(&name).is_none() {
+                    self.keys.insert(name, trimmed.to_string());
+                    imported += 1;
+                }
+            }
+        }
+        Ok(imported)
+    }
+}
+
+/// Connection settings for a named provider profile (e.g. `nvidia`, `openrouter`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderProfile {
+    pub kind: ProviderKind,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub quirks: ProviderQuirks,
+}
+
+impl ProviderProfile {
+    /// Reads this profile's API key from the process environment.
+    pub fn resolve_api_key(&self, profile_name: &str) -> Result<String, ProviderError> {
+        self.resolve_api_key_with(profile_name, |name| std::env::var(name).ok())
+    }
+
+    /// Reads this profile's API key from process env first, falling back to parsed `.env` values.
+    pub fn resolve_api_key_with_dotenv(
+        &self,
+        profile_name: &str,
+        dotenv: &BTreeMap<String, String>,
+    ) -> Result<String, ProviderError> {
+        self.resolve_api_key_with_sources(profile_name, dotenv, &AuthStore::default())
+            .map(|(key, _)| key)
+    }
+
+    /// Resolves key in order: `ProcessEnv` → `DotEnv` → `AuthStore`, returning `(key, source)`.
+    pub fn resolve_api_key_with_sources(
+        &self,
+        profile_name: &str,
+        dotenv: &BTreeMap<String, String>,
+        auth: &AuthStore,
+    ) -> Result<(String, ApiKeySource), ProviderError> {
+        if let Ok(val) = std::env::var(&self.api_key_env) {
+            if !val.trim().is_empty() {
+                return Ok((val, ApiKeySource::ProcessEnv));
+            }
+        }
+        if let Some(val) = dotenv.get(&self.api_key_env) {
+            if !val.trim().is_empty() {
+                return Ok((val.clone(), ApiKeySource::DotEnv));
+            }
+        }
+        if let Some(val) = auth.get_key(profile_name) {
+            return Ok((val.to_string(), ApiKeySource::AuthStore));
+        }
+
+        Err(ProviderError::MissingApiKey {
+            profile: profile_name.to_string(),
+            env_var: self.api_key_env.clone(),
+        })
+    }
+
+    /// Reads this profile's API key using a custom lookup function (useful in tests).
+    pub fn resolve_api_key_with<F>(
+        &self,
+        profile_name: &str,
+        lookup: F,
+    ) -> Result<String, ProviderError>
+    where
+        F: FnOnce(&str) -> Option<String>,
+    {
+        match lookup(&self.api_key_env) {
+            Some(key) if !key.trim().is_empty() => Ok(key),
+            _ => Err(ProviderError::MissingApiKey {
+                profile: profile_name.to_string(),
+                env_var: self.api_key_env.clone(),
+            }),
+        }
+    }
+}
+
+/// Top-level configuration loaded from `config.toml` with built-in provider defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub default_profile: String,
+    pub max_steps: usize,
+    pub profiles: BTreeMap<String, ProviderProfile>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+
+        profiles.insert(
+            "nvidia".into(),
+            ProviderProfile {
+                kind: ProviderKind::OpenAiCompat,
+                base_url: "https://integrate.api.nvidia.com/v1".into(),
+                api_key_env: "NVIDIA_API_KEY".into(),
+                default_model: "nvidia/nemotron-3.5-super-vl-120b-a12b".into(),
+                quirks: ProviderQuirks::default(),
+            },
+        );
+
+        let mut openrouter_headers = BTreeMap::new();
+        openrouter_headers.insert("X-Title".into(), "g-code".into());
+        profiles.insert(
+            "openrouter".into(),
+            ProviderProfile {
+                kind: ProviderKind::OpenAiCompat,
+                base_url: "https://openrouter.ai/api/v1".into(),
+                api_key_env: "OPENROUTER_API_KEY".into(),
+                default_model: "nvidia/nemotron-3.5-super-vl:free".into(),
+                quirks: ProviderQuirks {
+                    extra_headers: openrouter_headers,
+                    send_stream_usage: true,
+                },
+            },
+        );
+
+        profiles.insert(
+            "openai".into(),
+            ProviderProfile {
+                kind: ProviderKind::OpenAiCompat,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key_env: "OPENAI_API_KEY".into(),
+                default_model: "gpt-4.1".into(),
+                quirks: ProviderQuirks::default(),
+            },
+        );
+
+        profiles.insert(
+            "anthropic".into(),
+            ProviderProfile {
+                kind: ProviderKind::Anthropic,
+                base_url: "https://api.anthropic.com/v1".into(),
+                api_key_env: "ANTHROPIC_API_KEY".into(),
+                default_model: "claude-sonnet-4-20250514".into(),
+                quirks: ProviderQuirks::default(),
+            },
+        );
+
+        Self {
+            default_profile: "nvidia".into(),
+            max_steps: 25,
+            profiles,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Loads global `config.toml` from `paths` if present, merging cleanly onto built-in presets.
+    pub fn load_from_paths(paths: &AppPaths) -> io::Result<Self> {
+        let path = paths.config_file();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        Self::from_toml_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Saves the full configuration TOML to `path`, creating parent directories as needed.
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        fs::write(path, body)
+    }
+
+    /// Adds or updates a custom OpenAI-compatible provider profile.
+    pub fn upsert_custom_openai_profile(
+        &mut self,
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        default_model: impl Into<String>,
+    ) {
+        let name = name.into().trim().to_lowercase();
+        let env_name = format!(
+            "{}_API_KEY",
+            name.chars()
+                .map(|c| if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        );
+        self.profiles.insert(
+            name,
+            ProviderProfile {
+                kind: ProviderKind::OpenAiCompat,
+                base_url: base_url.into().trim().to_string(),
+                api_key_env: env_name,
+                default_model: default_model.into().trim().to_string(),
+                quirks: ProviderQuirks::default(),
+            },
+        );
+    }
+
+    /// Returns true if any configured OpenAI-compatible profile currently has a usable API key.
+    pub fn has_any_configured_key(
+        &self,
+        dotenv: &BTreeMap<String, String>,
+        auth: &AuthStore,
+    ) -> bool {
+        self.profiles.iter().any(|(name, prof)| {
+            prof.kind == ProviderKind::OpenAiCompat
+                && prof
+                    .resolve_api_key_with_sources(name, dotenv, auth)
+                    .is_ok()
+        })
+    }
+
+    /// Parses user TOML and merges profile overrides cleanly onto built-in presets.
+    pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
+        #[derive(Deserialize)]
+        struct PartialConfig {
+            default_profile: Option<String>,
+            max_steps: Option<usize>,
+            #[serde(default)]
+            profiles: BTreeMap<String, ProviderProfile>,
+        }
+
+        let parsed: PartialConfig = toml::from_str(input)?;
+        let mut config = Self::default();
+
+        if let Some(default_profile) = parsed.default_profile {
+            config.default_profile = default_profile;
+        }
+        if let Some(max_steps) = parsed.max_steps {
+            config.max_steps = max_steps;
+        }
+        for (name, profile) in parsed.profiles {
+            config.profiles.insert(name, profile);
+        }
+
+        Ok(config)
+    }
+
+    /// Resolves `"profile"` or `"profile:model"` (or the default profile when `None`) into `(name, profile, model)`.
+    pub fn resolve_target<'a>(
+        &'a self,
+        spec: Option<&str>,
+    ) -> Result<(&'a str, &'a ProviderProfile, String), ProviderError> {
+        let raw = spec.unwrap_or(&self.default_profile);
+        let (profile_name, model_override) = match raw.split_once(':') {
+            Some((profile, model)) if !model.trim().is_empty() => {
+                (profile.trim(), Some(model.trim()))
+            }
+            _ => (raw.trim(), None),
+        };
+
+        let (stored_name, profile) = self
+            .profiles
+            .get_key_value(profile_name)
+            .ok_or_else(|| ProviderError::UnknownProfile(profile_name.to_string()))?;
+
+        let model = model_override
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| profile.default_model.clone());
+
+        Ok((stored_name.as_str(), profile, model))
+    }
+}
+
+/// Parses `KEY=VALUE` lines from `.env` content without mutating process-global state.
+pub fn parse_dotenv_str(input: &str) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = strip_matching_quotes(val.trim());
+        vars.insert(key.to_string(), val.to_string());
+    }
+    vars
+}
+
+fn strip_matching_quotes(value: &str) -> &str {
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+/// Reads and parses a `.env` file if present, returning an empty map otherwise.
+pub fn load_dotenv_file(path: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(path)
+        .map(|contents| parse_dotenv_str(&contents))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_includes_nvidia_and_openrouter_presets() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.default_profile, "nvidia");
+        assert!(cfg.profiles.contains_key("nvidia"));
+        assert!(cfg.profiles.contains_key("openrouter"));
+        assert!(cfg.profiles.contains_key("anthropic"));
+        assert!(cfg.profiles.contains_key("openai"));
+    }
+
+    #[test]
+    fn from_toml_str_merges_without_erasing_builtin_presets() {
+        let cfg = AppConfig::from_toml_str(
+            r#"
+default_profile = "openrouter"
+max_steps = 40
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.default_profile, "openrouter");
+        assert_eq!(cfg.max_steps, 40);
+        assert!(cfg.profiles.contains_key("nvidia"));
+    }
+
+    #[test]
+    fn resolve_target_handles_profile_and_model_override() {
+        let cfg = AppConfig::default();
+
+        let (name, profile, model) = cfg
+            .resolve_target(Some("openrouter:deepseek/deepseek-r1"))
+            .unwrap();
+        assert_eq!(name, "openrouter");
+        assert_eq!(profile.kind, ProviderKind::OpenAiCompat);
+        assert_eq!(model, "deepseek/deepseek-r1");
+
+        let (def_name, _, def_model) = cfg.resolve_target(None).unwrap();
+        assert_eq!(def_name, "nvidia");
+        assert_eq!(def_model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+    }
+
+    #[test]
+    fn resolve_api_key_reports_missing_and_blank_keys() {
+        let cfg = AppConfig::default();
+        let nvidia = &cfg.profiles["nvidia"];
+
+        let missing = nvidia.resolve_api_key_with("nvidia", |_| None).unwrap_err();
+        assert!(matches!(missing, ProviderError::MissingApiKey { .. }));
+
+        let blank = nvidia
+            .resolve_api_key_with("nvidia", |_| Some("   ".into()))
+            .unwrap_err();
+        assert!(matches!(blank, ProviderError::MissingApiKey { .. }));
+
+        let ok = nvidia
+            .resolve_api_key_with("nvidia", |_| Some("nvapi-test".into()))
+            .unwrap();
+        assert_eq!(ok, "nvapi-test");
+    }
+
+    #[test]
+    fn parse_dotenv_str_handles_comments_exports_and_quotes() {
+        let parsed = parse_dotenv_str(
+            r#"
+# Comment line
+NVIDIA_API_KEY="nvapi-abc123"
+export OPENROUTER_API_KEY='sk-or-xyz'
+EMPTY=
+"#,
+        );
+
+        assert_eq!(
+            parsed.get("NVIDIA_API_KEY").map(String::as_str),
+            Some("nvapi-abc123")
+        );
+        assert_eq!(
+            parsed.get("OPENROUTER_API_KEY").map(String::as_str),
+            Some("sk-or-xyz")
+        );
+        assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn auth_store_saves_loads_imports_opencode_and_precedence_works() {
+        let dir = std::env::temp_dir().join(format!("g_code_auth_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let opencode_path = dir.join("opencode_auth.json");
+        fs::write(
+            &opencode_path,
+            r#"{"nvidia":{"type":"api","key":"nvapi-imported"},"openrouter":{"type":"api","key":"sk-or-imported"}}"#,
+        )
+        .unwrap();
+
+        let mut auth = AuthStore::default();
+        assert_eq!(auth.import_opencode_keys(&opencode_path).unwrap(), 2);
+        assert_eq!(auth.get_key("nvidia"), Some("nvapi-imported"));
+
+        let auth_path = dir.join("auth.json");
+        auth.save(&auth_path).unwrap();
+        let reloaded = AuthStore::load(&auth_path).unwrap();
+        assert_eq!(reloaded, auth);
+
+        let cfg = AppConfig::default();
+        let mut dotenv = BTreeMap::new();
+        // AuthStore fallback when env & .env are empty
+        let (k1, s1) = cfg.profiles["nvidia"]
+            .resolve_api_key_with_sources("nvidia", &dotenv, &reloaded)
+            .unwrap();
+        assert_eq!(k1, "nvapi-imported");
+        assert_eq!(s1, ApiKeySource::AuthStore);
+
+        // .env overrides AuthStore
+        dotenv.insert("NVIDIA_API_KEY".into(), "nvapi-from-dotenv".into());
+        let (k2, s2) = cfg.profiles["nvidia"]
+            .resolve_api_key_with_sources("nvidia", &dotenv, &reloaded)
+            .unwrap();
+        assert_eq!(k2, "nvapi-from-dotenv");
+        assert_eq!(s2, ApiKeySource::DotEnv);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
