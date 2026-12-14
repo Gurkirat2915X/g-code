@@ -354,6 +354,18 @@ struct WireFunctionDelta {
 struct WireUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    prompt_tokens_details: Option<WirePromptDetails>,
+    completion_tokens_details: Option<WireCompletionDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WirePromptDetails {
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireCompletionDetails {
+    reasoning_tokens: Option<u64>,
 }
 
 fn parse_chunk_json(raw: &str) -> Result<ParsedChunk, ProviderError> {
@@ -401,6 +413,14 @@ fn parse_chunk_json(raw: &str) -> Result<ParsedChunk, ProviderError> {
         out.usage = Some(TokenUsage {
             input_tokens: usage.prompt_tokens.unwrap_or(0),
             output_tokens: usage.completion_tokens.unwrap_or(0),
+            cached_tokens: usage
+                .prompt_tokens_details
+                .and_then(|d| d.cached_tokens)
+                .unwrap_or(0),
+            reasoning_tokens: usage
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0),
         });
     }
 
@@ -554,6 +574,8 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 42,
                 output_tokens: 15,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
             })
         );
     }

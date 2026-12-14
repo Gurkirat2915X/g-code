@@ -160,6 +160,30 @@ pub enum StopReason {
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Returns combined input + output tokens.
+    pub fn total(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Returns non-reasoning completion tokens (`output - reasoning`).
+    pub fn answer_tokens(&self) -> u64 {
+        self.output_tokens.saturating_sub(self.reasoning_tokens)
+    }
+
+    /// Accumulates `other` into cumulative session totals.
+    pub fn add_assign(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+    }
 }
 
 /// Metadata for a model returned by a provider's `/models` endpoint.

@@ -1,0 +1,385 @@
+//! Bottom-right 200k context ring indicator and detailed Token Breakdown modal (`Ctrl+U` / `/usage`).
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::{AppState, ChatRole};
+use crate::widgets::{self, Theme};
+
+/// Baseline context window shown in the TUI gauge (`200k` tokens).
+pub const CONTEXT_WINDOW_LIMIT: u64 = 200_000;
+
+/// Estimated token breakdown across the active conversation's parts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBreakdown {
+    pub system_tokens: u64,
+    pub user_tokens: u64,
+    pub thinking_tokens: u64,
+    pub reply_tokens: u64,
+    pub draft_tokens: u64,
+}
+
+impl ContextBreakdown {
+    pub fn total(&self) -> u64 {
+        self.system_tokens
+            + self.user_tokens
+            + self.thinking_tokens
+            + self.reply_tokens
+            + self.draft_tokens
+    }
+}
+
+/// Estimates token count (~4 chars/token) cleanly for context composition bars.
+pub fn estimate_tokens(text: &str) -> u64 {
+    let chars = text.chars().count() as u64;
+    if chars == 0 {
+        0
+    } else {
+        chars.div_ceil(4)
+    }
+}
+
+/// Computes live context token composition from `state`.
+pub fn compute_context_breakdown(state: &AppState, system_prompt: &str) -> ContextBreakdown {
+    let mut bd = ContextBreakdown {
+        system_tokens: estimate_tokens(system_prompt),
+        draft_tokens: estimate_tokens(&state.composer.text),
+        ..Default::default()
+    };
+    for entry in &state.entries {
+        match entry.role {
+            ChatRole::User => bd.user_tokens += estimate_tokens(&entry.content),
+            ChatRole::Assistant => {
+                bd.thinking_tokens += estimate_tokens(&entry.thinking);
+                bd.reply_tokens += estimate_tokens(&entry.content);
+            }
+            ChatRole::System => {}
+        }
+    }
+    bd
+}
+
+/// Returns total active context tokens (latest provider count + unsent draft, or live estimate).
+pub fn current_context_tokens(state: &AppState, system_prompt: &str) -> u64 {
+    let bd = compute_context_breakdown(state, system_prompt);
+    match state.last_usage {
+        Some(u) if !state.entries.is_empty() => u.total().saturating_add(bd.draft_tokens).max(bd.total()),
+        _ if !state.entries.is_empty() || !state.composer.text.is_empty() => bd.total(),
+        _ => 0,
+    }
+}
+
+/// Formats compact counts (`850` -> `"850"`, `1420` -> `"1.4k"`, `200000` -> `"200k"`).
+pub fn format_compact_tokens(n: u64) -> String {
+    if n >= 100_000 {
+        format!("{}k", n / 1_000)
+    } else if n >= 1_000 {
+        let tenths = (n % 1_000) / 100;
+        if tenths == 0 {
+            format!("{}k", n / 1_000)
+        } else {
+            format!("{}.{}k", n / 1_000, tenths)
+        }
+    } else {
+        n.to_string()
+    }
+}
+
+/// Selects a circle progress glyph (`○ ◔ ◑ ◕ ●`) for `pct` of 200k context.
+pub fn context_ring_glyph(pct: f64) -> &'static str {
+    if pct <= 0.2 {
+        "○"
+    } else if pct < 25.0 {
+        "◔"
+    } else if pct < 50.0 {
+        "◑"
+    } else if pct < 85.0 {
+        "◕"
+    } else {
+        "●"
+    }
+}
+
+/// Returns the compact circle badge label & display color for the footer right edge.
+pub fn footer_context_badge(
+    state: &AppState,
+    system_prompt: &str,
+    theme: &Theme,
+) -> (String, String, ratatui::style::Color) {
+    let used = current_context_tokens(state, system_prompt);
+    let pct = ((used as f64) / (CONTEXT_WINDOW_LIMIT as f64) * 100.0).min(100.0);
+    let ring = context_ring_glyph(pct);
+    let color = if pct >= 80.0 {
+        theme.error
+    } else if pct >= 50.0 {
+        theme.warning
+    } else if used > 0 {
+        theme.accent_soft
+    } else {
+        theme.muted
+    };
+    let text = format!(
+        " {} {}/200k ({:.0}%) ",
+        ring,
+        format_compact_tokens(used),
+        pct.round()
+    );
+    (ring.to_string(), text, color)
+}
+
+/// Renders the detailed 200k Context & Token Usage breakdown modal (`Ctrl+U` / click circle).
+pub fn render_usage_modal(
+    frame: &mut Frame,
+    state: &mut AppState,
+    system_prompt: &str,
+    theme: &Theme,
+) {
+    let mut modal_box = None;
+    let inner = widgets::render_modal_shell(
+        frame,
+        " Token & Context Breakdown (200k Window) ",
+        80,
+        88,
+        56,
+        90,
+        18,
+        28,
+        theme,
+        &mut modal_box,
+    );
+    state.hitboxes.usage_modal = modal_box;
+
+    let sections = Layout::vertical([
+        Constraint::Min(8),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let bd = compute_context_breakdown(state, system_prompt);
+    let used = current_context_tokens(state, system_prompt);
+    let pct = ((used as f64) / (CONTEXT_WINDOW_LIMIT as f64) * 100.0).min(100.0);
+    let remaining = CONTEXT_WINDOW_LIMIT.saturating_sub(used);
+    let ring = context_ring_glyph(pct);
+    let gauge_color = if pct >= 80.0 {
+        theme.error
+    } else if pct >= 50.0 {
+        theme.warning
+    } else {
+        theme.success
+    };
+
+    let bar_w = 24usize;
+    let filled = (((pct / 100.0) * bar_w as f64).round() as usize).min(bar_w);
+    let bar_str = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(format!("{ring} Context  "), theme.title_bold(gauge_color)),
+            Span::styled(bar_str, Style::default().fg(gauge_color)),
+            Span::styled(
+                format!("  {used} / {CONTEXT_WINDOW_LIMIT} ({pct:.1}%)"),
+                theme.title_bold(theme.text),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!("  Free: {remaining} tok  ·  {}:{}", state.active_profile, state.active_model),
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(Span::styled(
+            "Last Turn (Provider Reported)",
+            theme.title_bold(theme.accent),
+        )),
+    ];
+
+    if let Some(u) = state.last_usage {
+        let total = u.total().max(1);
+        let in_pct = (u.input_tokens as f64 / total as f64) * 100.0;
+        let out_pct = (u.output_tokens as f64 / total as f64) * 100.0;
+        let stop = state
+            .last_stop
+            .as_ref()
+            .map(|s| format!("{s:?}"))
+            .unwrap_or_else(|| "—".into());
+
+        lines.push(metric_bar_line(
+            "  Input (Prompt)",
+            u.input_tokens,
+            in_pct,
+            theme.accent_soft,
+            theme,
+        ));
+        if u.cached_tokens > 0 {
+            let cache_pct = (u.cached_tokens as f64 / u.input_tokens.max(1) as f64) * 100.0;
+            lines.push(metric_bar_line(
+                "    └ Cached",
+                u.cached_tokens,
+                cache_pct,
+                theme.success,
+                theme,
+            ));
+        }
+        lines.push(metric_bar_line(
+            "  Output (Reply)",
+            u.output_tokens,
+            out_pct,
+            theme.success,
+            theme,
+        ));
+        if u.reasoning_tokens > 0 {
+            let r_pct = (u.reasoning_tokens as f64 / u.output_tokens.max(1) as f64) * 100.0;
+            lines.push(metric_bar_line(
+                "    ├ Thinking",
+                u.reasoning_tokens,
+                r_pct,
+                theme.warning,
+                theme,
+            ));
+            let a_pct = 100.0 - r_pct;
+            lines.push(metric_bar_line(
+                "    └ Final Answer",
+                u.answer_tokens(),
+                a_pct,
+                theme.text,
+                theme,
+            ));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("  Total: {} tok   ·   Stop reason: {stop}", u.total()),
+            Style::default().fg(theme.text_dim),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  No provider usage reported yet — send a prompt to see exact token counts.",
+            Style::default().fg(theme.muted),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "Session Totals",
+        theme.title_bold(theme.accent),
+    )));
+    let ses_total = state.session_usage.total();
+    let avg = if state.session_turns > 0 {
+        ses_total / state.session_turns as u64
+    } else {
+        0
+    };
+    lines.push(Line::from(vec![
+        Span::styled("  Turns: ", Style::default().fg(theme.muted)),
+        Span::styled(format!("{}   ", state.session_turns), theme.title_bold(theme.text)),
+        Span::styled("In: ", Style::default().fg(theme.muted)),
+        Span::styled(format!("{}   ", state.session_usage.input_tokens), Style::default().fg(theme.accent_soft)),
+        Span::styled("Out: ", Style::default().fg(theme.muted)),
+        Span::styled(format!("{}   ", state.session_usage.output_tokens), Style::default().fg(theme.success)),
+        Span::styled("Total: ", Style::default().fg(theme.muted)),
+        Span::styled(format!("{ses_total}   "), theme.title_bold(theme.text)),
+        Span::styled(format!("Avg/turn: {avg}"), Style::default().fg(theme.muted)),
+    ]));
+
+    lines.push(Line::from(Span::styled(
+        "Estimated Context Breakdown (~4 chars/tok)",
+        theme.title_bold(theme.accent),
+    )));
+    let ctx_total = bd.total().max(1);
+    for (label, count, color) in [
+        ("  System prompt", bd.system_tokens, theme.muted),
+        ("  User messages", bd.user_tokens, theme.accent_soft),
+        ("  Thinking", bd.thinking_tokens, theme.warning),
+        ("  Replies", bd.reply_tokens, theme.success),
+        ("  Composer draft", bd.draft_tokens, theme.text_dim),
+    ] {
+        let p = (count as f64 / ctx_total as f64) * 100.0;
+        lines.push(metric_bar_line(label, count, p, color, theme));
+    }
+
+    frame.render_widget(Paragraph::new(lines), sections[0]);
+    frame.render_widget(
+        Paragraph::new(widgets::divider_line(sections[1].width, theme)),
+        sections[1],
+    );
+
+    let footer = widgets::action_strip(
+        &[("[Close Esc / Ctrl+U]", "usage_close")],
+        sections[2].x,
+        sections[2].y,
+        " · ",
+        theme,
+        &mut Vec::new(),
+    );
+    let close_w = "[Close Esc / Ctrl+U]".chars().count() as u16;
+    state.hitboxes.usage_close_btn = Some(Rect::new(
+        sections[2].x,
+        sections[2].y,
+        close_w.min(sections[2].width),
+        1,
+    ));
+    frame.render_widget(Paragraph::new(footer), sections[2]);
+}
+
+fn metric_bar_line(
+    label: &str,
+    tokens: u64,
+    pct: f64,
+    color: ratatui::style::Color,
+    theme: &Theme,
+) -> Line<'static> {
+    let w = 16usize;
+    let filled = (((pct.clamp(0.0, 100.0) / 100.0) * w as f64).round() as usize).min(w);
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(w - filled));
+    Line::from(vec![
+        Span::styled(format!("{label:<18} "), Style::default().fg(theme.text)),
+        Span::styled(bar, Style::default().fg(color)),
+        Span::styled(
+            format!("  {:>7} tok ({:>5.1}%)", tokens, pct),
+            Style::default().fg(theme.text_dim),
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::TuiLaunchOptions;
+    use g_code_core::{AppConfig, AppPaths, AuthStore, TokenUsage};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn formats_200k_circle_badge_and_breakdown() {
+        assert_eq!(context_ring_glyph(0.0), "○");
+        assert_eq!(context_ring_glyph(12.0), "◔");
+        assert_eq!(context_ring_glyph(35.0), "◑");
+        assert_eq!(context_ring_glyph(65.0), "◕");
+        assert_eq!(context_ring_glyph(92.0), "●");
+        assert_eq!(format_compact_tokens(788), "788");
+        assert_eq!(format_compact_tokens(1_450), "1.4k");
+        assert_eq!(format_compact_tokens(200_000), "200k");
+
+        let mut state = AppState::new(
+            AppConfig::default(),
+            BTreeMap::new(),
+            AuthStore::default(),
+            AppPaths::detect(),
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+        state.last_usage = Some(TokenUsage {
+            input_tokens: 49_000,
+            output_tokens: 1_000,
+            cached_tokens: 10_000,
+            reasoning_tokens: 400,
+        });
+        state.entries.push(crate::app::ChatEntry {
+            role: crate::app::ChatRole::User,
+            thinking: String::new(),
+            content: "Explain Rust lifetimes".into(),
+        });
+        let (ring, badge, _) = footer_context_badge(&state, "System", &Theme::default());
+        assert_eq!(ring, "◑");
+        assert!(badge.contains("50k/200k (25%)"));
+    }
+}

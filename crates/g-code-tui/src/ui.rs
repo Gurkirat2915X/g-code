@@ -8,13 +8,14 @@ use ratatui::widgets::{
     Block, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 
-use crate::app::{AppState, ChatRole, UiHitboxes};
+use crate::app::{AppState, CHAT_SYSTEM_PROMPT, ChatRole, UiHitboxes};
 use crate::help;
 use crate::markdown;
 use crate::picker;
 use crate::sessions;
 use crate::setup;
 use crate::splash::LOGO_LINES;
+use crate::usage;
 use crate::widgets::{self, Theme};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -92,6 +93,10 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     if state.help.open {
         help::render_help(frame, &state.help, &theme, &mut state.hitboxes);
     }
+
+    if state.usage_open {
+        usage::render_usage_modal(frame, state, CHAT_SYSTEM_PROMPT, &theme);
+    }
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
@@ -113,18 +118,17 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
     } else {
         "minimized"
     };
-    let usage_text = match state.last_usage {
-        Some(u) => format!("  ·  tokens {}↗ {}↘", u.input_tokens, u.output_tokens),
-        None => String::new(),
-    };
 
     let brand = if state.secret_mode {
-        format!(" G-CODE v{} · SECRET ", env!("CARGO_PKG_VERSION"))
+        " G-CODE · SECRET "
     } else {
-        format!(" G-CODE v{} ", env!("CARGO_PKG_VERSION"))
+        " G-CODE "
     };
     let brand_w = brand.chars().count() as u16;
     state.hitboxes.secret_badge = Some(Rect::new(area.x, area.y, brand_w, 1));
+
+    let version_text = format!(" v{}", env!("CARGO_PKG_VERSION"));
+    let version_w = version_text.chars().count() as u16;
 
     let model_text = format!("{}:{}", state.active_profile, state.active_model);
     let status_text = format!("{spinner} {}", state.status_notice);
@@ -138,6 +142,13 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
     let thinking_w = thinking_text.chars().count() as u16;
     state.hitboxes.thinking_badge = Some(Rect::new(thinking_x, area.y, thinking_w, 1));
 
+    let top_row = Rect::new(area.x, area.y, area.width, 1);
+    let header_cols = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length(version_w.min(area.width)),
+    ])
+    .split(top_row);
+
     let bar = Line::from(vec![
         Span::styled(brand, theme.pill_active()),
         Span::raw("  "),
@@ -146,11 +157,21 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
         Span::styled(status_text, Style::default().fg(status_color)),
         Span::raw("  ·  "),
         Span::styled(thinking_text, Style::default().fg(theme.muted)),
-        Span::styled(usage_text, Style::default().fg(theme.muted)),
     ]);
 
-    let lines = vec![bar, widgets::divider_line(area.width, theme)];
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(Paragraph::new(bar), header_cols[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            version_text,
+            theme.title_bold(theme.accent_soft),
+        ))),
+        header_cols[1],
+    );
+
+    if area.height > 1 {
+        let div_row = Rect::new(area.x, area.y + 1, area.width, 1);
+        frame.render_widget(Paragraph::new(widgets::divider_line(area.width, theme)), div_row);
+    }
 }
 
 fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
@@ -456,14 +477,34 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
-    let padded = Rect::new(area.x + 1, area.y, area.width.saturating_sub(1), 1);
+    let (_, badge_text, badge_color) =
+        usage::footer_context_badge(state, CHAT_SYSTEM_PROMPT, theme);
+    let badge_w = (badge_text.chars().count() as u16).min(area.width.saturating_sub(24));
+
+    let cols = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length(badge_w),
+    ])
+    .split(Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1));
+
     widgets::render_options_footer(
         frame,
-        padded,
+        cols[0],
         state.is_streaming,
         theme,
         &mut state.hitboxes.footer_actions,
     );
+
+    if badge_w > 0 {
+        state.hitboxes.usage_badge = Some(cols[1]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                badge_text,
+                Style::default().fg(badge_color),
+            ))),
+            cols[1],
+        );
+    }
 }
 
 fn measure_wrapped_lines(lines: &[Line<'_>], width: usize) -> (u16, Vec<u16>) {
@@ -495,4 +536,66 @@ fn measure_wrapped_lines(lines: &[Line<'_>], width: usize) -> (u16, Vec<u16>) {
         total += rows;
     }
     (total.min(u16::MAX as usize) as u16, starts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{AppState, TuiLaunchOptions};
+    use g_code_core::{AppConfig, AppPaths, AuthStore};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn header_displays_version_at_top_right() {
+        let mut term = Terminal::new(TestBackend::new(98, 26)).unwrap();
+        let mut state = AppState::new(
+            AppConfig::default(),
+            BTreeMap::new(),
+            AuthStore::default(),
+            AppPaths::detect(),
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+        state.last_usage = Some(g_code_core::TokenUsage {
+            input_tokens: 1120,
+            output_tokens: 310,
+            cached_tokens: 640,
+            reasoning_tokens: 95,
+        });
+        state.session_usage = state.last_usage.unwrap();
+        state.session_turns = 1;
+        term.draw(|f| render(f, &mut state)).unwrap();
+
+        let buf = term.backend().buffer();
+        let top_line: String = (0..98).map(|x| buf[(x, 0)].symbol()).collect();
+        let expected_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(top_line.trim_end().ends_with(&expected_ver), "got: {top_line}");
+        assert!(!top_line.contains("tokens"), "top header should stay clean: {top_line}");
+
+        let bottom_line: String = (0..98).map(|x| buf[(x, 25)].symbol()).collect();
+        assert!(bottom_line.contains("200k"), "footer should show 200k ring: {bottom_line}");
+
+        // Clicking the bottom-right 200k ring opens the token breakdown modal.
+        let badge = state.hitboxes.usage_badge.expect("usage badge hitbox registered");
+        assert!(!state.usage_open);
+        assert!(state.handle_left_click(badge.x + 1, badge.y).is_some());
+        assert!(state.usage_open);
+
+        term.draw(|f| render(f, &mut state)).unwrap();
+        let modal = state.hitboxes.usage_modal.expect("usage modal hitbox registered");
+        let modal_text: String = (modal.y..modal.y + modal.height)
+            .map(|y| {
+                (modal.x..modal.x + modal.width)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(modal_text.contains("Token & Context Breakdown"));
+        assert!(modal_text.contains("System prompt"));
+        assert!(modal_text.contains("Composer draft"));
+    }
 }

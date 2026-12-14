@@ -159,6 +159,8 @@ mod tests {
             ProviderEvent::Usage(TokenUsage {
                 input_tokens: 12,
                 output_tokens: 8,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
             }),
             ProviderEvent::Done(StopReason::ToolUse),
         ];

@@ -8,6 +8,7 @@ pub mod sessions;
 pub mod setup;
 pub mod splash;
 pub mod ui;
+pub mod usage;
 pub mod widgets;
 
 use std::collections::BTreeMap;
@@ -98,7 +99,7 @@ pub async fn run_tui(
     paths: AppPaths,
     opts: TuiLaunchOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut relaunch_after_exit: Option<(PathBuf, String)> = None;
+    let mut relaunch_after_exit: Option<(PathBuf, String, Vec<OsString>)> = None;
 
     {
         enable_raw_mode()?;
@@ -344,10 +345,9 @@ pub async fn run_tui(
         }
     }
 
-    if let Some((exe, tag)) = relaunch_after_exit {
+    if let Some((exe, tag, relaunch_args)) = relaunch_after_exit {
         println!("Updated g-code to {tag}. Restarting...");
-        let orig_args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        let code = relaunch_and_wait(&exe, &orig_args)?;
+        let code = relaunch_and_wait(&exe, &relaunch_args)?;
         std::process::exit(code);
     }
 
@@ -567,6 +567,15 @@ async fn handle_key_event(
         return handle_picker_key(key, ctrl, state, http_pool, catalog_tx);
     }
 
+    if state.usage_open {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+            || (ctrl && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U')))
+        {
+            state.usage_open = false;
+        }
+        return false;
+    }
+
     if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
         if state.is_streaming {
             *active_stream = None;
@@ -580,6 +589,10 @@ async fn handle_key_event(
     }
     if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
         state.toggle_thinking();
+        return false;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U')) {
+        state.usage_open = !state.usage_open;
         return false;
     }
     if ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
@@ -1308,17 +1321,48 @@ fn spawn_update_download(
     });
 }
 
+fn build_relaunch_args(state: &AppState) -> Vec<OsString> {
+    let mut args = Vec::new();
+    if state.secret_mode {
+        args.push(OsString::from("--secret"));
+        if !state.active_profile.is_empty() && !state.active_model.is_empty() {
+            args.push(OsString::from(format!(
+                "{}:{}",
+                state.active_profile, state.active_model
+            )));
+        }
+        return args;
+    }
+    if state.setup.open {
+        args.push(OsString::from("setup"));
+        return args;
+    }
+    if let Some(ref id) = state.active_session_id {
+        args.push(OsString::from("--resume"));
+        args.push(OsString::from(id));
+        return args;
+    }
+    if !state.active_profile.is_empty() && !state.active_model.is_empty() {
+        args.push(OsString::from(format!(
+            "{}:{}",
+            state.active_profile, state.active_model
+        )));
+    }
+    args
+}
+
 fn apply_downloaded_update_and_prepare_restart(
     state: &mut AppState,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     release: ReleaseInfo,
     tmp_path: PathBuf,
-) -> Option<(PathBuf, String)> {
+) -> Option<(PathBuf, String, Vec<OsString>)> {
     let res = install_downloaded_binary(&tmp_path, &state.paths);
     let _ = std::fs::remove_file(&tmp_path);
 
     match res {
         Ok(exe) => {
+            let relaunch_args = build_relaunch_args(state);
             state.status_notice = format!("Installed {} — restarting...", release.tag_name);
             state.push_system_notice(format!(
                 "Installed {} ({}). Restarting g-code...",
@@ -1327,7 +1371,7 @@ fn apply_downloaded_update_and_prepare_restart(
             ));
             let _ = terminal.draw(|frame| ui::render(frame, state));
             std::thread::sleep(Duration::from_millis(450));
-            Some((exe, release.tag_name))
+            Some((exe, release.tag_name, relaunch_args))
         }
         Err(err) => {
             state.status_notice = "Ready".into();
@@ -1346,7 +1390,7 @@ fn handle_paste_text(raw: &str, state: &mut AppState) -> bool {
         .chars()
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
         .collect();
-    if clean.is_empty() || state.help.open {
+    if clean.is_empty() || state.help.open || state.usage_open {
         return false;
     }
 
@@ -1632,5 +1676,52 @@ mod tests {
         state.open_model_picker("nvidia", "");
         assert!(handle_paste_text("✨", &mut state));
         assert_eq!(state.picker.search.text, "✨");
+    }
+
+    #[test]
+    fn relaunch_args_preserve_session_model_setup_or_secret_mode() {
+        let cfg = AppConfig::default();
+        let dotenv = BTreeMap::new();
+        let auth = AuthStore::default();
+        let mut state = AppState::new(
+            cfg,
+            dotenv,
+            auth,
+            AppPaths::detect(),
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+
+        // Fresh chat preserves active provider:model
+        assert_eq!(
+            build_relaunch_args(&state),
+            vec![OsString::from(format!(
+                "{}:{}",
+                state.active_profile, state.active_model
+            ))]
+        );
+
+        // Active chat session resumes exact session ID
+        state.active_session_id = Some("1797-abcd-01".into());
+        assert_eq!(
+            build_relaunch_args(&state),
+            vec![OsString::from("--resume"), OsString::from("1797-abcd-01")]
+        );
+
+        // Setup wizard open reopens setup
+        state.setup.open_with(&state.config, false);
+        assert_eq!(build_relaunch_args(&state), vec![OsString::from("setup")]);
+        state.setup.close();
+
+        // Secret mode relaunches with --secret and active profile:model
+        state.toggle_secret_mode();
+        assert_eq!(
+            build_relaunch_args(&state),
+            vec![
+                OsString::from("--secret"),
+                OsString::from(format!("{}:{}", state.active_profile, state.active_model)),
+            ]
+        );
     }
 }

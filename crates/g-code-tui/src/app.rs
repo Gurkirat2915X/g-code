@@ -16,7 +16,7 @@ use crate::sessions::SessionPickerState;
 use crate::setup::{SetupMode, SetupWizardState};
 use crate::widgets::TextInput;
 
-const CHAT_SYSTEM_PROMPT: &str =
+pub const CHAT_SYSTEM_PROMPT: &str =
     "You are g-code, a helpful, concise Rust and software engineering assistant.";
 
 /// Built-in slash commands shown in `/` autocomplete suggestions.
@@ -24,6 +24,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new chat session (Ctrl+L)"),
     ("/model", "Open provider & model picker (Ctrl+M)"),
     ("/sessions", "Resume or manage saved chats (Ctrl+S)"),
+    ("/usage", "Show 200k context & token breakdown (Ctrl+U)"),
     ("/setup", "Configure providers & test API keys"),
     ("/secret", "Toggle Secret Mode (stealth theme, no saving)"),
     ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
@@ -133,6 +134,9 @@ pub struct UiHitboxes {
     pub help_rows: Vec<(Rect, usize)>,
     pub help_run_btn: Option<Rect>,
     pub help_close_btn: Option<Rect>,
+    pub usage_badge: Option<Rect>,
+    pub usage_modal: Option<Rect>,
+    pub usage_close_btn: Option<Rect>,
 }
 
 /// UI and conversation state backed by optional JSONL session persistence.
@@ -157,7 +161,10 @@ pub struct AppState {
     pub is_streaming: bool,
     pub tick_count: usize,
     pub last_usage: Option<TokenUsage>,
+    pub session_usage: TokenUsage,
+    pub session_turns: usize,
     pub last_stop: Option<StopReason>,
+    pub usage_open: bool,
     pub status_notice: String,
     pub picker: ModelPickerState,
     pub sessions_picker: SessionPickerState,
@@ -165,6 +172,7 @@ pub struct AppState {
     pub help: HelpModalState,
     pub hitboxes: UiHitboxes,
     accumulator: Option<StreamAccumulator>,
+    turn_usage_counted: bool,
 }
 
 impl AppState {
@@ -237,7 +245,10 @@ impl AppState {
             is_streaming: false,
             tick_count: 0,
             last_usage: None,
+            session_usage: TokenUsage::default(),
+            session_turns: 0,
             last_stop: None,
+            usage_open: false,
             status_notice,
             picker,
             sessions_picker: SessionPickerState::default(),
@@ -245,6 +256,7 @@ impl AppState {
             help: HelpModalState::default(),
             hitboxes: UiHitboxes::default(),
             accumulator: None,
+            turn_usage_counted: false,
         }
     }
 
@@ -320,6 +332,12 @@ impl AppState {
                 self.active_session_id = Some(loaded.meta.id);
                 self.secret_mode = false;
                 self.scroll_from_bottom = 0;
+                self.last_usage = None;
+                self.session_usage = TokenUsage::default();
+                self.session_turns = 0;
+                self.last_stop = None;
+                self.usage_open = false;
+                self.turn_usage_counted = false;
                 if let Some(prof) = self.config.profiles.get(&loaded.current_profile) {
                     self.active_profile = loaded.current_profile;
                     self.active_model = loaded.current_model;
@@ -496,7 +514,11 @@ impl AppState {
         self.entries.clear();
         self.active_session_id = None;
         self.last_usage = None;
+        self.session_usage = TokenUsage::default();
+        self.session_turns = 0;
         self.last_stop = None;
+        self.usage_open = false;
+        self.turn_usage_counted = false;
         self.scroll_from_bottom = 0;
         if let Ok((name, profile, model)) = self.config.resolve_target(None) {
             self.active_profile = name.to_string();
@@ -835,6 +857,28 @@ impl AppState {
             return Some(ClickAction::OpenModelPicker(profile));
         }
 
+        if self.usage_open {
+            if self
+                .hitboxes
+                .usage_close_btn
+                .is_some_and(|r| r.contains(pos))
+                || self.hitboxes.usage_modal.is_some_and(|m| !m.contains(pos))
+            {
+                self.usage_open = false;
+                return Some(ClickAction::Redraw);
+            }
+            return None;
+        }
+
+        if self
+            .hitboxes
+            .usage_badge
+            .is_some_and(|r| r.contains(pos))
+        {
+            self.usage_open = !self.usage_open;
+            return Some(ClickAction::Redraw);
+        }
+
         if !self.is_streaming
             && self
                 .hitboxes
@@ -999,6 +1043,7 @@ impl AppState {
         self.scroll_from_bottom = 0;
         self.status_notice = "Streaming".into();
         self.accumulator = Some(StreamAccumulator::new());
+        self.turn_usage_counted = false;
 
         let request =
             CompletionRequest::new(model, self.history.clone()).with_system(CHAT_SYSTEM_PROMPT);
@@ -1033,6 +1078,11 @@ impl AppState {
             }
             ProviderEvent::Usage(usage) => {
                 self.last_usage = Some(usage);
+                if !self.turn_usage_counted {
+                    self.session_usage.add_assign(&usage);
+                    self.session_turns += 1;
+                    self.turn_usage_counted = true;
+                }
             }
             ProviderEvent::Done(reason) => {
                 self.last_stop = Some(reason);
@@ -1138,6 +1188,7 @@ impl AppState {
                 return Some(SubmitAction::OpenSetup);
             }
             "/help" => self.help.toggle(ScreenContext::Chat),
+            "/usage" | "/tokens" => self.usage_open = !self.usage_open,
             "/update" => return Some(SubmitAction::CheckForUpdates),
             "/model" => return self.handle_model_command(arg),
             other => {
