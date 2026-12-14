@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::Instant;
 
-use g_code_core::{AppConfig, AppPaths, AuthStore, HttpPool, OpenAiCompatProvider, ProviderKind};
+use g_code_core::{AppConfig, AppPaths, AuthStore, HttpPool, list_provider_models};
 
 /// Runs diagnostics on installation paths, API keys, and live provider connectivity.
 pub async fn run_doctor(
@@ -57,11 +57,6 @@ pub async fn run_doctor(
     let mut working_providers = 0usize;
 
     for (name, profile) in &config.profiles {
-        if profile.kind != ProviderKind::OpenAiCompat {
-            println!("  - {name:<12} [skipped: {:?} wired post-v0.1.0]", profile.kind);
-            continue;
-        }
-
         let default_tag = if config.default_profile == *name {
             " (default)"
         } else {
@@ -71,9 +66,7 @@ pub async fn run_doctor(
         match profile.resolve_api_key_with_sources(name, dotenv, auth) {
             Ok((key, source)) => {
                 let started = Instant::now();
-                let provider =
-                    OpenAiCompatProvider::with_pool(name, &pool, profile.clone(), key);
-                match provider.list_models().await {
+                match list_provider_models(name, &pool, profile.clone(), key).await {
                     Ok(models) => {
                         working_providers += 1;
                         let ms = started.elapsed().as_millis();

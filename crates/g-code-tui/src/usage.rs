@@ -377,6 +377,7 @@ mod tests {
             role: crate::app::ChatRole::User,
             thinking: String::new(),
             content: "Explain Rust lifetimes".into(),
+            tool_calls: Vec::new(),
         });
         let (ring, badge, _) = footer_context_badge(&state, "System", &Theme::default());
         assert_eq!(ring, "◑");

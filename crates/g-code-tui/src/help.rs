@@ -68,6 +68,11 @@ const CHAT_SHORTCUTS: &[ShortcutEntry] = &[
         command: Some("/usage"),
     },
     ShortcutEntry {
+        keys: "/ask  /auto  /yolo",
+        desc: "Switch tool approval mode (Ask / Auto-edit / Yolo)",
+        command: None,
+    },
+    ShortcutEntry {
         keys: "Ctrl+L  /new  /clear",
         desc: "Start a new chat session",
         command: Some("/new"),

@@ -8,7 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use g_code_core::{AppConfig, AuthStore, ProviderKind};
+use g_code_core::{AppConfig, AuthStore};
 
 use crate::app::UiHitboxes;
 use crate::widgets::{self, TextInput, Theme};
@@ -109,12 +109,7 @@ impl SetupWizardState {
     }
 
     pub fn sync_providers(&mut self, config: &AppConfig) {
-        self.providers = config
-            .profiles
-            .iter()
-            .filter(|(_, p)| p.kind == ProviderKind::OpenAiCompat)
-            .map(|(name, _)| name.clone())
-            .collect();
+        self.providers = config.profiles.keys().cloned().collect();
         let max_idx = self.providers.len(); // Last virtual row = "+ Add custom provider"
         if self.selected_idx > max_idx {
             self.selected_idx = max_idx;
@@ -540,6 +535,8 @@ mod tests {
         let mut wizard = SetupWizardState::default();
         wizard.open_with(&cfg, true);
 
+        assert_eq!(wizard.selected_provider(), Some("anthropic"));
+        wizard.move_down();
         assert_eq!(wizard.selected_provider(), Some("nvidia"));
         wizard.set_testing("nvidia");
         assert_eq!(wizard.test_results.get("nvidia"), Some(&KeyTestStatus::Testing));

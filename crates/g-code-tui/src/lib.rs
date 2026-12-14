@@ -1,6 +1,7 @@
 //! `ratatui` + `crossterm` Chat TUI runner for `g-code` v0.1.0.
 
 pub mod app;
+pub mod approval;
 pub mod help;
 pub mod markdown;
 pub mod picker;
@@ -15,6 +16,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{
@@ -27,7 +29,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use g_code_core::installer::{
     install_downloaded_binary, looks_like_dev_cargo_run, relaunch_and_wait,
@@ -37,8 +39,8 @@ use g_code_core::updater::{
     download_and_verify_release,
 };
 use g_code_core::{
-    AppConfig, AppPaths, AuthStore, HttpPool, LlmProvider, ModelInfo, OpenAiCompatProvider,
-    ProviderStream,
+    AgentConfig, AgentUiEvent, AppConfig, AppPaths, AuthStore, HttpPool, ModelInfo, PermissionMode,
+    build_agent_system_prompt, build_provider, list_provider_models, run_agent_loop,
 };
 
 pub use crate::app::TuiLaunchOptions;
@@ -67,6 +69,11 @@ impl Drop for TerminalGuard {
         let _ = stdout.flush();
         let _ = disable_raw_mode();
     }
+}
+
+struct ActiveAgent {
+    rx: mpsc::UnboundedReceiver<AgentUiEvent>,
+    cancel_tx: watch::Sender<bool>,
 }
 
 enum UpdateEvent {
@@ -141,7 +148,7 @@ pub async fn run_tui(
         }
 
         let http_pool = HttpPool::new();
-        let mut active_stream: Option<ProviderStream> = None;
+        let mut active_agent: Option<ActiveAgent> = None;
         let (catalog_tx, mut catalog_rx) =
             mpsc::unbounded_channel::<(String, Result<Vec<ModelInfo>, String>)>();
         let (key_test_tx, mut key_test_rx) =
@@ -167,6 +174,12 @@ pub async fn run_tui(
         }
 
         terminal.draw(|frame| ui::render(frame, &mut state))?;
+        let mut dirty_render = false;
+        let mut last_draw = tokio::time::Instant::now();
+        let mut spinner_tick = tokio::time::interval(Duration::from_millis(80));
+        spinner_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut frame_flush = tokio::time::interval(Duration::from_millis(33));
+        frame_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let is_loading = state.is_streaming
@@ -188,7 +201,7 @@ pub async fn run_tui(
                     let (mut quit, mut redraw) = handle_terminal_event(
                         ev,
                         &mut state,
-                        &mut active_stream,
+                        &mut active_agent,
                         &http_pool,
                         &catalog_tx,
                         &key_test_tx,
@@ -202,7 +215,7 @@ pub async fn run_tui(
                         let (q, r) = handle_terminal_event(
                             queued,
                             &mut state,
-                            &mut active_stream,
+                            &mut active_agent,
                             &http_pool,
                             &catalog_tx,
                             &key_test_tx,
@@ -217,6 +230,8 @@ pub async fn run_tui(
                     }
                     if redraw {
                         terminal.draw(|frame| ui::render(frame, &mut state))?;
+                        dirty_render = false;
+                        last_draw = tokio::time::Instant::now();
                     }
                 }
                 maybe_catalog = catalog_rx.recv() => {
@@ -302,26 +317,71 @@ pub async fn run_tui(
                         }
                     }
                 }
-                maybe_chunk = recv_stream_chunk(&mut active_stream) => {
-                    match maybe_chunk {
-                        Some(Ok(provider_event)) => {
-                            state.on_provider_event(provider_event);
-                            if !state.is_streaming {
-                                active_stream = None;
+                maybe_ev = recv_agent_event(&mut active_agent) => {
+                    let mut urgent_draw = false;
+                    match maybe_ev {
+                        Some(first_ev) => {
+                            let mut batch = vec![first_ev];
+                            if let Some(agent) = active_agent.as_mut() {
+                                while batch.len() < 64 {
+                                    let stop_batch = matches!(
+                                        batch.last(),
+                                        Some(
+                                            AgentUiEvent::ApprovalNeeded(_)
+                                                | AgentUiEvent::Completed { .. }
+                                                | AgentUiEvent::Cancelled { .. }
+                                                | AgentUiEvent::Failed(_)
+                                        )
+                                    );
+                                    if stop_batch {
+                                        break;
+                                    }
+                                    match agent.rx.try_recv() {
+                                        Ok(next) => batch.push(next),
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            for agent_ev in batch {
+                                if matches!(
+                                    agent_ev,
+                                    AgentUiEvent::ApprovalNeeded(_)
+                                        | AgentUiEvent::ToolStarted { .. }
+                                        | AgentUiEvent::ToolFinished { .. }
+                                        | AgentUiEvent::Completed { .. }
+                                        | AgentUiEvent::Cancelled { .. }
+                                        | AgentUiEvent::Failed(_)
+                                ) {
+                                    urgent_draw = true;
+                                }
+                                let finished = matches!(
+                                    agent_ev,
+                                    AgentUiEvent::Completed { .. }
+                                        | AgentUiEvent::Cancelled { .. }
+                                        | AgentUiEvent::Failed(_)
+                                );
+                                state.on_agent_event(agent_ev);
+                                if finished {
+                                    active_agent = None;
+                                }
                             }
                         }
-                        Some(Err(err)) => {
-                            active_stream = None;
-                            state.fail_stream(&err.to_string());
-                        }
                         None => {
-                            active_stream = None;
+                            active_agent = None;
                             if state.is_streaming {
                                 state.cancel_stream();
                             }
+                            urgent_draw = true;
                         }
                     }
-                    terminal.draw(|frame| ui::render(frame, &mut state))?;
+
+                    if urgent_draw || last_draw.elapsed() >= Duration::from_millis(33) {
+                        terminal.draw(|frame| ui::render(frame, &mut state))?;
+                        dirty_render = false;
+                        last_draw = tokio::time::Instant::now();
+                    } else {
+                        dirty_render = true;
+                    }
 
                     if !state.is_streaming {
                         if let Some((release, tmp_path)) = deferred_update.take() {
@@ -337,9 +397,20 @@ pub async fn run_tui(
                         }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(80)), if is_loading => {
+                _ = spinner_tick.tick(), if is_loading => {
                     state.tick();
+                    if last_draw.elapsed() >= Duration::from_millis(65) {
+                        terminal.draw(|frame| ui::render(frame, &mut state))?;
+                        dirty_render = false;
+                        last_draw = tokio::time::Instant::now();
+                    } else {
+                        dirty_render = true;
+                    }
+                }
+                _ = frame_flush.tick(), if dirty_render => {
                     terminal.draw(|frame| ui::render(frame, &mut state))?;
+                    dirty_render = false;
+                    last_draw = tokio::time::Instant::now();
                 }
             }
         }
@@ -392,19 +463,24 @@ async fn run_splash_intro(
     Ok(false)
 }
 
-async fn recv_stream_chunk(
-    active_stream: &mut Option<ProviderStream>,
-) -> Option<Result<g_code_core::ProviderEvent, g_code_core::ProviderError>> {
-    match active_stream {
-        Some(rx) => rx.recv().await,
+async fn recv_agent_event(active: &mut Option<ActiveAgent>) -> Option<AgentUiEvent> {
+    match active {
+        Some(agent) => agent.rx.recv().await,
         None => std::future::pending().await,
     }
+}
+
+fn cancel_active_agent(active: &mut Option<ActiveAgent>, state: &mut AppState) {
+    if let Some(agent) = active.take() {
+        let _ = agent.cancel_tx.send(true);
+    }
+    state.cancel_stream();
 }
 
 async fn handle_terminal_event(
     event: Event,
     state: &mut AppState,
-    active_stream: &mut Option<ProviderStream>,
+    active_agent: &mut Option<ActiveAgent>,
     http_pool: &HttpPool,
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
@@ -418,7 +494,7 @@ async fn handle_terminal_event(
             let quit = handle_key_event(
                 key,
                 state,
-                active_stream,
+                active_agent,
                 http_pool,
                 catalog_tx,
                 key_test_tx,
@@ -437,6 +513,8 @@ async fn handle_terminal_event(
                     state.sessions_picker.move_up();
                 } else if state.picker.open {
                     state.picker.move_up();
+                } else if !state.matching_commands().is_empty() {
+                    state.move_command_up();
                 } else {
                     state.scroll_up(3);
                 }
@@ -451,6 +529,8 @@ async fn handle_terminal_event(
                     state.sessions_picker.move_down();
                 } else if state.picker.open {
                     state.picker.move_down();
+                } else if !state.matching_commands().is_empty() {
+                    state.move_command_down();
                 } else {
                     state.scroll_down(3);
                 }
@@ -458,14 +538,21 @@ async fn handle_terminal_event(
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 match state.handle_left_click(mouse.column, mouse.row) {
-                    Some(ClickAction::Redraw) => (false, true),
+                    Some(ClickAction::Redraw) | Some(ClickAction::CyclePermissionMode) => {
+                        (false, true)
+                    }
+                    Some(ClickAction::ApprovalAction(act)) => {
+                        if state.resolve_pending_approval(act) {
+                            cancel_active_agent(active_agent, state);
+                        }
+                        (false, true)
+                    }
                     Some(ClickAction::CancelStream) => {
-                        *active_stream = None;
-                        state.cancel_stream();
+                        cancel_active_agent(active_agent, state);
                         (false, true)
                     }
                     Some(ClickAction::SubmitComposer) => {
-                        match submit_and_start_stream(state, active_stream, http_pool).await {
+                        match submit_and_start_agent(state, active_agent, http_pool).await {
                             SubmitOutcome::Quit => (true, false),
                             SubmitOutcome::OpenPicker(profile) => {
                                 ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
@@ -492,7 +579,7 @@ async fn handle_terminal_event(
                         if execute_menu_command(
                             cmd,
                             state,
-                            active_stream,
+                            active_agent,
                             http_pool,
                             catalog_tx,
                             key_test_tx,
@@ -526,13 +613,32 @@ async fn handle_terminal_event(
 async fn handle_key_event(
     key: KeyEvent,
     state: &mut AppState,
-    active_stream: &mut Option<ProviderStream>,
+    active_agent: &mut Option<ActiveAgent>,
     http_pool: &HttpPool,
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
 ) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if state.pending_approval.is_some() {
+        if key.code == KeyCode::Esc
+            || (ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')))
+        {
+            if state.resolve_pending_approval("approve_cancel") {
+                cancel_active_agent(active_agent, state);
+            }
+            return false;
+        }
+        if let KeyCode::Char(ch) = key.code
+            && !ctrl
+            && let Some(action) = approval::approval_action_for_char(ch)
+            && state.resolve_pending_approval(action)
+        {
+            cancel_active_agent(active_agent, state);
+        }
+        return false;
+    }
 
     if (ctrl && matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H')))
         || key.code == KeyCode::F(1)
@@ -546,7 +652,7 @@ async fn handle_key_event(
         return handle_help_key(
             key,
             state,
-            active_stream,
+            active_agent,
             http_pool,
             catalog_tx,
             key_test_tx,
@@ -578,8 +684,7 @@ async fn handle_key_event(
 
     if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
         if state.is_streaming {
-            *active_stream = None;
-            state.cancel_stream();
+            cancel_active_agent(active_agent, state);
             return false;
         }
         return true;
@@ -623,12 +728,11 @@ async fn handle_key_event(
     match key.code {
         KeyCode::Esc => {
             if state.is_streaming {
-                *active_stream = None;
-                state.cancel_stream();
+                cancel_active_agent(active_agent, state);
             }
         }
         KeyCode::Tab => state.autocomplete_command(),
-        KeyCode::Enter => match submit_and_start_stream(state, active_stream, http_pool).await {
+        KeyCode::Enter => match submit_and_start_agent(state, active_agent, http_pool).await {
             SubmitOutcome::Quit => return true,
             SubmitOutcome::OpenPicker(profile) => {
                 ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
@@ -641,10 +745,24 @@ async fn handle_key_event(
         },
         KeyCode::PageUp => state.scroll_up(10),
         KeyCode::PageDown => state.scroll_down(10),
-        KeyCode::Up => state.scroll_up(2),
-        KeyCode::Down => state.scroll_down(2),
+        KeyCode::Up => {
+            if !state.matching_commands().is_empty() {
+                state.move_command_up();
+            } else {
+                state.scroll_up(2);
+            }
+        }
+        KeyCode::Down => {
+            if !state.matching_commands().is_empty() {
+                state.move_command_down();
+            } else {
+                state.scroll_down(2);
+            }
+        }
         code => {
-            state.composer.handle_edit_key(code, ctrl);
+            if state.composer.handle_edit_key(code, ctrl) {
+                state.clamp_command_selection();
+            }
         }
     }
 
@@ -654,7 +772,7 @@ async fn handle_key_event(
 async fn handle_help_key(
     key: KeyEvent,
     state: &mut AppState,
-    active_stream: &mut Option<ProviderStream>,
+    active_agent: &mut Option<ActiveAgent>,
     http_pool: &HttpPool,
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
@@ -670,7 +788,7 @@ async fn handle_help_key(
                 return execute_menu_command(
                     cmd,
                     state,
-                    active_stream,
+                    active_agent,
                     http_pool,
                     catalog_tx,
                     key_test_tx,
@@ -689,7 +807,7 @@ async fn handle_help_key(
 async fn execute_menu_command(
     cmd: &str,
     state: &mut AppState,
-    active_stream: &mut Option<ProviderStream>,
+    active_agent: &mut Option<ActiveAgent>,
     http_pool: &HttpPool,
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
@@ -781,7 +899,7 @@ async fn execute_menu_command(
         }
         slash => {
             state.composer.set(slash);
-            match submit_and_start_stream(state, active_stream, http_pool).await {
+            match submit_and_start_agent(state, active_agent, http_pool).await {
                 SubmitOutcome::Quit => true,
                 SubmitOutcome::OpenPicker(profile) => {
                     ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
@@ -805,9 +923,9 @@ enum SubmitOutcome {
     Handled,
 }
 
-async fn submit_and_start_stream(
+async fn submit_and_start_agent(
     state: &mut AppState,
-    active_stream: &mut Option<ProviderStream>,
+    active_agent: &mut Option<ActiveAgent>,
     http_pool: &HttpPool,
 ) -> SubmitOutcome {
     match state.submit_input() {
@@ -815,18 +933,31 @@ async fn submit_and_start_stream(
         Some(SubmitAction::OpenModelPicker { profile }) => SubmitOutcome::OpenPicker(profile),
         Some(SubmitAction::OpenSetup) => SubmitOutcome::Handled,
         Some(SubmitAction::CheckForUpdates) => SubmitOutcome::CheckForUpdates,
-        Some(SubmitAction::StartStream {
+        Some(SubmitAction::StartAgent {
             profile_name,
             profile,
             api_key,
-            request,
+            model,
+            cwd,
+            system_prompt: fallback_prompt,
+            history,
         }) => {
-            let provider =
-                OpenAiCompatProvider::with_pool(profile_name, http_pool, profile, api_key);
-            match provider.stream_chat(request).await {
-                Ok(stream) => *active_stream = Some(stream),
-                Err(err) => state.fail_stream(&err.to_string()),
-            }
+            let provider: Arc<dyn g_code_core::LlmProvider> =
+                Arc::from(build_provider(profile_name, http_pool, profile, api_key));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let policy = Arc::clone(&state.policy);
+            tokio::spawn(async move {
+                let cwd_for_prompt = cwd.clone();
+                let prompt = tokio::task::spawn_blocking(move || {
+                    build_agent_system_prompt(&cwd_for_prompt)
+                })
+                .await
+                .unwrap_or(fallback_prompt);
+                let config = AgentConfig::new(model, prompt);
+                run_agent_loop(provider, cwd, config, history, policy, tx, cancel_rx).await;
+            });
+            *active_agent = Some(ActiveAgent { rx, cancel_tx });
             SubmitOutcome::Handled
         }
         None => SubmitOutcome::Handled,
@@ -1154,12 +1285,10 @@ fn run_setup_action(
                 }
             };
             state.setup.set_testing(&profile_name);
-            let provider =
-                OpenAiCompatProvider::with_pool(&profile_name, http_pool, profile, api_key);
+            let pool = http_pool.clone();
             let tx = key_test_tx.clone();
             tokio::spawn(async move {
-                let res = provider
-                    .list_models()
+                let res = list_provider_models(&profile_name, &pool, profile, api_key)
                     .await
                     .map(|m| m.len())
                     .map_err(|e| e.to_string());
@@ -1267,12 +1396,14 @@ fn ensure_catalog_loaded(
         };
 
     state.picker.set_loading(profile_name);
-    let provider = OpenAiCompatProvider::with_pool(profile_name, http_pool, profile, api_key);
+    let pool = http_pool.clone();
     let name_owned = profile_name.to_string();
     let tx = catalog_tx.clone();
 
     tokio::spawn(async move {
-        let result = provider.list_models().await.map_err(|e| e.to_string());
+        let result = list_provider_models(&name_owned, &pool, profile, api_key)
+            .await
+            .map_err(|e| e.to_string());
         let _ = tx.send((name_owned, result));
     });
 }
@@ -1323,6 +1454,11 @@ fn spawn_update_download(
 
 fn build_relaunch_args(state: &AppState) -> Vec<OsString> {
     let mut args = Vec::new();
+    match state.permission_mode {
+        PermissionMode::Auto => args.push(OsString::from("--auto")),
+        PermissionMode::Yolo => args.push(OsString::from("--yolo")),
+        PermissionMode::Ask => {}
+    }
     if state.secret_mode {
         args.push(OsString::from("--secret"));
         if !state.active_profile.is_empty() && !state.active_model.is_empty() {

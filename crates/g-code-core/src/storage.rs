@@ -25,7 +25,7 @@ pub struct SessionMeta {
 }
 
 /// One append-only JSONL entry inside a session file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionRecord {
     Meta(SessionMeta),
@@ -34,7 +34,10 @@ pub enum SessionRecord {
         role: Role,
         #[serde(default)]
         thinking: String,
+        #[serde(default)]
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<ContentBlock>,
     },
     ModelChanged {
         timestamp: u64,
@@ -57,15 +60,16 @@ pub struct SessionSummary {
 }
 
 /// Single restored turn reconstructed from disk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RestoredTurn {
     pub role: Role,
     pub thinking: String,
     pub content: String,
+    pub blocks: Vec<ContentBlock>,
 }
 
 /// Complete restored session ready to load into the TUI and LLM history.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoadedSession {
     pub meta: SessionMeta,
     pub current_profile: String,
@@ -78,26 +82,34 @@ impl LoadedSession {
     pub fn to_messages(&self) -> Vec<Message> {
         self.turns
             .iter()
-            .filter_map(|t| match t.role {
-                Role::User => Some(Message::user(t.content.clone())),
-                Role::Assistant => {
-                    let mut content = Vec::new();
-                    if !t.thinking.is_empty() {
-                        content.push(ContentBlock::Thinking {
-                            thinking: t.thinking.clone(),
-                        });
-                    }
-                    if !t.content.is_empty() {
-                        content.push(ContentBlock::Text {
-                            text: t.content.clone(),
-                        });
-                    }
-                    (!content.is_empty()).then_some(Message {
-                        role: Role::Assistant,
-                        content,
-                    })
+            .filter_map(|t| {
+                if !t.blocks.is_empty() {
+                    return Some(Message {
+                        role: t.role.clone(),
+                        content: t.blocks.clone(),
+                    });
                 }
-                Role::System | Role::Tool => None,
+                match t.role {
+                    Role::User => Some(Message::user(t.content.clone())),
+                    Role::Assistant => {
+                        let mut content = Vec::new();
+                        if !t.thinking.is_empty() {
+                            content.push(ContentBlock::Thinking {
+                                thinking: t.thinking.clone(),
+                            });
+                        }
+                        if !t.content.is_empty() {
+                            content.push(ContentBlock::Text {
+                                text: t.content.clone(),
+                            });
+                        }
+                        (!content.is_empty()).then_some(Message {
+                            role: Role::Assistant,
+                            content,
+                        })
+                    }
+                    Role::System | Role::Tool => None,
+                }
             })
             .collect()
     }
@@ -160,6 +172,43 @@ impl SessionStore {
                 role,
                 thinking: thinking.to_string(),
                 content: content.to_string(),
+                blocks: Vec::new(),
+            },
+        )?;
+        Ok(now)
+    }
+
+    /// Appends a rich canonical [`Message`] (including tool calls or tool results) to a session.
+    pub fn append_message(&self, session_id: &str, msg: &Message) -> io::Result<u64> {
+        let has_tools = msg.content.iter().any(|b| {
+            matches!(
+                b,
+                ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. }
+            )
+        });
+        let thinking = msg
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Thinking { thinking } => Some(thinking.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        let content = msg.text();
+        let now = unix_now_secs();
+        self.append_record(
+            session_id,
+            &SessionRecord::Turn {
+                timestamp: now,
+                role: msg.role.clone(),
+                thinking,
+                content,
+                blocks: if has_tools {
+                    msg.content.clone()
+                } else {
+                    Vec::new()
+                },
             },
         )?;
         Ok(now)
@@ -215,6 +264,7 @@ impl SessionStore {
                     role,
                     thinking,
                     content,
+                    blocks,
                 } => {
                     if let Some(m) = &mut meta {
                         m.updated_at = m.updated_at.max(timestamp);
@@ -223,6 +273,7 @@ impl SessionStore {
                         role,
                         thinking,
                         content,
+                        blocks,
                     });
                 }
                 SessionRecord::ModelChanged {
@@ -435,6 +486,42 @@ mod tests {
 
         let loaded = store.load_session(&meta.id).unwrap();
         assert_eq!(loaded.turns.len(), 1);
+
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn roundtrips_tool_calls_and_tool_results_in_jsonl() {
+        let store = temp_store("tool_blocks");
+        let meta = store
+            .create_session("Inspect Cargo.toml", "/work", "anthropic", "claude-sonnet-4-6")
+            .unwrap();
+
+        store
+            .append_message(&meta.id, &Message::user("Read Cargo.toml"))
+            .unwrap();
+        let assistant_call = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Text {
+                    text: "Checking now.".into(),
+                },
+                ContentBlock::ToolCall {
+                    id: "toolu_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "Cargo.toml"}),
+                },
+            ],
+        };
+        store.append_message(&meta.id, &assistant_call).unwrap();
+        let tool_res = Message::tool_result("toolu_1", "1 | [workspace]\n", false);
+        store.append_message(&meta.id, &tool_res).unwrap();
+
+        let loaded = store.load_session(&meta.id).unwrap();
+        let msgs = loaded.to_messages();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1], assistant_call);
+        assert_eq!(msgs[2], tool_res);
 
         let _ = fs::remove_dir_all(store.dir());
     }

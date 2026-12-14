@@ -1,0 +1,373 @@
+//! 3-tier tool execution policy (`Ask`, `Auto`, `Yolo`) with session-scoped grants.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::tools::{preview_tool_diff, resolve_workspace_path};
+
+/// User-selectable permission tier controlling which agent tools run automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Auto-allows read-only workspace tools; prompts on writes, edits, shell, and external paths.
+    #[default]
+    Ask,
+    /// Auto-allows workspace reads, writes, and edits; still prompts on `run_command` and external paths.
+    Auto,
+    /// Auto-approves all workspace tools and `run_command`.
+    Yolo,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Yolo => "yolo",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Auto => "Auto",
+            Self::Yolo => "Yolo",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Ask => Self::Auto,
+            Self::Auto => Self::Yolo,
+            Self::Yolo => Self::Ask,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "yolo" => Some(Self::Yolo),
+            _ => None,
+        }
+    }
+}
+
+/// Interactive preview shown when a tool requires explicit user approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPreview {
+    pub tool_name: String,
+    pub summary: String,
+    pub detail: Option<String>,
+    pub session_key: String,
+}
+
+/// Policy outcome for one candidate tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Allow,
+    AskUser(ApprovalPreview),
+    Deny(String),
+}
+
+/// Evaluates whether a tool call executes automatically or requires user confirmation.
+#[derive(Debug, Clone, Default)]
+pub struct PolicyEngine {
+    pub mode: PermissionMode,
+    session_allowed: HashSet<String>,
+}
+
+impl PolicyEngine {
+    pub fn new(mode: PermissionMode) -> Self {
+        Self {
+            mode,
+            session_allowed: HashSet::new(),
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: PermissionMode) {
+        self.mode = mode;
+    }
+
+    pub fn allow_for_session(&mut self, session_key: impl Into<String>) {
+        self.session_allowed.insert(session_key.into());
+    }
+
+    pub fn clear_session_grants(&mut self) {
+        self.session_allowed.clear();
+    }
+
+    /// Evaluates policy for `tool_name(args)` rooted at `cwd`.
+    pub fn evaluate(&self, cwd: &Path, tool_name: &str, args: &Value) -> PolicyDecision {
+        if self.mode == PermissionMode::Yolo {
+            return PolicyDecision::Allow;
+        }
+
+        let is_read_only = matches!(tool_name, "read_file" | "list_files" | "grep");
+        let is_workspace_write = matches!(tool_name, "write_file" | "edit_file");
+
+        let path_info = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| resolve_workspace_path(cwd, p));
+        let inside_workspace = path_info
+            .as_ref()
+            .map(|rp| rp.inside_workspace)
+            .unwrap_or(true);
+
+        if is_read_only && inside_workspace {
+            return PolicyDecision::Allow;
+        }
+
+        if self.mode == PermissionMode::Auto && is_workspace_write && inside_workspace {
+            return PolicyDecision::Allow;
+        }
+
+        let (session_key, is_risky_cmd) = if tool_name == "run_command" {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            classify_command_scope(cmd)
+        } else if !inside_workspace {
+            (format!("outside:{tool_name}"), false)
+        } else {
+            (format!("tool:{tool_name}"), false)
+        };
+
+        if self.session_allowed.contains(&session_key)
+            || (tool_name == "run_command" && self.session_allowed.contains("tool:run_command"))
+        {
+            return PolicyDecision::Allow;
+        }
+
+        let summary = match tool_name {
+            "run_command" => {
+                let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+                if is_risky_cmd {
+                    format!("⚠️ Risky/chained command: {cmd}")
+                } else {
+                    format!("Run shell command: {cmd}")
+                }
+            }
+            "write_file" => {
+                let label = path_info
+                    .as_ref()
+                    .map(|p| p.display.as_str())
+                    .unwrap_or("<file>");
+                if inside_workspace {
+                    format!("Write file: {label}")
+                } else {
+                    format!("Write file OUTSIDE workspace: {label}")
+                }
+            }
+            "edit_file" => {
+                let label = path_info
+                    .as_ref()
+                    .map(|p| p.display.as_str())
+                    .unwrap_or("<file>");
+                if inside_workspace {
+                    format!("Edit file: {label}")
+                } else {
+                    format!("Edit file OUTSIDE workspace: {label}")
+                }
+            }
+            other => {
+                if let Some(rp) = path_info.as_ref().filter(|p| !p.inside_workspace) {
+                    format!("{other} OUTSIDE workspace: {}", rp.display)
+                } else {
+                    format!("Execute tool: {other}")
+                }
+            }
+        };
+
+        let detail = if tool_name == "run_command" {
+            args.get("command")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        } else {
+            preview_tool_diff(cwd, tool_name, args)
+        };
+
+        PolicyDecision::AskUser(ApprovalPreview {
+            tool_name: tool_name.to_string(),
+            summary,
+            detail,
+            session_key,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("g_code_policy_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn ask_auto_and_yolo_tiers_enforce_expected_boundaries() {
+        let cwd = temp_dir("tiers");
+
+        let mut engine = PolicyEngine::new(PermissionMode::Ask);
+        assert_eq!(
+            engine.evaluate(&cwd, "read_file", &json!({"path": "Cargo.toml"})),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate(&cwd, "read_file", &json!({"path": "../secret.txt"})),
+            PolicyDecision::AskUser(_)
+        ));
+        assert!(matches!(
+            engine.evaluate(
+                &cwd,
+                "write_file",
+                &json!({"path": "a.txt", "content": "hi"})
+            ),
+            PolicyDecision::AskUser(_)
+        ));
+        assert!(matches!(
+            engine.evaluate(&cwd, "run_command", &json!({"command": "cargo test"})),
+            PolicyDecision::AskUser(_)
+        ));
+
+        engine.set_mode(PermissionMode::Auto);
+        assert_eq!(
+            engine.evaluate(
+                &cwd,
+                "write_file",
+                &json!({"path": "a.txt", "content": "hi"})
+            ),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate(
+                &cwd,
+                "write_file",
+                &json!({"path": "../outside.txt", "content": "hi"})
+            ),
+            PolicyDecision::AskUser(_)
+        ));
+        assert!(matches!(
+            engine.evaluate(&cwd, "run_command", &json!({"command": "cargo test"})),
+            PolicyDecision::AskUser(_)
+        ));
+
+        engine.allow_for_session("tool:run_command");
+        assert_eq!(
+            engine.evaluate(&cwd, "run_command", &json!({"command": "cargo test"})),
+            PolicyDecision::Allow
+        );
+
+        engine.set_mode(PermissionMode::Yolo);
+        assert_eq!(
+            engine.evaluate(&cwd, "run_command", &json!({"command": "rm -rf build"})),
+            PolicyDecision::Allow
+        );
+
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn prefix_scoped_command_grants_allow_matching_commands_only() {
+        let cwd = temp_dir("prefix_cmd");
+        let mut engine = PolicyEngine::new(PermissionMode::Ask);
+
+        let PolicyDecision::AskUser(preview) =
+            engine.evaluate(&cwd, "run_command", &json!({"command": "cargo test -p g-code-core"}))
+        else {
+            panic!("expected prompt");
+        };
+        assert_eq!(preview.session_key, "cmd:cargo test");
+
+        engine.allow_for_session(preview.session_key);
+        assert_eq!(
+            engine.evaluate(&cwd, "run_command", &json!({"command": "cargo test --workspace"})),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate(&cwd, "run_command", &json!({"command": "cargo build"})),
+            PolicyDecision::AskUser(_)
+        ));
+
+        let PolicyDecision::AskUser(risky) = engine.evaluate(
+            &cwd,
+            "run_command",
+            &json!({"command": "cargo test && rm -rf target"}),
+        ) else {
+            panic!("expected prompt for chained risky command");
+        };
+        assert!(risky.session_key.starts_with("cmd-exact:"));
+        assert!(risky.summary.contains("Risky/chained"));
+
+        let _ = fs::remove_dir_all(&cwd);
+    }
+}
+
+/// Classifies a shell command into a safe session-grant prefix (`cmd:...`) or an exact risky key.
+fn classify_command_scope(cmd: &str) -> (String, bool) {
+    let normalized: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = normalized.to_ascii_lowercase();
+
+    let has_shell_chaining = ["&&", "||", ";", "|", ">", "<", "`", "$("]
+        .iter()
+        .any(|op| normalized.contains(op));
+    let has_destructive_verb = [
+        "rm ",
+        "rmdir ",
+        "del ",
+        "erase ",
+        "remove-item ",
+        "format ",
+        "mkfs",
+        "dd ",
+        "sudo ",
+        "git reset",
+        "git clean",
+        "git push --force",
+        "git push -f",
+    ]
+    .iter()
+    .any(|kw| lower.starts_with(kw) || lower.contains(&format!(" {kw}")));
+
+    if normalized.is_empty() || has_shell_chaining || has_destructive_verb {
+        return (format!("cmd-exact:{normalized}"), true);
+    }
+
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let head = tokens[0].to_ascii_lowercase();
+    let multi_subcmd = matches!(
+        head.as_str(),
+        "cargo"
+            | "git"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "docker"
+            | "kubectl"
+            | "rustup"
+            | "uv"
+            | "pip"
+            | "go"
+            | "dotnet"
+    );
+    let prefix = if multi_subcmd
+        && let Some(sub) = tokens.get(1)
+        && !sub.starts_with('-')
+    {
+        format!("{head} {}", sub.to_ascii_lowercase())
+    } else {
+        head
+    };
+    (format!("cmd:{prefix}"), false)
+}

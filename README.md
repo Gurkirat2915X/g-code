@@ -6,15 +6,13 @@ A fast, lightweight AI coding assistant & terminal workspace written in **Rust**
 
 ---
 
-## Highlights (`v0.1.0`)
+## Highlights (`v0.2.0`)
 
-- **Fast Native TUI:** Pure-Rust `ratatui` + `crossterm` interface with an animated `G-CODE` splash reveal (`lightweight agent harness`), low memory footprint, and zero browser/Electron overhead.
-- **Full CommonMark + GFM Markdown:** Headings, bold/italic/strikethrough, task lists, blockquotes, fenced code blocks, `<br>` breaks, and viewport-fitted multi-line tables, plus collapsible thinking blocks (`Ctrl+T`, minimized by default).
-- **Searchable Two-Pane Model Switcher (`Ctrl+M` / `/model`):** Live `/models` fetching with independent Provider search and Model search panes, free-only filter (`Ctrl+F`), `+ Add Provider (Ctrl+A)`, and `Ctrl+D` to save a global default.
-- **Multi-Provider Support:** Built-in presets for **NVIDIA NIM**, **OpenRouter**, and **OpenAI** (with free-tier defaults), plus custom OpenAI-compatible endpoints via `/setup`.
-- **Chat-Scoped Sessions (`Ctrl+S` / `/sessions`):** Crash-safe append-only JSONL history under `%LOCALAPPDATA%\g-code\sessions\`. Each chat keeps its own linked provider & model across `-c` / `-r` resumes without affecting new chats.
-- **Secret Mode (`--secret` / `Ctrl+P` / `/secret`):** Dedicated magenta stealth theme that suppresses all disk session writes (`Ctrl+P` or `/normal` to switch back).
-- **Consistent Keyboard & Mouse Controls:** Full mouse click + scroll-wheel support and a single contextual **`[☰ Options · Ctrl+H]`** footer across every screen.
+- **Autonomous Agent Loop & Built-in Coding Tools:** Multi-step execution loop (`read_file` with continuation hints, `list_files`, `.gitignore`-aware `grep` with glob/`files_only`/`context_lines`, CRLF-safe multi-hunk `edit_file`, `write_file`, and live-streamed `run_command`) with collapsible tool cards and colored diffs.
+- **3-Tier Permission Policy (`Ask` / `Auto` / `Yolo`):** Default **`Ask`** auto-allows workspace reads and prompts with `[Allow Y] · [Always A] · [Deny N]` (prefix-scoped for commands like `cmd:cargo test`); **`Auto`** (`/auto` / `--auto`) auto-allows workspace edits while gating shell commands; **`Yolo`** (`/yolo` / `--yolo`) auto-approves all workspace tools & commands.
+- **Multi-Provider Support (OpenAI-Compat + Anthropic Claude):** Native **`AnthropicProvider`** (`/v1/messages`, `/v1/models`) alongside **NVIDIA NIM**, **OpenRouter**, **OpenAI**, and custom endpoints via `/setup` and `Ctrl+M`.
+- **Fast Native TUI & Markdown:** Pure-Rust `ratatui` + `crossterm` UI with fixed-height scrollable command palette (`↑↓` / wheel), 200k context ring + `Ctrl+U` breakdown modal, top-right version indicator, GitHub release self-updater (`/update`), and **Secret Mode** (`Ctrl+P` / `/secret`).
+- **Chat-Scoped Sessions (`Ctrl+S` / `/sessions`):** Crash-safe append-only JSONL history preserving messages, tool calls, tool results, and linked model per chat across `-c` / `-r` resumes.
 
 ---
 
@@ -54,7 +52,7 @@ Or install directly with the helper script:
 
 If no API keys are detected on launch, `g-code` opens the interactive **Setup Wizard** automatically (open anytime with `g-code setup` or `/setup` inside chat):
 
-1. **Add an API Key (`Enter`):** Select a provider (`nvidia`, `openrouter`, `openai`) and paste your key, or highlight **`+ Add custom OpenAI-compatible provider`** to configure custom endpoints (e.g. Groq, Together, local OpenAI servers).
+1. **Add an API Key (`Enter`):** Select a provider (`anthropic`, `nvidia`, `openrouter`, `openai`) and paste your key, or highlight **`+ Add custom OpenAI-compatible provider`** to configure custom endpoints (e.g. Groq, Together, local OpenAI servers).
 2. **Import from OpenCode (`Ctrl+I`, optional):** Automatically imports matching provider keys if OpenCode's `auth.json` exists on your machine.
 3. **Test Live Connectivity (`Ctrl+T`):** Calls the provider's `/models` endpoint live to verify the key and show available model count.
 4. **Pick Default Provider & Model (`Ctrl+D`):** Opens the live Model Picker so you choose your default model from the provider's catalog.
@@ -86,6 +84,8 @@ g-code -V | --version                  Show version
 g-code -c | --continue                 Resume the latest saved chat in this folder
 g-code -r | --resume [id]              Open Session Picker or resume a specific session ID
 g-code --secret                        Start in Secret Mode (stealth theme, no disk history)
+g-code --auto                          Auto-approve workspace edits (still asks on shell)
+g-code --yolo                          Auto-approve all workspace tools & shell commands
 g-code --no-update-check               Skip background GitHub release check on launch
 g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the terminal
 ```
@@ -98,6 +98,8 @@ g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the ter
 | Switch provider & model (this chat) | `Ctrl+M` | `/model [profile[:model]]` |
 | Resume or manage saved chats | `Ctrl+S` | `/sessions` |
 | Configure providers, keys & default | — | `/setup` |
+| Token & 200k context breakdown | `Ctrl+U` | `/usage` |
+| Switch tool permission tier | Click header pill | `/ask`, `/auto`, `/yolo` |
 | Expand / minimize thinking blocks | `Ctrl+T` | `/thinking` |
 | Start a new chat (resets to default) | `Ctrl+L` | `/new`, `/clear` |
 | Toggle Secret Mode / return normal | `Ctrl+P` | `/secret`, `/normal` |
@@ -113,9 +115,9 @@ g-code/
 ├── assets/
 │   └── demo.gif         # Animated terminal UI walkthrough
 ├── crates/
-│   ├── g-code-core/     # Async HTTP pool, OpenAI-compat SSE client, config/auth, JSONL sessions
-│   ├── g-code-tui/      # Interactive ratatui UI, markdown/table renderer, modals, splash
-│   └── g-code-cli/      # `g-code` CLI entrypoint, setup, doctor, Windows/Unix installer
+│   ├── g-code-core/     # Async HTTP pool, OpenAI/Anthropic clients, agent loop, tools, policy, sessions
+│   ├── g-code-tui/      # Interactive ratatui UI, approval cards, diffs, markdown/tables, modals
+│   └── g-code-cli/      # `g-code` CLI entrypoint, setup, doctor, updater, installer
 ├── installer/
 │   ├── install.ps1      # PowerShell installer wrapper
 │   └── g-code.iss       # Inno Setup Windows installer script

@@ -11,8 +11,8 @@ use g_code_core::updater::{
     DEFAULT_RELEASE_REPO, UpdateCheckResult, check_for_update, download_and_verify_release,
 };
 use g_code_core::{
-    AppConfig, AppPaths, AuthStore, CompletionRequest, HttpPool, LlmProvider, Message,
-    OpenAiCompatProvider, ProviderEvent, ProviderKind, StreamAccumulator,
+    AppConfig, AppPaths, AuthStore, CompletionRequest, HttpPool, Message, PermissionMode,
+    ProviderEvent, StreamAccumulator, build_provider,
 };
 use g_code_tui::TuiLaunchOptions;
 
@@ -32,6 +32,7 @@ enum CliAction {
         open_sessions: bool,
         resume_id: Option<String>,
         disable_update_check: bool,
+        permission_mode: PermissionMode,
     },
     OneShot {
         target: String,
@@ -48,6 +49,7 @@ fn parse_args(args: &[String]) -> CliAction {
             open_sessions: false,
             resume_id: None,
             disable_update_check: false,
+            permission_mode: PermissionMode::Ask,
         };
     }
 
@@ -72,6 +74,7 @@ fn parse_args(args: &[String]) -> CliAction {
     let mut open_sessions = false;
     let mut resume_id: Option<String> = None;
     let mut disable_update_check = false;
+    let mut permission_mode = PermissionMode::Ask;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -79,6 +82,8 @@ fn parse_args(args: &[String]) -> CliAction {
         match args[i].as_str() {
             "--secret" | "--incognito" | "--no-save" => secret_mode = true,
             "--no-update-check" => disable_update_check = true,
+            "--auto" => permission_mode = PermissionMode::Auto,
+            "--yolo" => permission_mode = PermissionMode::Yolo,
             "-c" | "--continue" => continue_latest = true,
             "-r" | "--resume" => {
                 if let Some(next) = args.get(i + 1) {
@@ -97,7 +102,13 @@ fn parse_args(args: &[String]) -> CliAction {
         i += 1;
     }
 
-    if positionals.len() >= 2 && !secret_mode && !continue_latest && !open_sessions && resume_id.is_none() {
+    if positionals.len() >= 2
+        && !secret_mode
+        && !continue_latest
+        && !open_sessions
+        && resume_id.is_none()
+        && permission_mode == PermissionMode::Ask
+    {
         return CliAction::OneShot {
             target: positionals[0].clone(),
             prompt: positionals[1..].join(" "),
@@ -111,6 +122,7 @@ fn parse_args(args: &[String]) -> CliAction {
         open_sessions,
         resume_id,
         disable_update_check,
+        permission_mode,
     }
 }
 
@@ -222,6 +234,7 @@ async fn main() {
             open_sessions,
             resume_id,
             disable_update_check,
+            permission_mode,
         } => {
             let no_keys = !config.has_any_configured_key(&dotenv, &auth);
             let opts = TuiLaunchOptions {
@@ -232,6 +245,7 @@ async fn main() {
                 resume_session_id: resume_id,
                 open_setup_on_start: installed_now || no_keys,
                 disable_update_check,
+                permission_mode,
             };
             if let Err(err) = g_code_tui::run_tui(config, dotenv, auth, paths, opts).await {
                 eprintln!("TUI error: {err}");
@@ -272,15 +286,8 @@ async fn run_one_shot(
         }
     };
 
-    let provider: Box<dyn LlmProvider> = match profile.kind {
-        ProviderKind::OpenAiCompat => {
-            Box::new(OpenAiCompatProvider::new(name, profile.clone(), api_key))
-        }
-        ProviderKind::Anthropic => {
-            eprintln!("Anthropic adapter is not implemented yet.");
-            std::process::exit(1);
-        }
-    };
+    let pool = HttpPool::new();
+    let provider = build_provider(name, &pool, profile.clone(), api_key);
 
     let req = CompletionRequest::new(model.clone(), vec![Message::user(prompt)])
         .with_system("You are g-code, a concise Rust coding assistant.");
@@ -368,8 +375,11 @@ fn print_help() {
     println!("  -c, --continue             Resume the latest saved chat in this folder");
     println!("  -r, --resume [id]          Open Session Picker or resume a specific session ID");
     println!("      --secret               Secret Mode (stealth theme, no disk history)");
+    println!("      --auto                 Auto-approve workspace writes/edits (Ask on shell)");
+    println!("      --yolo                 Auto-approve all workspace tools & shell commands");
     println!("      --no-update-check      Skip background GitHub release check on startup\n");
     println!("TUI Slash Commands:");
+    println!("  /ask /auto /yolo  Switch tool permission policy at any time");
     println!("  /new, /clear   Start a new chat (resets to global default model)");
     println!("  /model         Open searchable Provider + Model switcher (Ctrl+M)");
     println!("  /sessions      Resume or delete saved chats (Ctrl+S)");
@@ -460,7 +470,12 @@ mod tests {
         assert_eq!(parse_args(&["setup".into()]), CliAction::Setup);
         assert_eq!(parse_args(&["install".into()]), CliAction::Install);
         assert_eq!(
-            parse_args(&["--secret".into(), "-c".into(), "--no-update-check".into()]),
+            parse_args(&[
+                "--secret".into(),
+                "-c".into(),
+                "--no-update-check".into(),
+                "--auto".into(),
+            ]),
             CliAction::Tui {
                 target: None,
                 secret_mode: true,
@@ -468,10 +483,11 @@ mod tests {
                 open_sessions: false,
                 resume_id: None,
                 disable_update_check: true,
+                permission_mode: PermissionMode::Auto,
             }
         );
         assert_eq!(
-            parse_args(&["-r".into()]),
+            parse_args(&["-r".into(), "--yolo".into()]),
             CliAction::Tui {
                 target: None,
                 secret_mode: false,
@@ -479,6 +495,7 @@ mod tests {
                 open_sessions: true,
                 resume_id: None,
                 disable_update_check: false,
+                permission_mode: PermissionMode::Yolo,
             }
         );
         assert_eq!(

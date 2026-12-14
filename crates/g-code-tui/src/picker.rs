@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::UiHitboxes;
 use crate::widgets::{self, TextInput, Theme};
-use g_code_core::{AppConfig, AuthStore, ModelInfo, ProviderKind};
+use g_code_core::{AppConfig, AuthStore, ModelInfo};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -78,12 +78,7 @@ impl ModelPickerState {
         dotenv: &BTreeMap<String, String>,
         auth: &AuthStore,
     ) {
-        self.providers = config
-            .profiles
-            .iter()
-            .filter(|(_, p)| p.kind == ProviderKind::OpenAiCompat)
-            .map(|(name, _)| name.clone())
-            .collect();
+        self.providers = config.profiles.keys().cloned().collect();
 
         self.provider_has_key.clear();
         for name in &self.providers {
@@ -114,6 +109,8 @@ impl ModelPickerState {
         self.selected_idx = 0;
         self.pick_default_mode = false;
         self.return_to_setup = false;
+        self.auto_adjust_free_filter();
+        self.clamp_selection();
         self.open = true;
     }
 
@@ -148,6 +145,9 @@ impl ModelPickerState {
     pub fn set_loaded(&mut self, profile: &str, models: Vec<ModelInfo>) {
         self.cache
             .insert(profile.to_string(), CatalogEntry::Loaded(models));
+        if profile == self.selected_provider {
+            self.auto_adjust_free_filter();
+        }
         self.clamp_selection();
     }
 
@@ -170,6 +170,7 @@ impl ModelPickerState {
         if self.providers.iter().any(|p| p == profile) {
             self.selected_provider = profile.to_string();
             self.selected_idx = 0;
+            self.auto_adjust_free_filter();
             self.clamp_selection();
         }
     }
@@ -188,6 +189,8 @@ impl ModelPickerState {
                 .unwrap_or(0);
             self.selected_provider = list[pos].clone();
             self.selected_idx = 0;
+            self.auto_adjust_free_filter();
+            self.clamp_selection();
         }
         self.active_provider()
     }
@@ -206,8 +209,21 @@ impl ModelPickerState {
                 .unwrap_or(0);
             self.selected_provider = list[pos].clone();
             self.selected_idx = 0;
+            self.auto_adjust_free_filter();
+            self.clamp_selection();
         }
         self.active_provider()
+    }
+
+    /// Shows paid models automatically when the active provider has only paid entries.
+    fn auto_adjust_free_filter(&mut self) {
+        if self.free_only
+            && let Some(CatalogEntry::Loaded(models)) = self.cache.get(&self.selected_provider)
+            && !models.is_empty()
+            && models.iter().all(|m| !m.is_free)
+        {
+            self.free_only = false;
+        }
     }
 
     pub fn toggle_free_only(&mut self) {
@@ -695,5 +711,22 @@ mod tests {
 
         picker.toggle_free_only();
         assert_eq!(picker.filtered_models().len(), 2);
+        assert!(!picker.free_only);
+
+        picker.toggle_free_only();
+        assert!(picker.free_only);
+        picker.select_provider("anthropic");
+        assert_eq!(picker.active_provider(), "anthropic");
+        assert!(picker.free_only);
+        picker.set_loaded(
+            "anthropic",
+            vec![ModelInfo {
+                id: "claude-sonnet-4-6".into(),
+                name: Some("Claude Sonnet 4.6".into()),
+                is_free: false,
+            }],
+        );
+        assert!(!picker.free_only);
+        assert_eq!(picker.filtered_models().len(), 1);
     }
 }

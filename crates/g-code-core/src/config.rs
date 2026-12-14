@@ -330,17 +330,15 @@ impl AppConfig {
         );
     }
 
-    /// Returns true if any configured OpenAI-compatible profile currently has a usable API key.
+    /// Returns true if any configured provider profile currently has a usable API key.
     pub fn has_any_configured_key(
         &self,
         dotenv: &BTreeMap<String, String>,
         auth: &AuthStore,
     ) -> bool {
         self.profiles.iter().any(|(name, prof)| {
-            prof.kind == ProviderKind::OpenAiCompat
-                && prof
-                    .resolve_api_key_with_sources(name, dotenv, auth)
-                    .is_ok()
+            prof.resolve_api_key_with_sources(name, dotenv, auth)
+                .is_ok()
         })
     }
 

@@ -1,13 +1,18 @@
 //! Pure state machine, session persistence hooks, slash-command handling, and unit tests.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use ratatui::layout::{Position, Rect};
+use tokio::sync::oneshot;
 
 use g_code_core::storage::unix_now_secs;
 use g_code_core::{
-    AppConfig, AppPaths, AuthStore, CompletionRequest, Message, ProviderEvent, ProviderKind,
-    ProviderProfile, Role, SessionStore, StopReason, StreamAccumulator, TokenUsage,
+    AgentUiEvent, AppConfig, AppPaths, ApprovalDecision, ApprovalPreview, AuthStore, ContentBlock,
+    Message, PermissionMode, PolicyEngine, ProviderEvent, ProviderProfile, Role, SessionStore,
+    StopReason, StreamAccumulator, TokenUsage, summarize_tool_target,
 };
 
 use crate::help::{HelpModalState, ScreenContext};
@@ -25,6 +30,9 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "Open provider & model picker (Ctrl+M)"),
     ("/sessions", "Resume or manage saved chats (Ctrl+S)"),
     ("/usage", "Show 200k context & token breakdown (Ctrl+U)"),
+    ("/ask", "Permission mode: Ask before writes & shell"),
+    ("/auto", "Permission mode: Auto-allow workspace writes & edits"),
+    ("/yolo", "Permission mode: Auto-approve all tools & commands"),
     ("/setup", "Configure providers & test API keys"),
     ("/secret", "Toggle Secret Mode (stealth theme, no saving)"),
     ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
@@ -45,6 +53,44 @@ pub struct TuiLaunchOptions {
     pub resume_session_id: Option<String>,
     pub open_setup_on_start: bool,
     pub disable_update_check: bool,
+    pub permission_mode: PermissionMode,
+}
+
+/// Execution state for one rendered tool card inside an assistant turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCardStatus {
+    Running,
+    Done,
+    Error,
+}
+
+/// Compact collapsible tool execution card shown inside [`ChatEntry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallCard {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    pub status: ToolCardStatus,
+    pub summary: String,
+    pub output: String,
+    pub diff: Option<String>,
+    pub expanded: bool,
+}
+
+/// Pending interactive confirmation waiting for the user (`y`/`a`/`n`/`Esc`).
+pub struct PendingApproval {
+    pub call_id: String,
+    pub preview: ApprovalPreview,
+    pub reply_tx: oneshot::Sender<ApprovalDecision>,
+}
+
+impl fmt::Debug for PendingApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingApproval")
+            .field("call_id", &self.call_id)
+            .field("preview", &self.preview)
+            .finish()
+    }
 }
 
 /// Visual role of an item in the TUI transcript pane.
@@ -61,16 +107,20 @@ pub struct ChatEntry {
     pub role: ChatRole,
     pub thinking: String,
     pub content: String,
+    pub tool_calls: Vec<ToolCallCard>,
 }
 
 /// Action returned to the async event loop after submitting composer text.
 #[derive(Debug)]
 pub enum SubmitAction {
-    StartStream {
+    StartAgent {
         profile_name: String,
         profile: ProviderProfile,
         api_key: String,
-        request: CompletionRequest,
+        model: String,
+        cwd: PathBuf,
+        system_prompt: String,
+        history: Vec<Message>,
     },
     OpenModelPicker {
         profile: String,
@@ -86,6 +136,8 @@ pub enum ClickAction {
     Redraw,
     SubmitComposer,
     CancelStream,
+    CyclePermissionMode,
+    ApprovalAction(&'static str),
     OpenModelPicker(String),
     FetchCatalog(String),
     RefreshCatalog(String),
@@ -97,13 +149,16 @@ pub enum ClickAction {
 #[derive(Debug, Default, Clone)]
 pub struct UiHitboxes {
     pub model_badge: Option<Rect>,
-    pub thinking_badge: Option<Rect>,
     pub secret_badge: Option<Rect>,
+    pub mode_badge: Option<Rect>,
     pub scrollbar_track: Option<Rect>,
     pub composer_text_area: Option<Rect>,
     pub composer_h_scroll: usize,
     pub send_or_cancel_btn: Option<Rect>,
     pub thinking_rows: Vec<Rect>,
+    pub tool_card_rows: Vec<(Rect, usize, usize)>,
+    pub approval_modal: Option<Rect>,
+    pub approval_actions: Vec<(Rect, &'static str)>,
     pub command_rows: Vec<(Rect, &'static str)>,
     pub footer_actions: Vec<(Rect, &'static str)>,
     pub picker_modal: Option<Rect>,
@@ -165,6 +220,10 @@ pub struct AppState {
     pub session_turns: usize,
     pub last_stop: Option<StopReason>,
     pub usage_open: bool,
+    pub permission_mode: PermissionMode,
+    pub policy: Arc<Mutex<PolicyEngine>>,
+    pub pending_approval: Option<PendingApproval>,
+    pub command_selected_idx: usize,
     pub status_notice: String,
     pub picker: ModelPickerState,
     pub sessions_picker: SessionPickerState,
@@ -173,6 +232,7 @@ pub struct AppState {
     pub hitboxes: UiHitboxes,
     accumulator: Option<StreamAccumulator>,
     turn_usage_counted: bool,
+    needs_paragraph_break: bool,
 }
 
 impl AppState {
@@ -200,6 +260,7 @@ impl AppState {
                                     role: ChatRole::System,
                                     thinking: String::new(),
                                     content: format!("{err} (run /setup to add a key)"),
+                                    tool_calls: Vec::new(),
                                 });
                             }
                             format!("Missing {}", profile.api_key_env)
@@ -212,6 +273,7 @@ impl AppState {
                         role: ChatRole::System,
                         thinking: String::new(),
                         content: format!("{err}; falling back to default profile."),
+                        tool_calls: Vec::new(),
                     });
                     let fallback = &config.default_profile;
                     let model = config
@@ -249,6 +311,10 @@ impl AppState {
             session_turns: 0,
             last_stop: None,
             usage_open: false,
+            permission_mode: opts.permission_mode,
+            policy: Arc::new(Mutex::new(PolicyEngine::new(opts.permission_mode))),
+            pending_approval: None,
+            command_selected_idx: 0,
             status_notice,
             picker,
             sessions_picker: SessionPickerState::default(),
@@ -257,6 +323,61 @@ impl AppState {
             hitboxes: UiHitboxes::default(),
             accumulator: None,
             turn_usage_counted: false,
+            needs_paragraph_break: false,
+        }
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = mode;
+        if let Ok(mut guard) = self.policy.lock() {
+            guard.set_mode(mode);
+        }
+        self.push_system(format!("Permission mode set to {}.", mode.label()));
+    }
+
+    pub fn cycle_permission_mode(&mut self) {
+        let next = self.permission_mode.cycle();
+        self.set_permission_mode(next);
+    }
+
+    pub fn toggle_tool_card(&mut self, entry_idx: usize, tool_idx: usize) {
+        if let Some(entry) = self.entries.get_mut(entry_idx)
+            && let Some(card) = entry.tool_calls.get_mut(tool_idx)
+        {
+            card.expanded = !card.expanded;
+        }
+    }
+
+    pub fn resolve_pending_approval(&mut self, action: &str) -> bool {
+        let Some(pending) = self.pending_approval.take() else {
+            return false;
+        };
+        match action {
+            "approve_once" => {
+                let _ = pending.reply_tx.send(ApprovalDecision::AllowOnce);
+                self.status_notice = format!("Running {}...", pending.preview.tool_name);
+                false
+            }
+            "approve_session" => {
+                let _ = pending.reply_tx.send(ApprovalDecision::AllowSession);
+                self.status_notice = format!("Running {}...", pending.preview.tool_name);
+                false
+            }
+            "approve_deny" => {
+                let _ = pending
+                    .reply_tx
+                    .send(ApprovalDecision::Deny("Declined by user".into()));
+                self.status_notice = "Tool declined".into();
+                false
+            }
+            "approve_cancel" => {
+                drop(pending);
+                true
+            }
+            _ => {
+                self.pending_approval = Some(pending);
+                false
+            }
         }
     }
 
@@ -316,19 +437,82 @@ impl AppState {
         match store.load_session(session_id) {
             Ok(loaded) => {
                 self.history = loaded.to_messages();
-                self.entries = loaded
-                    .turns
-                    .into_iter()
-                    .map(|t| ChatEntry {
-                        role: match t.role {
-                            Role::User => ChatRole::User,
-                            Role::Assistant => ChatRole::Assistant,
-                            Role::System | Role::Tool => ChatRole::System,
-                        },
-                        thinking: t.thinking,
-                        content: t.content,
-                    })
-                    .collect();
+                let mut restored_entries: Vec<ChatEntry> = Vec::new();
+                for t in loaded.turns {
+                    match t.role {
+                        Role::User => restored_entries.push(ChatEntry {
+                            role: ChatRole::User,
+                            thinking: String::new(),
+                            content: t.content,
+                            tool_calls: Vec::new(),
+                        }),
+                        Role::Assistant => {
+                            let tool_calls = t
+                                .blocks
+                                .iter()
+                                .filter_map(|b| match b {
+                                    ContentBlock::ToolCall {
+                                        id,
+                                        name,
+                                        arguments,
+                                    } => Some(ToolCallCard {
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        target: summarize_tool_target(name, arguments),
+                                        status: ToolCardStatus::Done,
+                                        summary: format!(
+                                            "{name} {}",
+                                            summarize_tool_target(name, arguments)
+                                        ),
+                                        output: String::new(),
+                                        diff: None,
+                                        expanded: false,
+                                    }),
+                                    _ => None,
+                                })
+                                .collect();
+                            restored_entries.push(ChatEntry {
+                                role: ChatRole::Assistant,
+                                thinking: t.thinking,
+                                content: t.content,
+                                tool_calls,
+                            });
+                        }
+                        Role::Tool => {
+                            for b in &t.blocks {
+                                if let ContentBlock::ToolResult {
+                                    tool_call_id,
+                                    content,
+                                    is_error,
+                                } = b
+                                {
+                                    for entry in restored_entries.iter_mut().rev() {
+                                        if let Some(card) = entry
+                                            .tool_calls
+                                            .iter_mut()
+                                            .find(|c| c.id == *tool_call_id)
+                                        {
+                                            card.output = content.clone();
+                                            card.status = if *is_error {
+                                                ToolCardStatus::Error
+                                            } else {
+                                                ToolCardStatus::Done
+                                            };
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Role::System => restored_entries.push(ChatEntry {
+                            role: ChatRole::System,
+                            thinking: t.thinking,
+                            content: t.content,
+                            tool_calls: Vec::new(),
+                        }),
+                    }
+                }
+                self.entries = restored_entries;
                 self.active_session_id = Some(loaded.meta.id);
                 self.secret_mode = false;
                 self.scroll_from_bottom = 0;
@@ -393,8 +577,50 @@ impl AppState {
     }
 
     pub fn autocomplete_command(&mut self) {
-        if let Some((cmd, _)) = self.matching_commands().first().copied() {
+        if let Some(cmd) = self.selected_command() {
             self.composer.set(cmd);
+            self.command_selected_idx = 0;
+        }
+    }
+
+    pub fn selected_command(&self) -> Option<&'static str> {
+        let list = self.matching_commands();
+        if list.is_empty() {
+            return None;
+        }
+        let idx = self.command_selected_idx.min(list.len() - 1);
+        Some(list[idx].0)
+    }
+
+    pub fn move_command_up(&mut self) {
+        let len = self.matching_commands().len();
+        if len == 0 {
+            self.command_selected_idx = 0;
+            return;
+        }
+        self.command_selected_idx = self.command_selected_idx.min(len - 1);
+        if self.command_selected_idx == 0 {
+            self.command_selected_idx = len - 1;
+        } else {
+            self.command_selected_idx -= 1;
+        }
+    }
+
+    pub fn move_command_down(&mut self) {
+        let len = self.matching_commands().len();
+        if len == 0 {
+            self.command_selected_idx = 0;
+            return;
+        }
+        self.command_selected_idx = (self.command_selected_idx + 1) % len;
+    }
+
+    pub fn clamp_command_selection(&mut self) {
+        let len = self.matching_commands().len();
+        if len == 0 {
+            self.command_selected_idx = 0;
+        } else if self.command_selected_idx >= len {
+            self.command_selected_idx = len - 1;
         }
     }
 
@@ -568,6 +794,15 @@ impl AppState {
     /// Processes a left mouse click against recorded [`UiHitboxes`].
     pub fn handle_left_click(&mut self, col: u16, row: u16) -> Option<ClickAction> {
         let pos = Position::new(col, row);
+
+        if self.pending_approval.is_some() {
+            for (rect, action) in &self.hitboxes.approval_actions {
+                if rect.contains(pos) {
+                    return Some(ClickAction::ApprovalAction(*action));
+                }
+            }
+            return None;
+        }
 
         if self.help.open {
             if self
@@ -891,12 +1126,24 @@ impl AppState {
 
         if self
             .hitboxes
-            .thinking_badge
+            .mode_badge
             .is_some_and(|r| r.contains(pos))
-            || self.hitboxes.thinking_rows.iter().any(|r| r.contains(pos))
         {
+            self.cycle_permission_mode();
+            return Some(ClickAction::CyclePermissionMode);
+        }
+
+        if self.hitboxes.thinking_rows.iter().any(|r| r.contains(pos)) {
             self.toggle_thinking();
             return Some(ClickAction::Redraw);
+        }
+
+        for (rect, entry_idx, tool_idx) in &self.hitboxes.tool_card_rows {
+            if rect.contains(pos) {
+                let (e_idx, t_idx) = (*entry_idx, *tool_idx);
+                self.toggle_tool_card(e_idx, t_idx);
+                return Some(ClickAction::Redraw);
+            }
         }
 
         if self
@@ -972,11 +1219,27 @@ impl AppState {
             return None;
         }
 
-        self.composer.clear();
+        let resolved_slash = if trimmed.starts_with('/')
+            && !trimmed.contains(' ')
+            && !SLASH_COMMANDS.iter().any(|(c, _)| *c == trimmed)
+            && !matches!(
+                trimmed.as_str(),
+                "/normal" | "/tokens" | "/clear" | "/exit" | "/quit" | "/resume"
+            ) {
+            self.selected_command()
+                .map(ToOwned::to_owned)
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
 
-        if trimmed.starts_with('/') {
-            return self.handle_slash_command(&trimmed);
+        self.composer.clear();
+        self.command_selected_idx = 0;
+
+        if resolved_slash.starts_with('/') {
+            return self.handle_slash_command(&resolved_slash);
         }
+        let trimmed = resolved_slash;
 
         let target_spec = format!("{}:{}", self.active_profile, self.active_model);
         let (profile_name, profile, model) = match self.config.resolve_target(Some(&target_spec)) {
@@ -986,14 +1249,6 @@ impl AppState {
                 return None;
             }
         };
-
-        if profile.kind != ProviderKind::OpenAiCompat {
-            self.push_system(format!(
-                "Profile '{profile_name}' ({:?}) is not wired yet in v0.1.0; switch with /model.",
-                profile.kind
-            ));
-            return None;
-        }
 
         let api_key = match profile.resolve_api_key_with_sources(
             &profile_name,
@@ -1031,11 +1286,13 @@ impl AppState {
             role: ChatRole::User,
             thinking: String::new(),
             content: trimmed,
+            tool_calls: Vec::new(),
         });
         self.entries.push(ChatEntry {
             role: ChatRole::Assistant,
             thinking: String::new(),
             content: String::new(),
+            tool_calls: Vec::new(),
         });
 
         self.is_streaming = true;
@@ -1044,16 +1301,170 @@ impl AppState {
         self.status_notice = "Streaming".into();
         self.accumulator = Some(StreamAccumulator::new());
         self.turn_usage_counted = false;
+        self.needs_paragraph_break = false;
 
-        let request =
-            CompletionRequest::new(model, self.history.clone()).with_system(CHAT_SYSTEM_PROMPT);
+        let cwd = PathBuf::from(&self.current_cwd);
 
-        Some(SubmitAction::StartStream {
+        Some(SubmitAction::StartAgent {
             profile_name,
             profile,
             api_key,
-            request,
+            model,
+            cwd,
+            system_prompt: CHAT_SYSTEM_PROMPT.to_string(),
+            history: self.history.clone(),
         })
+    }
+
+    /// Applies one incremental [`AgentUiEvent`] from the background agent task.
+    pub fn on_agent_event(&mut self, event: AgentUiEvent) {
+        match event {
+            AgentUiEvent::ThinkingDelta(delta) => {
+                if let Some(last) = self.entries.last_mut()
+                    && last.role == ChatRole::Assistant
+                {
+                    last.thinking.push_str(&delta);
+                }
+                self.scroll_from_bottom = 0;
+            }
+            AgentUiEvent::TextDelta(delta) => {
+                if let Some(last) = self.entries.last_mut()
+                    && last.role == ChatRole::Assistant
+                {
+                    if self.needs_paragraph_break && !delta.is_empty() {
+                        if !last.content.ends_with('\n') {
+                            last.content.push_str("\n\n");
+                        }
+                        self.needs_paragraph_break = false;
+                    }
+                    last.content.push_str(&delta);
+                }
+                self.scroll_from_bottom = 0;
+            }
+            AgentUiEvent::Usage(usage) => {
+                self.last_usage = Some(usage);
+                if !self.turn_usage_counted {
+                    self.session_usage.add_assign(&usage);
+                    self.session_turns += 1;
+                    self.turn_usage_counted = true;
+                }
+            }
+            AgentUiEvent::ToolStarted {
+                id,
+                name,
+                target,
+            } => {
+                self.status_notice = if target.is_empty() {
+                    format!("Running {name}...")
+                } else {
+                    format!("Running {name} {target}...")
+                };
+                if let Some(last) = self.entries.last_mut()
+                    && last.role == ChatRole::Assistant
+                {
+                    if !last.content.is_empty() {
+                        self.needs_paragraph_break = true;
+                    }
+                    last.tool_calls.push(ToolCallCard {
+                        id,
+                        name: name.clone(),
+                        target: target.clone(),
+                        status: ToolCardStatus::Running,
+                        summary: if target.is_empty() {
+                            name
+                        } else {
+                            format!("{name} {target}")
+                        },
+                        output: String::new(),
+                        diff: None,
+                        expanded: false,
+                    });
+                }
+                self.scroll_from_bottom = 0;
+            }
+            AgentUiEvent::ApprovalNeeded(req) => {
+                self.status_notice = format!("Approve {}? (y/a/n)", req.preview.tool_name);
+                self.pending_approval = Some(PendingApproval {
+                    call_id: req.call_id,
+                    preview: req.preview,
+                    reply_tx: req.reply_tx,
+                });
+            }
+            AgentUiEvent::ToolOutputDelta { id, delta } => {
+                if let Some(last) = self.entries.last_mut()
+                    && last.role == ChatRole::Assistant
+                    && let Some(card) = last.tool_calls.iter_mut().find(|c| c.id == id)
+                {
+                    card.output.push_str(&delta);
+                    const MAX_LIVE_PREVIEW: usize = 24 * 1024;
+                    if card.output.len() > MAX_LIVE_PREVIEW {
+                        let mut cut = card.output.len() - MAX_LIVE_PREVIEW;
+                        while cut < card.output.len() && !card.output.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        card.output = card.output[cut..].to_string();
+                    }
+                    card.expanded = true;
+                }
+                self.scroll_from_bottom = 0;
+            }
+            AgentUiEvent::ToolFinished {
+                id,
+                summary,
+                output,
+                diff,
+                is_error,
+                ..
+            } => {
+                self.status_notice = "Streaming".into();
+                if let Some(last) = self.entries.last_mut()
+                    && last.role == ChatRole::Assistant
+                    && let Some(card) = last.tool_calls.iter_mut().find(|c| c.id == id)
+                {
+                    card.status = if is_error {
+                        ToolCardStatus::Error
+                    } else {
+                        ToolCardStatus::Done
+                    };
+                    card.summary = summary;
+                    card.output = output;
+                    card.expanded = is_error || diff.is_some();
+                    card.diff = diff;
+                }
+                self.scroll_from_bottom = 0;
+            }
+            AgentUiEvent::MessageProduced(msg) => {
+                let is_tool = msg.role == Role::Tool;
+                if !self.secret_mode
+                    && let (Some(store), Some(id)) =
+                        (&self.session_store, &self.active_session_id)
+                {
+                    let _ = store.append_message(id, &msg);
+                }
+                self.history.push(msg);
+                if is_tool {
+                    self.turn_usage_counted = false;
+                }
+            }
+            AgentUiEvent::Completed { stop_reason, .. } => {
+                self.is_streaming = false;
+                self.pending_approval = None;
+                self.accumulator = None;
+                self.needs_paragraph_break = false;
+                self.last_stop = Some(stop_reason);
+                self.status_notice = if self.secret_mode {
+                    "Secret Mode".into()
+                } else {
+                    "Ready".into()
+                };
+            }
+            AgentUiEvent::Cancelled { .. } => {
+                self.cancel_stream();
+            }
+            AgentUiEvent::Failed(err) => {
+                self.fail_stream(&err);
+            }
+        }
     }
 
     pub fn on_provider_event(&mut self, event: ProviderEvent) {
@@ -1094,7 +1505,9 @@ impl AppState {
 
     pub fn fail_stream(&mut self, err: &str) {
         self.is_streaming = false;
+        self.pending_approval = None;
         self.accumulator = None;
+        self.needs_paragraph_break = false;
         self.pop_unanswered_user_turn();
         self.push_system(format!("Stream error: {err}"));
         self.status_notice = "Error".into();
@@ -1105,7 +1518,9 @@ impl AppState {
             return;
         }
         self.is_streaming = false;
+        self.pending_approval = None;
         self.accumulator = None;
+        self.needs_paragraph_break = false;
         self.pop_unanswered_user_turn();
 
         if let Some(last) = self.entries.last_mut() {
@@ -1189,6 +1604,9 @@ impl AppState {
             }
             "/help" => self.help.toggle(ScreenContext::Chat),
             "/usage" | "/tokens" => self.usage_open = !self.usage_open,
+            "/ask" => self.set_permission_mode(PermissionMode::Ask),
+            "/auto" => self.set_permission_mode(PermissionMode::Auto),
+            "/yolo" => self.set_permission_mode(PermissionMode::Yolo),
             "/update" => return Some(SubmitAction::CheckForUpdates),
             "/model" => return self.handle_model_command(arg),
             other => {
@@ -1208,28 +1626,14 @@ impl AppState {
         }
 
         if arg.contains(':') {
-            if let Ok((name, profile, model)) = self.config.resolve_target(Some(arg)) {
-                if profile.kind != ProviderKind::OpenAiCompat {
-                    self.push_system(format!(
-                        "Profile '{name}' ({:?}) is not supported yet in v0.1.0.",
-                        profile.kind
-                    ));
-                    return None;
-                }
+            if let Ok((name, _profile, model)) = self.config.resolve_target(Some(arg)) {
                 let profile_name = name.to_string();
                 self.apply_model_selection(&profile_name, model);
                 return None;
             }
         }
 
-        if let Some(profile) = self.config.profiles.get(arg) {
-            if profile.kind != ProviderKind::OpenAiCompat {
-                self.push_system(format!(
-                    "Profile '{arg}' ({:?}) is not supported yet in v0.1.0.",
-                    profile.kind
-                ));
-                return None;
-            }
+        if self.config.profiles.contains_key(arg) {
             let target_profile = arg.to_string();
             self.open_model_picker(&target_profile, "");
             return Some(SubmitAction::OpenModelPicker {
@@ -1253,6 +1657,7 @@ impl AppState {
             role: ChatRole::System,
             thinking: String::new(),
             content: text.into(),
+            tool_calls: Vec::new(),
         });
         self.scroll_from_bottom = 0;
     }
@@ -1380,7 +1785,6 @@ mod tests {
     fn mouse_clicks_hit_badges_thinking_rows_composer_and_picker_tabs() {
         let mut state = test_state();
         state.hitboxes.model_badge = Some(Rect::new(15, 0, 20, 1));
-        state.hitboxes.thinking_badge = Some(Rect::new(40, 0, 18, 1));
         state.hitboxes.thinking_rows.push(Rect::new(2, 5, 40, 1));
         state.hitboxes.composer_text_area = Some(Rect::new(5, 20, 40, 1));
         state.composer.set("hello");
@@ -1389,7 +1793,7 @@ mod tests {
         assert_eq!(state.composer.cursor, 2);
 
         assert!(!state.show_thinking);
-        assert_eq!(state.handle_left_click(42, 0), Some(ClickAction::Redraw));
+        assert_eq!(state.handle_left_click(10, 5), Some(ClickAction::Redraw));
         assert!(state.show_thinking);
 
         assert_eq!(state.handle_left_click(10, 5), Some(ClickAction::Redraw));
@@ -1579,5 +1983,81 @@ mod tests {
         assert!(state.entries.is_empty());
         assert!(state.history.is_empty());
         assert_eq!(state.status_notice, "Ready");
+    }
+
+    #[test]
+    fn permission_mode_commands_and_tool_card_lifecycle_work() {
+        let mut state = test_state();
+        assert_eq!(state.permission_mode, PermissionMode::Ask);
+
+        state.composer.set("/auto");
+        assert!(state.submit_input().is_none());
+        assert_eq!(state.permission_mode, PermissionMode::Auto);
+        assert_eq!(
+            state.policy.lock().unwrap().mode,
+            PermissionMode::Auto
+        );
+
+        state.composer.set("/yolo");
+        assert!(state.submit_input().is_none());
+        assert_eq!(state.permission_mode, PermissionMode::Yolo);
+
+        state.composer.set("/ask");
+        assert!(state.submit_input().is_none());
+        assert_eq!(state.permission_mode, PermissionMode::Ask);
+
+        // Drive an assistant turn with a tool call & diff card toggle.
+        state.composer.set("Update readme");
+        assert!(matches!(
+            state.submit_input(),
+            Some(SubmitAction::StartAgent { .. })
+        ));
+        state.on_agent_event(AgentUiEvent::ToolStarted {
+            id: "t1".into(),
+            name: "edit_file".into(),
+            target: "README.md".into(),
+        });
+        assert_eq!(state.entries.last().unwrap().tool_calls.len(), 1);
+        assert_eq!(
+            state.entries.last().unwrap().tool_calls[0].status,
+            ToolCardStatus::Running
+        );
+
+        state.on_agent_event(AgentUiEvent::ToolFinished {
+            id: "t1".into(),
+            name: "edit_file".into(),
+            summary: "edit_file README.md".into(),
+            output: "Applied edit".into(),
+            diff: Some("--- a/README.md\n+++ b/README.md\n-old\n+new".into()),
+            is_error: false,
+        });
+        let card = &state.entries.last().unwrap().tool_calls[0];
+        assert_eq!(card.status, ToolCardStatus::Done);
+        assert!(card.expanded);
+
+        let entry_idx = state.entries.len() - 1;
+        state.toggle_tool_card(entry_idx, 0);
+        assert!(!state.entries[entry_idx].tool_calls[0].expanded);
+    }
+
+    #[test]
+    fn command_palette_navigation_selects_and_runs_highlighted_item() {
+        let mut state = test_state();
+        state.composer.set("/s");
+        let matches = state.matching_commands();
+        assert!(matches.len() >= 3);
+        assert_eq!(state.selected_command(), Some("/sessions"));
+
+        state.move_command_down();
+        assert_eq!(state.selected_command(), Some("/setup"));
+
+        state.move_command_up();
+        assert_eq!(state.selected_command(), Some("/sessions"));
+
+        state.move_command_down();
+        assert!(matches!(
+            state.submit_input(),
+            Some(SubmitAction::OpenSetup)
+        ));
     }
 }
