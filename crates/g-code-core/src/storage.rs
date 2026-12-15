@@ -305,7 +305,7 @@ impl SessionStore {
         })
     }
 
-    /// Lists all valid sessions sorted newest-first by `updated_at`.
+    /// Lists all valid sessions sorted newest-first by `updated_at` without deserializing full turn payloads.
     pub fn list_sessions(&self) -> io::Result<Vec<SessionSummary>> {
         if !self.dir.exists() {
             return Ok(Vec::new());
@@ -318,20 +318,8 @@ impl SessionStore {
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if let Ok(loaded) = self.load_session(stem) {
-                summaries.push(SessionSummary {
-                    id: loaded.meta.id,
-                    title: loaded.meta.title,
-                    created_at: loaded.meta.created_at,
-                    updated_at: loaded.meta.updated_at,
-                    cwd: loaded.meta.cwd,
-                    profile: loaded.current_profile,
-                    model: loaded.current_model,
-                    turn_count: loaded.turns.len(),
-                });
+            if let Ok(summary) = load_session_summary(&path) {
+                summaries.push(summary);
             }
         }
 
@@ -341,6 +329,11 @@ impl SessionStore {
                 .then_with(|| b.id.cmp(&a.id))
         });
         Ok(summaries)
+    }
+
+    /// Returns the most recent saved session globally (newest-first across all directories).
+    pub fn latest_session(&self) -> io::Result<Option<SessionSummary>> {
+        Ok(self.list_sessions()?.into_iter().next())
     }
 
     /// Returns the most recent session matching `cwd`, or the most recent global session.
@@ -362,7 +355,17 @@ impl SessionStore {
     }
 
     fn session_path(&self, session_id: &str) -> PathBuf {
-        self.dir.join(format!("{session_id}.jsonl"))
+        let safe: String = session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.dir.join(format!("{safe}.jsonl"))
     }
 
     fn append_record(&self, session_id: &str, record: &SessionRecord) -> io::Result<()> {
@@ -375,6 +378,76 @@ impl SessionStore {
         writeln!(file, "{json}")?;
         file.flush()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum LightSessionLine {
+    Meta(SessionMeta),
+    Turn {
+        timestamp: u64,
+    },
+    ModelChanged {
+        timestamp: u64,
+        profile: String,
+        model: String,
+    },
+}
+
+fn load_session_summary(path: &Path) -> io::Result<SessionSummary> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut meta: Option<SessionMeta> = None;
+    let mut current_profile = String::new();
+    let mut current_model = String::new();
+    let mut turn_count = 0usize;
+
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<LightSessionLine>(trimmed) else {
+            continue;
+        };
+        match rec {
+            LightSessionLine::Meta(m) => {
+                current_profile = m.profile.clone();
+                current_model = m.model.clone();
+                meta = Some(m);
+            }
+            LightSessionLine::Turn { timestamp } => {
+                turn_count += 1;
+                if let Some(m) = &mut meta {
+                    m.updated_at = m.updated_at.max(timestamp);
+                }
+            }
+            LightSessionLine::ModelChanged {
+                timestamp,
+                profile,
+                model,
+            } => {
+                if let Some(m) = &mut meta {
+                    m.updated_at = m.updated_at.max(timestamp);
+                }
+                current_profile = profile;
+                current_model = model;
+            }
+        }
+    }
+
+    let meta = meta.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing meta"))?;
+    Ok(SessionSummary {
+        id: meta.id,
+        title: meta.title,
+        created_at: meta.created_at,
+        updated_at: meta.updated_at,
+        cwd: meta.cwd,
+        profile: current_profile,
+        model: current_model,
+        turn_count,
+    })
 }
 
 /// Formats a compact human-readable relative age (`just now`, `5m ago`, `2h ago`, `3d ago`).
@@ -444,7 +517,12 @@ mod tests {
             .append_turn(&meta.id, Role::User, "", "Explain Rust lifetimes")
             .unwrap();
         store
-            .append_turn(&meta.id, Role::Assistant, "Think about &'a", "A lifetime ties borrows.")
+            .append_turn(
+                &meta.id,
+                Role::Assistant,
+                "Think about &'a",
+                "A lifetime ties borrows.",
+            )
             .unwrap();
         store
             .append_model_change(&meta.id, "openrouter", "nvidia/nemotron-3.5-super-vl:free")
@@ -494,7 +572,12 @@ mod tests {
     fn roundtrips_tool_calls_and_tool_results_in_jsonl() {
         let store = temp_store("tool_blocks");
         let meta = store
-            .create_session("Inspect Cargo.toml", "/work", "anthropic", "claude-sonnet-4-6")
+            .create_session(
+                "Inspect Cargo.toml",
+                "/work",
+                "anthropic",
+                "claude-sonnet-4-6",
+            )
             .unwrap();
 
         store
@@ -522,6 +605,15 @@ mod tests {
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[1], assistant_call);
         assert_eq!(msgs[2], tool_res);
+
+        // Create a second session in another folder; latest_session picks the newest across folders.
+        let newer = store
+            .create_session("Other folder chat", "/other-proj", "nvidia", "m2")
+            .unwrap();
+        assert_ne!(newer.id, meta.id);
+        let latest = store.latest_session().unwrap().unwrap();
+        assert_eq!(latest.id, newer.id);
+        assert_eq!(latest.cwd, "/other-proj");
 
         let _ = fs::remove_dir_all(store.dir());
     }

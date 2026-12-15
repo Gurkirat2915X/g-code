@@ -12,8 +12,9 @@ use crate::model::{
 };
 use crate::policy::{ApprovalPreview, PolicyDecision, PolicyEngine};
 use crate::provider::{LlmProvider, StreamAccumulator};
+use crate::services::ServiceManager;
 use crate::tools::{
-    ToolExecutionOutput, execute_tool_with_stream, summarize_tool_target, tool_definitions,
+    ToolExecutionOutput, execute_tool_with_services, summarize_tool_target, tool_definitions,
 };
 
 /// Runtime settings for one autonomous [`run_agent_loop`] invocation.
@@ -104,6 +105,7 @@ pub async fn run_agent_loop(
     config: AgentConfig,
     mut history: Vec<Message>,
     policy: Arc<Mutex<PolicyEngine>>,
+    services: Arc<ServiceManager>,
     tx: mpsc::UnboundedSender<AgentUiEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
@@ -127,7 +129,7 @@ pub async fn run_agent_loop(
 
         let stream_res = tokio::select! {
             res = provider.stream_chat(req) => res,
-            _ = cancel_rx.changed() => {
+            _ = wait_for_cancel(&mut cancel_rx) => {
                 let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
                 return;
             }
@@ -147,12 +149,9 @@ pub async fn run_agent_loop(
         loop {
             let next_item = tokio::select! {
                 item = stream.recv() => item,
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
-                        return;
-                    }
-                    continue;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
+                    return;
                 }
             };
 
@@ -223,8 +222,9 @@ pub async fn run_agent_loop(
             return;
         }
 
-        for (call_id, name, arguments) in tool_calls {
+        for (idx, (call_id, name, arguments)) in tool_calls.iter().enumerate() {
             if *cancel_rx.borrow() {
+                emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
                 let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                 return;
             }
@@ -232,17 +232,26 @@ pub async fn run_agent_loop(
             let _ = tx.send(AgentUiEvent::ToolStarted {
                 id: call_id.clone(),
                 name: name.clone(),
-                target: summarize_tool_target(&name, &arguments),
+                target: summarize_tool_target(name, arguments),
             });
 
             let decision = {
                 let guard = policy.lock().expect("policy mutex poisoned");
-                guard.evaluate(&cwd, &name, &arguments)
+                guard.evaluate(&cwd, name, arguments)
             };
 
             let outcome = match decision {
                 PolicyDecision::Allow => {
-                    run_cancellable_tool(&cwd, &call_id, &name, &arguments, &tx, &mut cancel_rx).await
+                    run_cancellable_tool(
+                        &cwd,
+                        call_id,
+                        name,
+                        arguments,
+                        &services,
+                        &tx,
+                        &mut cancel_rx,
+                    )
+                    .await
                 }
                 PolicyDecision::Deny(reason) => Some(ToolExecutionOutput {
                     summary: format!("{name} denied"),
@@ -289,16 +298,25 @@ pub async fn run_agent_loop(
                             }
                             Err(_) => None,
                         },
-                        _ = cancel_rx.changed() => None,
+                        _ = wait_for_cancel(&mut cancel_rx) => None,
                     };
 
                     match approved {
                         Some(true) => {
-                            run_cancellable_tool(&cwd, &call_id, &name, &arguments, &tx, &mut cancel_rx)
-                                .await
+                            run_cancellable_tool(
+                                &cwd,
+                                call_id,
+                                name,
+                                arguments,
+                                &services,
+                                &tx,
+                                &mut cancel_rx,
+                            )
+                            .await
                         }
                         Some(false) => continue,
                         None => {
+                            emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
                             let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                             return;
                         }
@@ -307,6 +325,7 @@ pub async fn run_agent_loop(
             };
 
             let Some(result) = outcome else {
+                emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
                 let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                 return;
             };
@@ -320,7 +339,7 @@ pub async fn run_agent_loop(
                 is_error: result.is_error,
             });
 
-            let tool_msg = Message::tool_result(call_id, result.output, result.is_error);
+            let tool_msg = Message::tool_result(call_id.clone(), result.output, result.is_error);
             history.push(tool_msg.clone());
             let _ = tx.send(AgentUiEvent::MessageProduced(tool_msg));
         }
@@ -337,6 +356,7 @@ async fn run_cancellable_tool(
     call_id: &str,
     name: &str,
     arguments: &Value,
+    services: &ServiceManager,
     ui_tx: &mpsc::UnboundedSender<AgentUiEvent>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<ToolExecutionOutput> {
@@ -353,21 +373,51 @@ async fn run_cancellable_tool(
     });
 
     let result = {
-        let mut exec_fut =
-            Box::pin(execute_tool_with_stream(cwd, name, arguments, Some(stream_tx)));
+        let mut exec_fut = Box::pin(execute_tool_with_services(
+            cwd,
+            name,
+            arguments,
+            Some(stream_tx),
+            Some(services),
+        ));
         tokio::select! {
             out = &mut exec_fut => Some(out),
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    None
-                } else {
-                    Some(exec_fut.await)
-                }
-            }
+            _ = wait_for_cancel(cancel_rx) => None,
         }
     };
     let _ = forwarder.await;
     result
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn emit_cancelled_tool_results(
+    pending: &[(String, String, Value)],
+    history: &mut Vec<Message>,
+    tx: &mpsc::UnboundedSender<AgentUiEvent>,
+) {
+    for (call_id, name, _) in pending {
+        let _ = tx.send(AgentUiEvent::ToolFinished {
+            id: call_id.clone(),
+            name: name.clone(),
+            summary: format!("{name} cancelled"),
+            output: "Cancelled by user.".into(),
+            diff: None,
+            is_error: true,
+        });
+        let msg = Message::tool_result(call_id.clone(), "Cancelled by user.", true);
+        history.push(msg.clone());
+        let _ = tx.send(AgentUiEvent::MessageProduced(msg));
+    }
 }
 
 #[cfg(test)]
@@ -455,6 +505,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let policy = Arc::new(Mutex::new(PolicyEngine::new(PermissionMode::Ask)));
+        let services = Arc::new(ServiceManager::new());
 
         run_agent_loop(
             provider,
@@ -462,6 +513,7 @@ mod tests {
             AgentConfig::new("mock-model", "sys"),
             vec![Message::user("Read notes.txt")],
             policy,
+            services,
             tx,
             cancel_rx,
         )
@@ -471,13 +523,20 @@ mod tests {
         let mut final_stop = None;
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                AgentUiEvent::ToolFinished { name, output, is_error, .. } => {
+                AgentUiEvent::ToolFinished {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                } => {
                     finished_tools.push((name, output, is_error));
                 }
                 AgentUiEvent::Completed { stop_reason, steps } => {
                     final_stop = Some((stop_reason, steps));
                 }
-                AgentUiEvent::ApprovalNeeded(_) => panic!("read_file inside workspace should auto-allow"),
+                AgentUiEvent::ApprovalNeeded(_) => {
+                    panic!("read_file inside workspace should auto-allow")
+                }
                 _ => {}
             }
         }
@@ -517,6 +576,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let policy = Arc::new(Mutex::new(PolicyEngine::new(PermissionMode::Ask)));
+        let services = Arc::new(ServiceManager::new());
 
         let handle = tokio::spawn(run_agent_loop(
             provider,
@@ -524,6 +584,7 @@ mod tests {
             AgentConfig::new("mock-model", "sys"),
             vec![Message::user("Create out.txt")],
             policy,
+            services,
             tx,
             cancel_rx,
         ));
@@ -576,6 +637,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let policy = Arc::new(Mutex::new(PolicyEngine::new(PermissionMode::Ask)));
+        let services = Arc::new(ServiceManager::new());
 
         let handle = tokio::spawn(run_agent_loop(
             deny_provider,
@@ -583,6 +645,7 @@ mod tests {
             AgentConfig::new("mock-model", "sys"),
             vec![Message::user("Create blocked.txt")],
             policy,
+            services.clone(),
             tx,
             cancel_rx,
         ));
@@ -591,7 +654,9 @@ mod tests {
         while let Some(ev) = rx.recv().await {
             match ev {
                 AgentUiEvent::ApprovalNeeded(req) => {
-                    let _ = req.reply_tx.send(ApprovalDecision::Deny("not allowed".into()));
+                    let _ = req
+                        .reply_tx
+                        .send(ApprovalDecision::Deny("not allowed".into()));
                 }
                 AgentUiEvent::ToolFinished { is_error, .. } => saw_error_result = is_error,
                 AgentUiEvent::Completed { .. } => break,
@@ -627,6 +692,7 @@ mod tests {
             AgentConfig::new("mock-model", "sys"),
             vec![Message::user("Create auto.txt")],
             auto_policy,
+            services,
             tx2,
             cancel_rx2,
         )

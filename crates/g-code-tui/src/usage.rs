@@ -34,12 +34,12 @@ impl ContextBreakdown {
 
 /// Estimates token count (~4 chars/token) cleanly for context composition bars.
 pub fn estimate_tokens(text: &str) -> u64 {
-    let chars = text.chars().count() as u64;
-    if chars == 0 {
-        0
+    let chars = if text.is_ascii() {
+        text.len()
     } else {
-        chars.div_ceil(4)
-    }
+        text.chars().count()
+    } as u64;
+    if chars == 0 { 0 } else { chars.div_ceil(4) }
 }
 
 /// Computes live context token composition from `state`.
@@ -62,14 +62,72 @@ pub fn compute_context_breakdown(state: &AppState, system_prompt: &str) -> Conte
     bd
 }
 
-/// Returns total active context tokens (latest provider count + unsent draft, or live estimate).
-pub fn current_context_tokens(state: &AppState, system_prompt: &str) -> u64 {
-    let bd = compute_context_breakdown(state, system_prompt);
+pub(crate) fn compute_context_breakdown_cached(
+    state: &mut AppState,
+    system_prompt: &str,
+) -> ContextBreakdown {
+    let sys_ptr = system_prompt.as_ptr() as usize;
+    let sys_len = system_prompt.len();
+    if state.usage_cache.system_ptr != sys_ptr || state.usage_cache.system_len != sys_len {
+        state.usage_cache.system_ptr = sys_ptr;
+        state.usage_cache.system_len = sys_len;
+        state.usage_cache.system_tokens = estimate_tokens(system_prompt);
+    }
+
+    let prefix_end = state.entries.len().saturating_sub(1);
+    if prefix_end < state.usage_cache.prefix_count {
+        state.usage_cache.invalidate_entries();
+    }
+    while state.usage_cache.prefix_count < prefix_end {
+        let entry = &state.entries[state.usage_cache.prefix_count];
+        match entry.role {
+            ChatRole::User => state.usage_cache.prefix_user += estimate_tokens(&entry.content),
+            ChatRole::Assistant => {
+                state.usage_cache.prefix_thinking += estimate_tokens(&entry.thinking);
+                state.usage_cache.prefix_reply += estimate_tokens(&entry.content);
+            }
+            ChatRole::System => {}
+        }
+        state.usage_cache.prefix_count += 1;
+    }
+
+    let mut bd = ContextBreakdown {
+        system_tokens: state.usage_cache.system_tokens,
+        user_tokens: state.usage_cache.prefix_user,
+        thinking_tokens: state.usage_cache.prefix_thinking,
+        reply_tokens: state.usage_cache.prefix_reply,
+        draft_tokens: estimate_tokens(&state.composer.text),
+    };
+    if let Some(last) = state.entries.last()
+        && !state.entries.is_empty()
+        && state.usage_cache.prefix_count < state.entries.len()
+    {
+        match last.role {
+            ChatRole::User => bd.user_tokens += estimate_tokens(&last.content),
+            ChatRole::Assistant => {
+                bd.thinking_tokens += estimate_tokens(&last.thinking);
+                bd.reply_tokens += estimate_tokens(&last.content);
+            }
+            ChatRole::System => {}
+        }
+    }
+    bd
+}
+
+fn total_tokens_from_breakdown(state: &AppState, bd: &ContextBreakdown) -> u64 {
     match state.last_usage {
-        Some(u) if !state.entries.is_empty() => u.total().saturating_add(bd.draft_tokens).max(bd.total()),
+        Some(u) if !state.entries.is_empty() => {
+            u.total().saturating_add(bd.draft_tokens).max(bd.total())
+        }
         _ if !state.entries.is_empty() || !state.composer.text.is_empty() => bd.total(),
         _ => 0,
     }
+}
+
+/// Returns total active context tokens (latest provider count + unsent draft, or live estimate).
+pub fn current_context_tokens(state: &AppState, system_prompt: &str) -> u64 {
+    let bd = compute_context_breakdown(state, system_prompt);
+    total_tokens_from_breakdown(state, &bd)
 }
 
 /// Formats compact counts (`850` -> `"850"`, `1420` -> `"1.4k"`, `200000` -> `"200k"`).
@@ -109,7 +167,20 @@ pub fn footer_context_badge(
     system_prompt: &str,
     theme: &Theme,
 ) -> (String, String, ratatui::style::Color) {
-    let used = current_context_tokens(state, system_prompt);
+    format_context_badge(current_context_tokens(state, system_prompt), theme)
+}
+
+pub(crate) fn footer_context_badge_cached(
+    state: &mut AppState,
+    system_prompt: &str,
+    theme: &Theme,
+) -> (String, String, ratatui::style::Color) {
+    let bd = compute_context_breakdown_cached(state, system_prompt);
+    let used = total_tokens_from_breakdown(state, &bd);
+    format_context_badge(used, theme)
+}
+
+fn format_context_badge(used: u64, theme: &Theme) -> (String, String, ratatui::style::Color) {
     let pct = ((used as f64) / (CONTEXT_WINDOW_LIMIT as f64) * 100.0).min(100.0);
     let ring = context_ring_glyph(pct);
     let color = if pct >= 80.0 {
@@ -159,8 +230,8 @@ pub fn render_usage_modal(
     ])
     .split(inner);
 
-    let bd = compute_context_breakdown(state, system_prompt);
-    let used = current_context_tokens(state, system_prompt);
+    let bd = compute_context_breakdown_cached(state, system_prompt);
+    let used = total_tokens_from_breakdown(state, &bd);
     let pct = ((used as f64) / (CONTEXT_WINDOW_LIMIT as f64) * 100.0).min(100.0);
     let remaining = CONTEXT_WINDOW_LIMIT.saturating_sub(used);
     let ring = context_ring_glyph(pct);
@@ -186,7 +257,10 @@ pub fn render_usage_modal(
             ),
         ]),
         Line::from(Span::styled(
-            format!("  Free: {remaining} tok  ·  {}:{}", state.active_profile, state.active_model),
+            format!(
+                "  Free: {remaining} tok  ·  {}:{}",
+                state.active_profile, state.active_model
+            ),
             Style::default().fg(theme.muted),
         )),
         Line::from(Span::styled(
@@ -270,11 +344,20 @@ pub fn render_usage_modal(
     };
     lines.push(Line::from(vec![
         Span::styled("  Turns: ", Style::default().fg(theme.muted)),
-        Span::styled(format!("{}   ", state.session_turns), theme.title_bold(theme.text)),
+        Span::styled(
+            format!("{}   ", state.session_turns),
+            theme.title_bold(theme.text),
+        ),
         Span::styled("In: ", Style::default().fg(theme.muted)),
-        Span::styled(format!("{}   ", state.session_usage.input_tokens), Style::default().fg(theme.accent_soft)),
+        Span::styled(
+            format!("{}   ", state.session_usage.input_tokens),
+            Style::default().fg(theme.accent_soft),
+        ),
         Span::styled("Out: ", Style::default().fg(theme.muted)),
-        Span::styled(format!("{}   ", state.session_usage.output_tokens), Style::default().fg(theme.success)),
+        Span::styled(
+            format!("{}   ", state.session_usage.output_tokens),
+            Style::default().fg(theme.success),
+        ),
         Span::styled("Total: ", Style::default().fg(theme.muted)),
         Span::styled(format!("{ses_total}   "), theme.title_bold(theme.text)),
         Span::styled(format!("Avg/turn: {avg}"), Style::default().fg(theme.muted)),

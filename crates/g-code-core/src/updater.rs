@@ -60,8 +60,31 @@ impl Ord for SemVer {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
+                (Some(a), Some(b)) => compare_prerelease(a, b),
             })
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
     }
 }
 
@@ -133,11 +156,9 @@ pub fn parse_github_release_json(
     let Some(version) = SemVer::parse(&dto.tag_name) else {
         return Ok(None);
     };
-    let Some(bin_asset) = dto
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(expected_asset) && !a.browser_download_url.is_empty())
-    else {
+    let Some(bin_asset) = dto.assets.iter().find(|a| {
+        a.name.eq_ignore_ascii_case(expected_asset) && !a.browser_download_url.is_empty()
+    }) else {
         return Ok(None);
     };
 
@@ -249,6 +270,13 @@ pub async fn download_and_verify_release(
         .map_err(|e| format!("failed reading downloaded binary: {e}"))?;
     if bytes.is_empty() {
         return Err("downloaded release binary was empty".into());
+    }
+    if release.asset_size > 0 && bytes.len() as u64 != release.asset_size {
+        return Err(format!(
+            "downloaded size mismatch (got {} bytes, expected {})",
+            bytes.len(),
+            release.asset_size
+        ));
     }
 
     if let Some(sha_url) = &release.sha256_url {

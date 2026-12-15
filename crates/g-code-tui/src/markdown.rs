@@ -302,14 +302,12 @@ impl MdRenderer {
 
     fn push_text(&mut self, text: &str) {
         if self.in_code_block {
-            for (idx, code_line) in text.split('\n').enumerate() {
+            let mut parts = text.split('\n').enumerate().peekable();
+            while let Some((idx, code_line)) = parts.next() {
                 if idx > 0 {
                     self.flush_line();
                 }
-                if code_line.is_empty()
-                    && idx + 1 == text.split('\n').count()
-                    && text.ends_with('\n')
-                {
+                if code_line.is_empty() && parts.peek().is_none() && text.ends_with('\n') {
                     // Skip trailing newline span created at fence end.
                     continue;
                 }
@@ -853,9 +851,7 @@ mod tests {
         let text_lines: Vec<String> = lines.iter().map(line_text).collect();
 
         assert!(
-            text_lines
-                .iter()
-                .all(|l| l.chars().count() <= max_w),
+            text_lines.iter().all(|l| l.chars().count() <= max_w),
             "Every rendered table line must fit within max_w={max_w}: {text_lines:?}"
         );
         assert!(!text_lines.iter().any(|l| l.contains("<br>")));

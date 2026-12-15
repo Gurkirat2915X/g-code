@@ -3,15 +3,15 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
+use std::pin::Pin;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::model::ToolDefinition;
+use crate::services::{ServiceManager, spawn_shell_wrapped};
 
 const DEFAULT_READ_LINES: usize = 200;
 const MAX_READ_LINES: usize = 400;
@@ -153,7 +153,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "run_command".into(),
-            description: "Run a shell command inside the workspace with a timeout and bounded output.".into(),
+            description: "Run a short-lived shell command inside the workspace with a timeout and bounded output. For long-running dev servers or watchers, use `service` instead.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -161,6 +161,53 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Timeout in seconds (default 30, max 120)." }
                 },
                 "required": ["command"]
+            }),
+        },
+        ToolDefinition {
+            name: "service".into(),
+            description: "Manage persistent background services (dev servers, watchers, APIs) scoped to this session. Supports starting, tailing logs, restarting, stopping, and listing active services.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "logs", "restart", "stop", "list"],
+                        "description": "Operation to perform."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Short unique service name (required for start, logs, restart, stop), e.g. 'web' or 'api'."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to start the service (required for 'start', optional override for 'restart')."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory relative to workspace root (defaults to workspace root)."
+                    },
+                    "ready_pattern": {
+                        "type": "string",
+                        "description": "Optional log substring to wait for during start/restart before returning early (e.g. 'Listening on' or 'Local:')."
+                    },
+                    "wait_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 30,
+                        "description": "Seconds to wait for initial output or ready_pattern (default 3)."
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Number of recent log lines to return for 'logs' (default 80)."
+                    },
+                    "filter": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter for 'logs'."
+                    }
+                },
+                "required": ["action"]
             }),
         },
     ]
@@ -221,6 +268,15 @@ pub fn summarize_tool_target(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(|p| format!("'{p}'"))
             .unwrap_or_default(),
+        "service" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            let svc = args.get("name").and_then(Value::as_str).unwrap_or("");
+            if svc.is_empty() {
+                action.to_string()
+            } else {
+                format!("{action} {svc}")
+            }
+        }
         _ => extract_path_arg(args).unwrap_or_default().to_string(),
     }
 }
@@ -259,8 +315,22 @@ pub async fn execute_tool_with_stream(
     args: &Value,
     output_tx: Option<mpsc::UnboundedSender<String>>,
 ) -> ToolExecutionOutput {
+    execute_tool_with_services(cwd, name, args, output_tx, None).await
+}
+
+/// Executes a tool call with optional live stream deltas and background [`ServiceManager`] access.
+pub async fn execute_tool_with_services(
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    output_tx: Option<mpsc::UnboundedSender<String>>,
+    services: Option<&ServiceManager>,
+) -> ToolExecutionOutput {
     if name == "run_command" {
         return exec_run_command(cwd, args, output_tx).await;
+    }
+    if name == "service" {
+        return exec_service_tool(cwd, args, services).await;
     }
 
     let cwd_owned = cwd.to_path_buf();
@@ -312,15 +382,6 @@ fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         );
     };
 
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
-        return ToolExecutionOutput::ok(
-            format!("read_file {} (empty)", rp.display),
-            format!("{} is empty (0 lines).", rp.display),
-            None,
-        );
-    }
-
     let start = args
         .get("start_line")
         .and_then(Value::as_u64)
@@ -332,32 +393,53 @@ fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         .map(|v| v.max(1) as usize)
         .unwrap_or(start + DEFAULT_READ_LINES - 1);
 
-    if start > lines.len() {
+    let total_lines = text.lines().count();
+    if total_lines == 0 {
+        return ToolExecutionOutput::ok(
+            format!("read_file {} (empty)", rp.display),
+            format!("{} is empty (0 lines).", rp.display),
+            None,
+        );
+    }
+    if start > total_lines {
         return ToolExecutionOutput::err(
             format!("read_file {}", rp.display),
             format!(
-                "start_line {start} exceeds line count ({}) of '{}'.",
-                lines.len(),
+                "start_line {start} exceeds line count ({total_lines}) of '{}'.",
                 rp.display
             ),
         );
     }
 
-    let end = requested_end.min(lines.len()).min(start + MAX_READ_LINES - 1);
-    let mut out = format!(
-        "{} (lines {}-{} of {})\n",
-        rp.display,
-        start,
-        end,
-        lines.len()
-    );
+    let end = requested_end
+        .min(total_lines)
+        .min(start + MAX_READ_LINES - 1);
+    let mut out = format!("{} (lines {start}-{end} of {total_lines})\n", rp.display,);
     let mut bytes_used = out.len();
     let mut last_line_shown = start.saturating_sub(1);
     let mut hit_byte_limit = false;
 
-    for idx in (start - 1)..end {
-        let row = format!("{:>4} | {}\n", idx + 1, lines[idx]);
+    for (idx, line) in text
+        .lines()
+        .enumerate()
+        .skip(start - 1)
+        .take(end - start + 1)
+    {
+        let row = format!("{:>4} | {line}\n", idx + 1);
         if bytes_used + row.len() > MAX_READ_BYTES {
+            if last_line_shown < start {
+                // Guarantee forward progress when a single line exceeds MAX_READ_BYTES.
+                let prefix = format!("{:>4} | ", idx + 1);
+                let budget = MAX_READ_BYTES.saturating_sub(bytes_used + prefix.len() + 32);
+                let mut cut = budget.min(line.len());
+                while cut > 0 && !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&prefix);
+                out.push_str(&line[..cut]);
+                out.push_str(" ... [long line truncated]\n");
+                last_line_shown = idx + 1;
+            }
             hit_byte_limit = true;
             break;
         }
@@ -367,15 +449,16 @@ fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
     }
 
     if hit_byte_limit {
+        if last_line_shown < total_lines {
+            out.push_str(&format!(
+                "... [truncated at 32 KiB after line {}; call read_file with start_line={} to continue]\n",
+                last_line_shown,
+                last_line_shown + 1
+            ));
+        }
+    } else if end < total_lines {
         out.push_str(&format!(
-            "... [truncated at 32 KiB after line {}; call read_file with start_line={} to continue]\n",
-            last_line_shown,
-            last_line_shown + 1
-        ));
-    } else if end < lines.len() {
-        out.push_str(&format!(
-            "... [showing lines {start}-{end} of {}; call read_file with start_line={} to continue]\n",
-            lines.len(),
+            "... [showing lines {start}-{end} of {total_lines}; call read_file with start_line={} to continue]\n",
             end + 1
         ));
     }
@@ -407,7 +490,9 @@ fn exec_list_files(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         .and_then(Value::as_u64)
         .map(|v| (v as usize).clamp(1, MAX_LIST_ENTRIES))
         .unwrap_or(DEFAULT_LIST_ENTRIES);
-    let pattern = arg_str(args, "pattern");
+    let pattern = arg_str(args, "pattern")
+        .map(|p| p.trim().replace('\\', "/"))
+        .filter(|p| !p.is_empty());
     let respect_gitignore = args
         .get("respect_gitignore")
         .and_then(Value::as_bool)
@@ -428,14 +513,19 @@ fn exec_list_files(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-        children.sort_by(|a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| a.cmp(b)));
+        let mut children: Vec<(PathBuf, bool)> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                (e.path(), is_dir)
+            })
+            .collect();
+        children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        for child in children {
+        for (child, is_dir) in children {
             let Some(file_name) = child.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let is_dir = child.is_dir();
             if should_skip_dir_entry(file_name) {
                 continue;
             }
@@ -450,20 +540,27 @@ fn exec_list_files(cwd: &Path, args: &Value) -> ToolExecutionOutput {
                 continue;
             }
 
-            let rel = child
-                .strip_prefix(&rp.resolved)
-                .unwrap_or(&child)
-                .to_string_lossy()
-                .replace('\\', "/");
-
             if is_dir {
                 if pattern.is_none() {
+                    let rel = child
+                        .strip_prefix(&rp.resolved)
+                        .unwrap_or(&child)
+                        .to_string_lossy()
+                        .replace('\\', "/");
                     entries.push(format!("{rel}/"));
                 }
                 if depth + 1 < max_depth {
                     queue.push_back((child, depth + 1));
                 }
-            } else if pattern.is_none_or(|pat| matches_file_pattern(pat, &ws_rel, file_name)) {
+            } else if pattern
+                .as_deref()
+                .is_none_or(|pat| matches_normalized_file_pattern(pat, &ws_rel, file_name))
+            {
+                let rel = child
+                    .strip_prefix(&rp.resolved)
+                    .unwrap_or(&child)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 entries.push(rel);
             }
             if entries.len() >= max_entries {
@@ -483,7 +580,11 @@ fn exec_list_files(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         out.push_str(&format!("\n... [truncated at {max_entries} entries]"));
     }
 
-    ToolExecutionOutput::ok(format!("list_files {} ({count} entries)", rp.display), out, None)
+    ToolExecutionOutput::ok(
+        format!("list_files {} ({count} entries)", rp.display),
+        out,
+        None,
+    )
 }
 
 fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
@@ -495,7 +596,9 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
     }
     let path_str = arg_str(args, "path").unwrap_or(".");
     let rp = resolve_workspace_path(cwd, path_str);
-    let file_pattern = arg_str(args, "file_pattern");
+    let file_pattern = arg_str(args, "file_pattern")
+        .map(|p| p.trim().replace('\\', "/"))
+        .filter(|p| !p.is_empty());
     let files_only = args
         .get("files_only")
         .and_then(Value::as_bool)
@@ -528,10 +631,10 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
 
     let mut matches = Vec::new();
     let mut result_count = 0usize;
-    let mut stack = vec![rp.resolved.clone()];
+    let mut stack = vec![(rp.resolved.clone(), rp.resolved.is_dir())];
     let root = canonical_or_lexical(cwd);
 
-    while let Some(path) = stack.pop() {
+    while let Some((path, is_dir)) = stack.pop() {
         if result_count >= max_results {
             break;
         }
@@ -542,13 +645,19 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
             .to_string_lossy()
             .replace('\\', "/");
 
-        if path.is_dir() {
+        if is_dir {
             let Ok(rd) = fs::read_dir(&path) else {
                 continue;
             };
-            let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-            children.sort();
-            for child in children.into_iter().rev() {
+            let mut children: Vec<(PathBuf, bool)> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| {
+                    let child_is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    (e.path(), child_is_dir)
+                })
+                .collect();
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+            for (child, child_is_dir) in children.into_iter().rev() {
                 if let Some(name) = child.file_name().and_then(|s| s.to_str()) {
                     if should_skip_dir_entry(name) {
                         continue;
@@ -559,22 +668,29 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
                         .to_string_lossy()
                         .replace('\\', "/");
                     if let Some(ig) = &ignore
-                        && ig.is_ignored(&child_rel, name, child.is_dir())
+                        && ig.is_ignored(&child_rel, name, child_is_dir)
                     {
                         continue;
                     }
                 }
-                stack.push(child);
+                stack.push((child, child_is_dir));
             }
             continue;
         }
 
-        if let Some(glob) = file_pattern
-            && !matches_file_pattern(glob, &ws_rel, file_name)
+        if let Some(glob) = file_pattern.as_deref()
+            && !matches_normalized_file_pattern(glob, &ws_rel, file_name)
         {
             continue;
         }
 
+        // Skip oversized files via stat before reading bytes into memory.
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > 512 * 1024 {
+            continue;
+        }
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
@@ -585,39 +701,68 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
             continue;
         };
 
-        let file_lines: Vec<&str> = text.lines().collect();
-        let hit_indices: Vec<usize> = file_lines
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, line)| {
-                let hit = if case_insensitive {
-                    line.to_lowercase().contains(&needle)
-                } else {
-                    line.contains(&needle)
-                };
-                hit.then_some(idx)
-            })
-            .collect();
-
-        if hit_indices.is_empty() {
+        // Fast whole-file precheck avoids line splitting and Vec allocation on non-matching files.
+        if !case_insensitive && !text.contains(&needle) {
+            continue;
+        }
+        if case_insensitive
+            && text.is_ascii()
+            && needle.is_ascii()
+            && !contains_case_insensitive(text, &needle)
+        {
             continue;
         }
 
         if files_only {
-            matches.push(format!("{ws_rel} ({} hits)", hit_indices.len()));
-            result_count += 1;
+            let hit_count = text
+                .lines()
+                .filter(|line| {
+                    if case_insensitive {
+                        contains_case_insensitive(line, &needle)
+                    } else {
+                        line.contains(&needle)
+                    }
+                })
+                .count();
+            if hit_count > 0 {
+                matches.push(format!("{ws_rel} ({hit_count} hits)"));
+                result_count += 1;
+            }
             continue;
         }
 
         if context_lines == 0 {
-            for idx in hit_indices {
-                matches.push(format!("{ws_rel}:{}: {}", idx + 1, file_lines[idx].trim_end()));
-                result_count += 1;
-                if result_count >= max_results {
-                    break;
+            for (idx, line) in text.lines().enumerate() {
+                let hit = if case_insensitive {
+                    contains_case_insensitive(line, &needle)
+                } else {
+                    line.contains(&needle)
+                };
+                if hit {
+                    matches.push(format!("{ws_rel}:{}: {}", idx + 1, line.trim_end()));
+                    result_count += 1;
+                    if result_count >= max_results {
+                        break;
+                    }
                 }
             }
         } else {
+            let file_lines: Vec<&str> = text.lines().collect();
+            let hit_indices: Vec<usize> = file_lines
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, line)| {
+                    let hit = if case_insensitive {
+                        contains_case_insensitive(line, &needle)
+                    } else {
+                        line.contains(&needle)
+                    };
+                    hit.then_some(idx)
+                })
+                .collect();
+            if hit_indices.is_empty() {
+                continue;
+            }
             let mut emitted_until: usize = 0;
             for &hit_idx in &hit_indices {
                 if result_count >= max_results {
@@ -644,7 +789,11 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         matches.join("\n")
     };
     let mode_tag = if files_only { " files" } else { " hits" };
-    ToolExecutionOutput::ok(format!("grep '{pattern}' ({result_count}{mode_tag})"), out, None)
+    ToolExecutionOutput::ok(
+        format!("grep '{pattern}' ({result_count}{mode_tag})"),
+        out,
+        None,
+    )
 }
 
 fn exec_write_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
@@ -662,7 +811,10 @@ fn exec_write_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
     if rp.resolved.is_dir() {
         return ToolExecutionOutput::err(
             format!("write_file {}", rp.display),
-            format!("'{}' is an existing directory, cannot overwrite as a file.", rp.display),
+            format!(
+                "'{}' is an existing directory, cannot overwrite as a file.",
+                rp.display
+            ),
         );
     }
     let old = fs::read_to_string(&rp.resolved).unwrap_or_default();
@@ -689,7 +841,11 @@ fn exec_write_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
     let line_count = content.lines().count();
     ToolExecutionOutput::ok(
         format!("write_file {} ({verb}, {line_count} lines)", rp.display),
-        format!("Wrote {} ({} bytes, {line_count} lines).", rp.display, content.len()),
+        format!(
+            "Wrote {} ({} bytes, {line_count} lines).",
+            rp.display,
+            content.len()
+        ),
         Some(diff),
     )
 }
@@ -777,22 +933,7 @@ async fn exec_run_command(
         .map(|v| v.clamp(1, MAX_CMD_TIMEOUT_SECS))
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS);
 
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
-    };
-    cmd.current_dir(cwd);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.kill_on_drop(true);
-
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_shell_wrapped(cwd, command) {
         Ok(c) => c,
         Err(err) => {
             return ToolExecutionOutput::err(
@@ -802,17 +943,16 @@ async fn exec_run_command(
         }
     };
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout().take();
+    let stderr_pipe = child.stderr().take();
     let out_task = tokio::spawn(drain_pipe(stdout_pipe, output_tx.clone()));
     let err_task = tokio::spawn(drain_pipe(stderr_pipe, output_tx));
 
-    let waited = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
+    let waited =
+        tokio::time::timeout(Duration::from_secs(timeout_secs), Pin::from(child.wait())).await;
     match waited {
         Err(_) => {
-            kill_process_tree(child.id());
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = Pin::from(child.kill()).await;
             let stdout_buf = out_task.await.unwrap_or_default();
             let stderr_buf = err_task.await.unwrap_or_default();
             let partial = format_combined_output(&stdout_buf, &stderr_buf);
@@ -857,37 +997,51 @@ async fn drain_pipe<R: AsyncRead + Unpin>(
     let Some(mut reader) = pipe else {
         return Vec::new();
     };
-    let mut captured = Vec::new();
+    let mut head = Vec::new();
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut truncated_bytes = 0usize;
     let mut pending_stream = Vec::new();
     let mut buf = [0u8; 2048];
-    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+    const MAX_HALF_BYTES: usize = 128 * 1024;
     let mut last_flush = tokio::time::Instant::now();
 
     loop {
-        match tokio::time::timeout(Duration::from_millis(30), reader.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => break,
-            Ok(Ok(n)) => {
-                if captured.len() < MAX_CAPTURE_BYTES {
-                    let take = n.min(MAX_CAPTURE_BYTES - captured.len());
-                    captured.extend_from_slice(&buf[..take]);
-                }
-                if tx.is_some() {
-                    pending_stream.extend_from_slice(&buf[..n]);
-                    if pending_stream.len() >= 512 || last_flush.elapsed() >= Duration::from_millis(30) {
-                        if let Some(ch) = &tx {
-                            let _ = ch.send(String::from_utf8_lossy(&pending_stream).to_string());
+        let sleep_fut = async {
+            if pending_stream.is_empty() {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        };
+
+        tokio::select! {
+            read_res = reader.read(&mut buf) => match read_res {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    if head.len() < MAX_HALF_BYTES {
+                        let take = chunk.len().min(MAX_HALF_BYTES - head.len());
+                        head.extend_from_slice(&chunk[..take]);
+                        let rest = &chunk[take..];
+                        if !rest.is_empty() {
+                            push_tail_ring(&mut tail, &mut truncated_bytes, rest, MAX_HALF_BYTES);
                         }
-                        pending_stream.clear();
-                        last_flush = tokio::time::Instant::now();
+                    } else {
+                        push_tail_ring(&mut tail, &mut truncated_bytes, chunk, MAX_HALF_BYTES);
+                    }
+
+                    if let Some(ch) = &tx {
+                        pending_stream.extend_from_slice(chunk);
+                        if pending_stream.len() >= 512 || last_flush.elapsed() >= Duration::from_millis(30) {
+                            flush_utf8_prefix(&mut pending_stream, ch);
+                            last_flush = tokio::time::Instant::now();
+                        }
                     }
                 }
-            }
-            Err(_) => {
-                if !pending_stream.is_empty()
-                    && let Some(ch) = &tx
-                {
-                    let _ = ch.send(String::from_utf8_lossy(&pending_stream).to_string());
-                    pending_stream.clear();
+            },
+            _ = sleep_fut => {
+                if let Some(ch) = &tx && !pending_stream.is_empty() {
+                    flush_utf8_prefix(&mut pending_stream, ch);
                     last_flush = tokio::time::Instant::now();
                 }
             }
@@ -899,7 +1053,67 @@ async fn drain_pipe<R: AsyncRead + Unpin>(
     {
         let _ = ch.send(String::from_utf8_lossy(&pending_stream).to_string());
     }
-    captured
+
+    if tail.is_empty() {
+        head
+    } else if truncated_bytes == 0 {
+        head.extend(tail);
+        head
+    } else {
+        let marker = format!("\n\n... [{truncated_bytes} bytes omitted] ...\n\n");
+        head.extend_from_slice(marker.as_bytes());
+        let (a, b) = tail.as_slices();
+        head.extend_from_slice(a);
+        head.extend_from_slice(b);
+        head
+    }
+}
+
+fn push_tail_ring(tail: &mut VecDeque<u8>, truncated_bytes: &mut usize, data: &[u8], cap: usize) {
+    if data.len() >= cap {
+        *truncated_bytes += tail.len() + (data.len() - cap);
+        tail.clear();
+        tail.extend(&data[data.len() - cap..]);
+    } else {
+        while tail.len() + data.len() > cap {
+            tail.pop_front();
+            *truncated_bytes += 1;
+        }
+        tail.extend(data);
+    }
+}
+
+fn flush_utf8_prefix(pending: &mut Vec<u8>, ch: &mpsc::UnboundedSender<String>) {
+    let valid_len = match std::str::from_utf8(pending) {
+        Ok(s) => {
+            if !s.is_empty() {
+                let _ = ch.send(s.to_string());
+            }
+            pending.clear();
+            return;
+        }
+        Err(err) => err.valid_up_to(),
+    };
+    if valid_len > 0 {
+        let valid_str = std::str::from_utf8(&pending[..valid_len]).unwrap_or_default();
+        let _ = ch.send(valid_str.to_string());
+        pending.drain(..valid_len);
+    } else if pending.len() >= 4 {
+        let _ = ch.send(String::from_utf8_lossy(pending).to_string());
+        pending.clear();
+    }
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 fn format_combined_output(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
@@ -930,7 +1144,8 @@ struct EditSpec {
 }
 
 fn first_str_key<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_str))
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
 }
 
 fn parse_edit_specs(args: &Value) -> Result<Vec<EditSpec>, String> {
@@ -949,8 +1164,9 @@ fn parse_edit_specs(args: &Value) -> Result<Vec<EditSpec>, String> {
         }
         let mut specs = Vec::with_capacity(arr.len());
         for (idx, item) in arr.iter().enumerate() {
-            let target = first_str_key(item, &["target", "old_string", "old_text", "old", "search"])
-                .ok_or_else(|| format!("edits[{idx}] missing string `target`."))?;
+            let target =
+                first_str_key(item, &["target", "old_string", "old_text", "old", "search"])
+                    .ok_or_else(|| format!("edits[{idx}] missing string `target`."))?;
             let replacement = first_str_key(
                 item,
                 &["replacement", "new_string", "new_text", "new", "replace"],
@@ -970,7 +1186,9 @@ fn parse_edit_specs(args: &Value) -> Result<Vec<EditSpec>, String> {
     }
 
     let target = first_str_key(args, &["target", "old_string", "old_text", "old", "search"])
-        .ok_or_else(|| "Missing `target` (or `edits` array of {target, replacement}).".to_string())?;
+        .ok_or_else(|| {
+            "Missing `target` (or `edits` array of {target, replacement}).".to_string()
+        })?;
     let replacement = first_str_key(
         args,
         &["replacement", "new_string", "new_text", "new", "replace"],
@@ -989,17 +1207,255 @@ fn parse_edit_specs(args: &Value) -> Result<Vec<EditSpec>, String> {
     }])
 }
 
-fn kill_process_tree(pid: Option<u32>) {
-    #[cfg(windows)]
-    if let Some(id) = pid {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &id.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+async fn exec_service_tool(
+    cwd: &Path,
+    args: &Value,
+    services: Option<&ServiceManager>,
+) -> ToolExecutionOutput {
+    let Some(mgr) = services else {
+        return ToolExecutionOutput::err(
+            "service",
+            "Background service manager is not available in this context.",
+        );
+    };
+    let Some(action) = arg_str(args, "action") else {
+        return ToolExecutionOutput::err(
+            "service",
+            "Missing required string parameter `action` (start | logs | restart | stop | list).",
+        );
+    };
+
+    let resolve_service_cwd = || -> Result<PathBuf, String> {
+        if let Some(raw_cwd) = arg_str(args, "cwd").filter(|s| !s.trim().is_empty()) {
+            let rp = resolve_workspace_path(cwd, raw_cwd);
+            if !rp.resolved.is_dir() {
+                return Err(format!("Service `cwd` is not a directory: {}", rp.display));
+            }
+            Ok(rp.resolved)
+        } else {
+            Ok(cwd.to_path_buf())
+        }
+    };
+
+    match action {
+        "start" => {
+            let Some(name) = arg_str(args, "name").filter(|s| !s.trim().is_empty()) else {
+                return ToolExecutionOutput::err(
+                    "service start",
+                    "Missing required parameter `name` for action `start`.",
+                );
+            };
+            let Some(command) = arg_str(args, "command").filter(|s| !s.trim().is_empty()) else {
+                return ToolExecutionOutput::err(
+                    "service start",
+                    "Missing required parameter `command` for action `start`.",
+                );
+            };
+            let svc_cwd = match resolve_service_cwd() {
+                Ok(p) => p,
+                Err(err) => return ToolExecutionOutput::err(format!("service start {name}"), err),
+            };
+            let ready_pattern = arg_str(args, "ready_pattern").filter(|s| !s.trim().is_empty());
+            let wait_secs = args
+                .get("wait_secs")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(30))
+                .unwrap_or(3);
+
+            match mgr
+                .start(name, command, &svc_cwd, ready_pattern, wait_secs)
+                .await
+            {
+                Ok(outcome) => format_start_outcome("start", &outcome, ready_pattern),
+                Err(err) => ToolExecutionOutput::err(format!("service start {name}"), err),
+            }
+        }
+        "restart" => {
+            let Some(name) = arg_str(args, "name").filter(|s| !s.trim().is_empty()) else {
+                return ToolExecutionOutput::err(
+                    "service restart",
+                    "Missing required parameter `name` for action `restart`.",
+                );
+            };
+            let override_cmd = arg_str(args, "command").filter(|s| !s.trim().is_empty());
+            let override_cwd = if arg_str(args, "cwd")
+                .filter(|s| !s.trim().is_empty())
+                .is_some()
+            {
+                match resolve_service_cwd() {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        return ToolExecutionOutput::err(format!("service restart {name}"), err);
+                    }
+                }
+            } else {
+                None
+            };
+            let ready_pattern = arg_str(args, "ready_pattern").filter(|s| !s.trim().is_empty());
+            let wait_secs = args
+                .get("wait_secs")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(30))
+                .unwrap_or(3);
+
+            match mgr
+                .restart(
+                    name,
+                    override_cmd,
+                    override_cwd.as_deref(),
+                    ready_pattern,
+                    wait_secs,
+                )
+                .await
+            {
+                Ok(outcome) => format_start_outcome("restart", &outcome, ready_pattern),
+                Err(err) => ToolExecutionOutput::err(format!("service restart {name}"), err),
+            }
+        }
+        "logs" => {
+            let Some(name) = arg_str(args, "name").filter(|s| !s.trim().is_empty()) else {
+                return ToolExecutionOutput::err(
+                    "service logs",
+                    "Missing required parameter `name` for action `logs`.",
+                );
+            };
+            let tail_lines = args
+                .get("tail_lines")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 500))
+                .unwrap_or(80);
+            let filter = arg_str(args, "filter").filter(|s| !s.trim().is_empty());
+
+            match mgr.logs(name, tail_lines, filter) {
+                Ok(res) => {
+                    let pid_str = res
+                        .snapshot
+                        .pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into());
+                    let header = format!(
+                        "Service `{}`: {} (pid {}, uptime {}s, buffered {} line(s))",
+                        res.snapshot.name,
+                        res.snapshot.status.label(),
+                        pid_str,
+                        res.snapshot.uptime_secs,
+                        res.snapshot.log_line_count
+                    );
+                    let body = if res.lines.is_empty() {
+                        "(no matching log lines)".to_string()
+                    } else {
+                        truncate_head_tail(&res.lines.join("\n"), MAX_CMD_OUTPUT_BYTES)
+                    };
+                    ToolExecutionOutput::ok(
+                        format!("service logs {}", res.snapshot.name),
+                        format!("{header}\n{body}"),
+                        None,
+                    )
+                }
+                Err(err) => ToolExecutionOutput::err(format!("service logs {name}"), err),
+            }
+        }
+        "stop" => {
+            let Some(name) = arg_str(args, "name").filter(|s| !s.trim().is_empty()) else {
+                return ToolExecutionOutput::err(
+                    "service stop",
+                    "Missing required parameter `name` for action `stop`.",
+                );
+            };
+            match mgr.stop(name).await {
+                Ok(snap) => ToolExecutionOutput::ok(
+                    format!("service stop {}", snap.name),
+                    format!(
+                        "Stopped service `{}` (status: {}, command: `{}`).",
+                        snap.name,
+                        snap.status.label(),
+                        snap.command
+                    ),
+                    None,
+                ),
+                Err(err) => ToolExecutionOutput::err(format!("service stop {name}"), err),
+            }
+        }
+        "list" => {
+            let list = mgr.snapshots();
+            if list.is_empty() {
+                return ToolExecutionOutput::ok(
+                    "service list (0)",
+                    "No background services have been started in this session.",
+                    None,
+                );
+            }
+            let running = list.iter().filter(|s| s.status.is_running()).count();
+            let mut out = format!("{} service(s) tracked ({} running):\n", list.len(), running);
+            for s in list {
+                let pid_str = s
+                    .pid
+                    .map(|p| format!("pid {p}"))
+                    .unwrap_or_else(|| "no pid".into());
+                out.push_str(&format!(
+                    "- `{}` [{}] ({pid_str}, uptime {}s, {} log line(s)): `{}` (cwd: {})\n",
+                    s.name,
+                    s.status.label(),
+                    s.uptime_secs,
+                    s.log_line_count,
+                    s.command,
+                    s.cwd
+                ));
+            }
+            ToolExecutionOutput::ok(
+                format!("service list ({running} running)"),
+                out.trim_end(),
+                None,
+            )
+        }
+        other => ToolExecutionOutput::err(
+            format!("service {other}"),
+            format!(
+                "Unknown service action `{other}`. Expected one of: start, logs, restart, stop, list."
+            ),
+        ),
     }
-    #[cfg(not(windows))]
-    let _ = pid;
+}
+
+fn format_start_outcome(
+    verb: &str,
+    outcome: &crate::services::ServiceStartOutcome,
+    ready_pattern: Option<&str>,
+) -> ToolExecutionOutput {
+    let s = &outcome.snapshot;
+    let pid_str = s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+    let ready_note = match ready_pattern {
+        Some(pat) if outcome.matched_ready => format!("ready_pattern `{pat}` matched"),
+        Some(pat) => format!("ready_pattern `{pat}` NOT seen yet within wait window"),
+        None => "no ready_pattern requested".into(),
+    };
+    let logs_block = if outcome.initial_logs.is_empty() {
+        "(no initial output yet)".to_string()
+    } else {
+        truncate_head_tail(&outcome.initial_logs.join("\n"), MAX_CMD_OUTPUT_BYTES)
+    };
+    let body = format!(
+        "Service `{}` ({verb}): {} | pid {pid_str} | {ready_note}\nCommand: `{}`\nCwd: {}\n\nInitial output:\n{logs_block}",
+        s.name,
+        s.status.label(),
+        s.command,
+        s.cwd
+    );
+
+    if s.status.is_running() {
+        ToolExecutionOutput::ok(
+            format!("service {verb} {} (pid {pid_str})", s.name),
+            body,
+            None,
+        )
+    } else {
+        ToolExecutionOutput {
+            summary: format!("service {verb} {} ({})", s.name, s.status.label()),
+            output: body,
+            is_error: true,
+            diff: None,
+        }
+    }
 }
 
 /// Applies single or multi-hunk replacements safely across CRLF or LF files, preserving original line endings.
@@ -1069,10 +1525,7 @@ pub fn build_unified_diff(path_label: &str, old: &str, new: &str) -> String {
     let new_lines: Vec<&str> = new.lines().collect();
 
     let hunks = compute_diff_hunks(&old_lines, &new_lines, 2);
-    let mut out = vec![
-        format!("--- a/{path_label}"),
-        format!("+++ b/{path_label}"),
-    ];
+    let mut out = vec![format!("--- a/{path_label}"), format!("+++ b/{path_label}")];
     for hunk in hunks {
         out.extend(hunk);
     }
@@ -1315,22 +1768,52 @@ impl GitIgnoreMatcher {
     }
 }
 
-fn matches_file_pattern(pattern: &str, ws_rel: &str, file_name: &str) -> bool {
-    let norm = pattern.trim().replace('\\', "/");
-    if norm.is_empty() {
-        return true;
-    }
+fn matches_normalized_file_pattern(norm: &str, ws_rel: &str, file_name: &str) -> bool {
     if norm.contains('/') {
-        glob_match(&norm, ws_rel)
+        glob_match(norm, ws_rel)
     } else {
-        glob_match(&norm, file_name)
+        glob_match(norm, file_name)
     }
 }
 
-/// Simple wildcard matcher supporting `*` and `?`.
+/// Simple zero-allocation wildcard matcher supporting `*` and `?`.
 fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_bytes(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_bytes(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_match_slice(p: &[char], t: &[char]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
@@ -1358,7 +1841,10 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 fn should_skip_dir_entry(name: &str) -> bool {
-    matches!(name, ".git" | "target" | "node_modules" | ".venv" | "__pycache__")
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
+    )
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -1366,12 +1852,42 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn canonical_or_lexical(path: &Path) -> PathBuf {
+    canonical_or_lexical_depth(path, 0)
+}
+
+fn canonical_or_lexical_depth(path: &Path, depth: u8) -> PathBuf {
+    if depth >= 16 {
+        return normalize_lexical(path);
+    }
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
-    let mut existing = path;
+    let normalized = normalize_lexical(path);
+    let mut existing = normalized.as_path();
     let mut suffix = Vec::new();
-    while !existing.exists() {
+    loop {
+        if existing.exists() {
+            break;
+        }
+        // Dangling symlinks report `exists() == false` — resolve link target instead of
+        // letting a broken workspace symlink bypass `inside_workspace` checks.
+        if fs::symlink_metadata(existing).is_ok_and(|m| m.file_type().is_symlink())
+            && let Ok(target) = fs::read_link(existing)
+        {
+            let linked = if target.is_absolute() {
+                target
+            } else {
+                existing
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(target)
+            };
+            let mut resolved = canonical_or_lexical_depth(&linked, depth + 1);
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return normalize_lexical(&resolved);
+        }
         let Some(name) = existing.file_name() else {
             break;
         };
@@ -1433,7 +1949,13 @@ mod tests {
         )
         .await;
         assert!(!write_out.is_error);
-        assert!(write_out.diff.as_deref().unwrap_or("").contains("+fn main()"));
+        assert!(
+            write_out
+                .diff
+                .as_deref()
+                .unwrap_or("")
+                .contains("+fn main()")
+        );
 
         let edit_out = execute_tool(
             &root,
@@ -1446,7 +1968,13 @@ mod tests {
         )
         .await;
         assert!(!edit_out.is_error);
-        assert!(edit_out.diff.as_deref().unwrap_or("").contains("+    println!(\"hello world\");"));
+        assert!(
+            edit_out
+                .diff
+                .as_deref()
+                .unwrap_or("")
+                .contains("+    println!(\"hello world\");")
+        );
 
         let read_out = execute_tool(
             &root,
@@ -1455,7 +1983,11 @@ mod tests {
         )
         .await;
         assert!(!read_out.is_error);
-        assert!(read_out.output.contains("2 |     println!(\"hello world\");"));
+        assert!(
+            read_out
+                .output
+                .contains("2 |     println!(\"hello world\");")
+        );
 
         let list_out = execute_tool(&root, "list_files", &json!({})).await;
         assert!(!list_out.is_error);
@@ -1544,7 +2076,11 @@ mod tests {
         fs::create_dir_all(root.join("ignored_dir")).unwrap();
         fs::write(root.join("ignored_dir/skip.rs"), "needle\n").unwrap();
         fs::write(root.join("debug.log"), "needle\n").unwrap();
-        fs::write(root.join("keep.rs"), "alpha\nneedle one\nbeta\nneedle two\n").unwrap();
+        fs::write(
+            root.join("keep.rs"),
+            "alpha\nneedle one\nbeta\nneedle two\n",
+        )
+        .unwrap();
         fs::write(root.join("keep.txt"), "needle txt\n").unwrap();
 
         let rs_files = execute_tool(
@@ -1608,6 +2144,74 @@ mod tests {
         let dir_read = execute_tool(&root, "read_file", &json!({ "path": "src" })).await;
         assert!(dir_read.is_error);
         assert!(dir_read.output.contains("list_files"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn service_tool_manages_lifecycle_and_handles_missing_manager() {
+        let root = temp_workspace("svc_tool");
+
+        let no_mgr = execute_tool(&root, "service", &json!({ "action": "list" })).await;
+        assert!(no_mgr.is_error);
+
+        let mgr = ServiceManager::new();
+        let cmd = if cfg!(windows) {
+            "Write-Output 'SVC_TOOL_READY'; Start-Sleep -Seconds 15"
+        } else {
+            "echo SVC_TOOL_READY; sleep 15"
+        };
+
+        let started = execute_tool_with_services(
+            &root,
+            "service",
+            &json!({
+                "action": "start",
+                "name": "demo",
+                "command": cmd,
+                "ready_pattern": "SVC_TOOL_READY",
+                "wait_secs": 5
+            }),
+            None,
+            Some(&mgr),
+        )
+        .await;
+        assert!(!started.is_error, "{}", started.output);
+        assert!(started.output.contains("SVC_TOOL_READY"));
+        assert!(started.output.contains("matched"));
+
+        let listed = execute_tool_with_services(
+            &root,
+            "service",
+            &json!({ "action": "list" }),
+            None,
+            Some(&mgr),
+        )
+        .await;
+        assert!(!listed.is_error);
+        assert!(listed.output.contains("1 running"));
+
+        let logs = execute_tool_with_services(
+            &root,
+            "service",
+            &json!({ "action": "logs", "name": "demo", "tail_lines": 10 }),
+            None,
+            Some(&mgr),
+        )
+        .await;
+        assert!(!logs.is_error);
+        assert!(logs.output.contains("SVC_TOOL_READY"));
+
+        let stopped = execute_tool_with_services(
+            &root,
+            "service",
+            &json!({ "action": "stop", "name": "demo" }),
+            None,
+            Some(&mgr),
+        )
+        .await;
+        assert!(!stopped.is_error);
+        assert_eq!(mgr.running_count(), 0);
 
         let _ = fs::remove_dir_all(&root);
     }

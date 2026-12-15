@@ -106,10 +106,21 @@ impl PolicyEngine {
             return PolicyDecision::Allow;
         }
 
-        let is_read_only = matches!(tool_name, "read_file" | "list_files" | "grep");
+        let is_read_only = matches!(tool_name, "read_file" | "list_files" | "grep")
+            || (tool_name == "service"
+                && matches!(
+                    args.get("action").and_then(Value::as_str),
+                    Some("logs" | "list")
+                ));
         let is_workspace_write = matches!(tool_name, "write_file" | "edit_file");
 
-        let path_info = extract_path_arg(args).map(|p| resolve_workspace_path(cwd, p));
+        let path_info = if tool_name == "service" {
+            args.get("cwd")
+                .and_then(Value::as_str)
+                .map(|p| resolve_workspace_path(cwd, p))
+        } else {
+            extract_path_arg(args).map(|p| resolve_workspace_path(cwd, p))
+        };
         let inside_workspace = path_info
             .as_ref()
             .map(|rp| rp.inside_workspace)
@@ -126,6 +137,26 @@ impl PolicyEngine {
         let (session_key, is_risky_cmd) = if tool_name == "run_command" {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
             classify_command_scope(cmd)
+        } else if tool_name == "service" {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("start");
+            if !inside_workspace {
+                ("outside:service".to_string(), false)
+            } else if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+                let (key, risky) = classify_command_scope(cmd);
+                let svc_key = if let Some(rest) = key.strip_prefix("cmd:") {
+                    format!("svc:{rest}")
+                } else if let Some(rest) = key.strip_prefix("cmd-exact:") {
+                    format!("svc-exact:{rest}")
+                } else {
+                    format!("svc:{action}")
+                };
+                (svc_key, risky)
+            } else {
+                (format!("svc:{action}"), false)
+            }
         } else if !inside_workspace {
             (format!("outside:{tool_name}"), false)
         } else {
@@ -134,6 +165,7 @@ impl PolicyEngine {
 
         if self.session_allowed.contains(&session_key)
             || (tool_name == "run_command" && self.session_allowed.contains("tool:run_command"))
+            || (tool_name == "service" && self.session_allowed.contains("tool:service"))
         {
             return PolicyDecision::Allow;
         }
@@ -145,6 +177,30 @@ impl PolicyEngine {
                     format!("⚠️ Risky/chained command: {cmd}")
                 } else {
                     format!("Run shell command: {cmd}")
+                }
+            }
+            "service" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("?");
+                let svc_name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<service>");
+                let cmd = args.get("command").and_then(Value::as_str);
+                if !inside_workspace {
+                    let dir = path_info
+                        .as_ref()
+                        .map(|p| p.display.as_str())
+                        .unwrap_or("<outside>");
+                    format!("Service `{action}` `{svc_name}` OUTSIDE workspace: {dir}")
+                } else if is_risky_cmd {
+                    format!(
+                        "⚠️ Risky/chained service command (`{action}` `{svc_name}`): {}",
+                        cmd.unwrap_or("")
+                    )
+                } else if let Some(cmd) = cmd {
+                    format!("Service `{action}` `{svc_name}`: {cmd}")
+                } else {
+                    format!("Service `{action}` `{svc_name}`")
                 }
             }
             "write_file" => {
@@ -179,6 +235,10 @@ impl PolicyEngine {
         };
 
         let detail = if tool_name == "run_command" {
+            args.get("command")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        } else if tool_name == "service" {
             args.get("command")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
@@ -280,16 +340,22 @@ mod tests {
         let cwd = temp_dir("prefix_cmd");
         let mut engine = PolicyEngine::new(PermissionMode::Ask);
 
-        let PolicyDecision::AskUser(preview) =
-            engine.evaluate(&cwd, "run_command", &json!({"command": "cargo test -p g-code-core"}))
-        else {
+        let PolicyDecision::AskUser(preview) = engine.evaluate(
+            &cwd,
+            "run_command",
+            &json!({"command": "cargo test -p g-code-core"}),
+        ) else {
             panic!("expected prompt");
         };
         assert_eq!(preview.session_key, "cmd:cargo test");
 
         engine.allow_for_session(preview.session_key);
         assert_eq!(
-            engine.evaluate(&cwd, "run_command", &json!({"command": "cargo test --workspace"})),
+            engine.evaluate(
+                &cwd,
+                "run_command",
+                &json!({"command": "cargo test --workspace"})
+            ),
             PolicyDecision::Allow
         );
         assert!(matches!(
@@ -307,18 +373,59 @@ mod tests {
         assert!(risky.session_key.starts_with("cmd-exact:"));
         assert!(risky.summary.contains("Risky/chained"));
 
+        // Read-only service actions (list/logs) auto-allow in Ask; mutating ones prompt in Ask & Auto.
+        assert_eq!(
+            engine.evaluate(&cwd, "service", &json!({"action": "list"})),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine.evaluate(&cwd, "service", &json!({"action": "logs", "name": "dev"})),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate(
+                &cwd,
+                "service",
+                &json!({"action": "list", "cwd": "../outside"})
+            ),
+            PolicyDecision::AskUser(_)
+        ));
+        let PolicyDecision::AskUser(svc_start) = engine.evaluate(
+            &cwd,
+            "service",
+            &json!({"action": "start", "name": "dev", "command": "npm run dev"}),
+        ) else {
+            panic!("expected AskUser for service start");
+        };
+        assert_eq!(svc_start.session_key, "svc:npm run");
+
+        engine.set_mode(PermissionMode::Auto);
+        assert!(matches!(
+            engine.evaluate(&cwd, "service", &json!({"action": "stop", "name": "dev"})),
+            PolicyDecision::AskUser(_)
+        ));
+        engine.set_mode(PermissionMode::Yolo);
+        assert_eq!(
+            engine.evaluate(
+                &cwd,
+                "service",
+                &json!({"action": "start", "name": "dev", "command": "npm run dev"})
+            ),
+            PolicyDecision::Allow
+        );
+
         let _ = fs::remove_dir_all(&cwd);
     }
 }
 
 /// Classifies a shell command into a safe session-grant prefix (`cmd:...`) or an exact risky key.
 fn classify_command_scope(cmd: &str) -> (String, bool) {
+    let has_shell_chaining = ["&&", "||", "&", ";", "|", ">", "<", "`", "$(", "\n", "\r"]
+        .iter()
+        .any(|op| cmd.contains(op));
     let normalized: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = normalized.to_ascii_lowercase();
 
-    let has_shell_chaining = ["&&", "||", ";", "|", ">", "<", "`", "$("]
-        .iter()
-        .any(|op| normalized.contains(op));
     let has_destructive_verb = [
         "rm ",
         "rmdir ",

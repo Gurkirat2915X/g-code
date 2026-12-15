@@ -40,10 +40,11 @@ pub fn build_agent_system_prompt(cwd: &Path) -> String {
         "You are g-code, a concise, accurate software engineering agent.".to_string(),
         "Use the provided tools to inspect files before editing, apply minimal targeted diffs with edit_file or write_file, and verify changes with run_command when helpful.".to_string(),
         "Use write_file to create new files, edit_file with target/replacement (or edits array) to modify existing files, and list_files (not read_file) for directories.".to_string(),
+        "Use the `service` tool (action: start/logs/restart/stop/list) for long-running dev servers or watchers instead of `run_command`, and stop services when they are no longer needed.".to_string(),
         if cfg!(windows) {
-            "Shell tip: Windows PowerShell 5.1 does NOT support `&&` or `||` — use `;` between commands, and do not leave blocking foreground dev servers (`bun dev`, `npm run dev`) running.".to_string()
+            "Shell tip: Windows PowerShell 5.1 does NOT support `&&` or `||` — use `;` between short commands in `run_command`.".to_string()
         } else {
-            "Shell tip: Avoid blocking indefinitely on foreground dev servers inside run_command.".to_string()
+            "Shell tip: Avoid blocking indefinitely on foreground dev servers inside `run_command`.".to_string()
         },
         format!("Workspace: {}", info.cwd.display()),
         format!("Platform: {} (shell: {})", info.os, info.shell),
@@ -57,7 +58,10 @@ pub fn build_agent_system_prompt(cwd: &Path) -> String {
     }
 
     if !info.top_entries.is_empty() {
-        lines.push(format!("Top-level entries: {}", info.top_entries.join(", ")));
+        lines.push(format!(
+            "Top-level entries: {}",
+            info.top_entries.join(", ")
+        ));
     }
 
     lines.join("\n")
@@ -81,15 +85,11 @@ fn read_git_status(cwd: &Path) -> (Option<String>, usize) {
     let mut dirty = 0usize;
 
     for (idx, line) in stdout.lines().enumerate() {
-        if idx == 0 && let Some(rest) = line.strip_prefix("## ") {
-            let clean = rest
-                .split("...")
-                .next()
-                .unwrap_or(rest)
-                .trim();
-            let clean = clean
-                .strip_prefix("No commits yet on ")
-                .unwrap_or(clean);
+        if idx == 0
+            && let Some(rest) = line.strip_prefix("## ")
+        {
+            let clean = rest.split("...").next().unwrap_or(rest).trim();
+            let clean = clean.strip_prefix("No commits yet on ").unwrap_or(clean);
             if !clean.is_empty() {
                 branch = Some(clean.to_string());
             }

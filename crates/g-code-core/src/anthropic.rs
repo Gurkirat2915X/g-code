@@ -199,7 +199,9 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
                             }));
                         }
                         // Unsigned client-stored thinking blocks cannot be replayed verbatim.
-                        ContentBlock::Thinking { .. } | ContentBlock::Text { .. } | ContentBlock::ToolResult { .. } => {}
+                        ContentBlock::Thinking { .. }
+                        | ContentBlock::Text { .. }
+                        | ContentBlock::ToolResult { .. } => {}
                     }
                 }
                 if !blocks.is_empty() {
@@ -356,7 +358,10 @@ fn parse_sse_payload(
     match kind {
         "message_start" => {
             if let Some(usage) = val.pointer("/message/usage") {
-                state.input_tokens = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                state.input_tokens = usage
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 state.cached_tokens = usage
                     .get("cache_read_input_tokens")
                     .and_then(Value::as_u64)

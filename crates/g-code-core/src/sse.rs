@@ -13,6 +13,11 @@ pub struct SseEvent {
 #[derive(Debug, Default)]
 pub struct SseParser {
     buf: Vec<u8>,
+    state: SseFrameState,
+}
+
+#[derive(Debug, Default)]
+struct SseFrameState {
     current_event: Option<String>,
     data_lines: String,
     has_data: bool,
@@ -28,20 +33,23 @@ impl SseParser {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
         self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
+        let mut cursor = 0usize;
 
         // Scan on raw `\n` (`0x0A`) because `0x0A` never appears inside multi-byte UTF-8 sequences.
-        while let Some(newline_pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut raw_line: Vec<u8> = self.buf.drain(..=newline_pos).collect();
-            if raw_line.last() == Some(&b'\n') {
-                raw_line.pop();
+        while let Some(rel_nl) = self.buf[cursor..].iter().position(|&b| b == b'\n') {
+            let line_end = cursor + rel_nl;
+            let mut slice = &self.buf[cursor..line_end];
+            if slice.last() == Some(&b'\r') {
+                slice = &slice[..slice.len() - 1];
             }
-            if raw_line.last() == Some(&b'\r') {
-                raw_line.pop();
-            }
-            let line = String::from_utf8(raw_line).map_err(|e| {
+            let line = std::str::from_utf8(slice).map_err(|e| {
                 ProviderError::InvalidStream(format!("invalid UTF-8 in SSE line: {e}"))
             })?;
-            self.process_line(&line, &mut events);
+            self.state.process_line(line, &mut events);
+            cursor = line_end + 1;
+        }
+        if cursor > 0 {
+            self.buf.drain(..cursor);
         }
 
         Ok(events)
@@ -58,12 +66,14 @@ impl SseParser {
             let line = String::from_utf8(raw_line).map_err(|e| {
                 ProviderError::InvalidStream(format!("invalid UTF-8 in SSE tail: {e}"))
             })?;
-            self.process_line(&line, &mut events);
+            self.state.process_line(&line, &mut events);
         }
-        self.flush_event(&mut events);
+        self.state.flush_event(&mut events);
         Ok(events.into_iter().next())
     }
+}
 
+impl SseFrameState {
     fn process_line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
         if line.is_empty() {
             self.flush_event(out);

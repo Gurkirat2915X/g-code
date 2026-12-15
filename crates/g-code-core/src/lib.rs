@@ -9,17 +9,18 @@ pub mod openai_compat;
 pub mod paths;
 pub mod policy;
 pub mod provider;
+pub mod services;
 pub mod sse;
 pub mod storage;
 pub mod tools;
 pub mod updater;
 pub mod workspace;
 
-pub use agent::{
-    AgentConfig, AgentUiEvent, ApprovalDecision, ApprovalRequest, run_agent_loop,
-};
+pub use agent::{AgentConfig, AgentUiEvent, ApprovalDecision, ApprovalRequest, run_agent_loop};
 pub use anthropic::AnthropicProvider;
-pub use config::{ApiKeySource, AppConfig, AuthStore, ProviderKind, ProviderProfile, ProviderQuirks};
+pub use config::{
+    ApiKeySource, AppConfig, AuthStore, ProviderKind, ProviderProfile, ProviderQuirks,
+};
 pub use model::{
     AgentEvent, CompletionRequest, ContentBlock, Message, ModelInfo, ProviderEvent, Role,
     StopReason, TokenUsage, ToolDefinition,
@@ -28,13 +29,18 @@ pub use openai_compat::{HttpPool, OpenAiCompatProvider};
 pub use paths::AppPaths;
 pub use policy::{ApprovalPreview, PermissionMode, PolicyDecision, PolicyEngine};
 pub use provider::{BoxFuture, LlmProvider, ProviderError, ProviderStream, StreamAccumulator};
+pub use services::{
+    ServiceLogsResult, ServiceManager, ServiceSnapshot, ServiceStartOutcome, ServiceStatus,
+    spawn_shell_wrapped,
+};
 pub use storage::{
     LoadedSession, RestoredTurn, SessionMeta, SessionRecord, SessionStore, SessionSummary,
     format_relative_age,
 };
 pub use tools::{
-    ToolExecutionOutput, build_unified_diff, execute_tool, execute_tool_with_stream,
-    preview_tool_diff, resolve_workspace_path, summarize_tool_target, tool_definitions,
+    ToolExecutionOutput, build_unified_diff, execute_tool, execute_tool_with_services,
+    execute_tool_with_stream, preview_tool_diff, resolve_workspace_path, summarize_tool_target,
+    tool_definitions,
 };
 pub use workspace::{WorkspaceSummary, build_agent_system_prompt, inspect_workspace};
 

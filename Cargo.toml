@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 
@@ -16,6 +16,7 @@ crossterm = "0.29"
 g-code-core = { path = "crates/g-code-core" }
 g-code-tui = { path = "crates/g-code-tui" }
 pulldown-cmark = { version = "0.13", default-features = false }
+process-wrap = { version = "11.1", features = ["tokio1"] }
 ratatui = "0.30.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }

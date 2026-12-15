@@ -263,10 +263,8 @@ pub fn install_downloaded_binary(downloaded: &Path, paths: &AppPaths) -> io::Res
         swap_running_exe(&path_dest, downloaded)?;
         #[cfg(target_os = "windows")]
         if !path_already_present {
-            let _ = update_windows_user_path(
-                path_dest.parent().unwrap_or(&paths.install_dir),
-                true,
-            );
+            let _ =
+                update_windows_user_path(path_dest.parent().unwrap_or(&paths.install_dir), true);
         }
         return Ok(path_dest);
     }

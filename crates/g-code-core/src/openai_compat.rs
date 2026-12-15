@@ -159,11 +159,12 @@ impl LlmProvider for OpenAiCompatProvider {
             );
             let body = self.build_request_body(&req);
 
-            let mut builder = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&body);
+            // Skip empty auth header when connecting to keyless local servers.
+            let mut builder = self.client.post(&url);
+            if !self.api_key.trim().is_empty() {
+                builder = builder.bearer_auth(&self.api_key);
+            }
+            let mut builder = builder.json(&body);
 
             for (header, value) in &self.profile.quirks.extra_headers {
                 builder = builder.header(header, value);
@@ -319,6 +320,12 @@ struct WireChunk {
     #[serde(default)]
     choices: Vec<WireChoice>,
     usage: Option<WireUsage>,
+    error: Option<WireError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireError {
+    message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -370,6 +377,12 @@ struct WireCompletionDetails {
 
 fn parse_chunk_json(raw: &str) -> Result<ParsedChunk, ProviderError> {
     let chunk: WireChunk = serde_json::from_str(raw)?;
+    if let Some(err) = chunk.error {
+        return Err(ProviderError::Api(
+            err.message
+                .unwrap_or_else(|| "Mid-stream provider error".into()),
+        ));
+    }
     let mut out = ParsedChunk::default();
 
     if let Some(choice) = chunk.choices.into_iter().next() {
@@ -471,8 +484,7 @@ pub fn parse_models_json(
             let is_free = if is_openrouter {
                 entry.id.ends_with(":free")
                     || entry.pricing.as_ref().is_some_and(|p| {
-                        is_zero_price(p.prompt.as_deref())
-                            && is_zero_price(p.completion.as_deref())
+                        is_zero_price(p.prompt.as_deref()) && is_zero_price(p.completion.as_deref())
                     })
             } else {
                 true
@@ -614,5 +626,19 @@ mod tests {
         assert_eq!(or_models[0].id, "nvidia/nemotron-3.5-super-vl:free");
         assert!(or_models[0].is_free);
         assert!(!or_models[1].is_free);
+    }
+
+    #[test]
+    fn parse_chunk_json_surfaces_mid_stream_error() {
+        let raw = r#"{"error":{"message":"Upstream rate limit exceeded"}}"#;
+        let err = parse_chunk_json(raw).unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Api(ref msg) if msg == "Upstream rate limit exceeded"),
+            "unexpected error: {err:?}"
+        );
+
+        let fallback = r#"{"error":{}}"#;
+        let err2 = parse_chunk_json(fallback).unwrap_err();
+        assert!(matches!(err2, ProviderError::Api(ref msg) if msg == "Mid-stream provider error"));
     }
 }

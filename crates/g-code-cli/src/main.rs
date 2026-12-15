@@ -53,9 +53,7 @@ fn parse_args(args: &[String]) -> CliAction {
         };
     }
 
-    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h"))
-        || args[0] == "help"
-    {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) || args[0] == "help" {
         return CliAction::Help;
     }
 
@@ -172,14 +170,24 @@ async fn main() {
         match installer::install_self(&paths) {
             Ok(outcome) => {
                 if outcome.replaced_existing {
-                    println!("Replaced existing g-code binary at {}", outcome.dest.display());
+                    println!(
+                        "Replaced existing g-code binary at {}",
+                        outcome.dest.display()
+                    );
                 } else {
                     println!("Installed g-code to {}", outcome.dest.display());
                 }
                 if outcome.path_updated {
                     println!("Added to User PATH. New terminals can run `g-code` from anywhere.");
                 } else {
-                    println!("PATH already includes '{}' (skipped PATH update).", outcome.dest.parent().unwrap_or(&paths.install_dir).display());
+                    println!(
+                        "PATH already includes '{}' (skipped PATH update).",
+                        outcome
+                            .dest
+                            .parent()
+                            .unwrap_or(&paths.install_dir)
+                            .display()
+                    );
                 }
                 println!("Run `g-code setup` or `g-code` from any new terminal.");
             }
@@ -372,7 +380,9 @@ fn print_help() {
     println!("Options:");
     println!("  -h, --help                 Show this help message and exit");
     println!("  -V, --version              Print version and exit");
-    println!("  -c, --continue             Resume the latest saved chat in this folder");
+    println!(
+        "  -c, --continue             Resume the latest saved chat globally (in its directory)"
+    );
     println!("  -r, --resume [id]          Open Session Picker or resume a specific session ID");
     println!("      --secret               Secret Mode (stealth theme, no disk history)");
     println!("      --auto                 Auto-approve workspace writes/edits (Ask on shell)");
@@ -383,6 +393,7 @@ fn print_help() {
     println!("  /new, /clear   Start a new chat (resets to global default model)");
     println!("  /model         Open searchable Provider + Model switcher (Ctrl+M)");
     println!("  /sessions      Resume or delete saved chats (Ctrl+S)");
+    println!("  /services      Inspect, restart, or stop background services");
     println!("  /setup         Configure providers, test keys, or set default model");
     println!("  /secret        Toggle Secret Mode (or /normal / Ctrl+P to exit)");
     println!("  /thinking      Expand or minimize thinking blocks (Ctrl+T)");
@@ -419,8 +430,7 @@ async fn run_cli_update(paths: &AppPaths) -> i32 {
                 std::process::id(),
                 release.asset_name
             ));
-            if let Err(err) =
-                download_and_verify_release(&pool, &release, &tmp_path, current).await
+            if let Err(err) = download_and_verify_release(&pool, &release, &tmp_path, current).await
             {
                 let _ = std::fs::remove_file(&tmp_path);
                 eprintln!("Update download failed: {err}");

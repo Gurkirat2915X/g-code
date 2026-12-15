@@ -340,7 +340,10 @@ pub fn action_strip(
 
     for (idx, &(label, action)) in items.iter().enumerate() {
         if idx > 0 {
-            spans.push(Span::styled(sep.to_string(), Style::default().fg(theme.muted)));
+            spans.push(Span::styled(
+                sep.to_string(),
+                Style::default().fg(theme.muted),
+            ));
             x += sep_w;
         }
         let w = label.chars().count() as u16;
@@ -401,7 +404,10 @@ pub fn render_options_footer(
     footer_hitboxes: &mut Vec<(Rect, &'static str)>,
 ) {
     let items: &[(&str, &str)] = if is_streaming {
-        &[("[Cancel Esc]", "cancel"), ("[☰ Options · Ctrl+H]", "/help")]
+        &[
+            ("[Cancel Esc]", "cancel"),
+            ("[☰ Options · Ctrl+H]", "/help"),
+        ]
     } else {
         &[("[☰ Options · Ctrl+H]", "/help")]
     };

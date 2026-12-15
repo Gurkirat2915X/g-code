@@ -78,13 +78,22 @@ impl AuthStore {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        fs::write(path, json)?;
-
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(json.as_bytes())?;
+            file.flush()?;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
+        #[cfg(not(unix))]
+        fs::write(path, json)?;
 
         Ok(())
     }
@@ -375,10 +384,11 @@ impl AppConfig {
     ) -> Result<(&'a str, &'a ProviderProfile, String), ProviderError> {
         let raw = spec.unwrap_or(&self.default_profile);
         let (profile_name, model_override) = match raw.split_once(':') {
-            Some((profile, model)) if !model.trim().is_empty() => {
-                (profile.trim(), Some(model.trim()))
+            Some((profile, model)) => {
+                let m = model.trim();
+                (profile.trim(), (!m.is_empty()).then_some(m))
             }
-            _ => (raw.trim(), None),
+            None => (raw.trim(), None),
         };
 
         let (stored_name, profile) = self

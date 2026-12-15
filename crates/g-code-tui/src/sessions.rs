@@ -244,7 +244,10 @@ pub fn render_sessions(
                 Span::styled(prefix, Style::default().fg(theme.accent)),
                 Span::styled(sess.title.clone(), title_style),
                 Span::styled(
-                    format!("  ({} · {} msgs · {age} · {folder})", sess.profile, sess.turn_count),
+                    format!(
+                        "  ({} · {} msgs · {age} · {folder})",
+                        sess.profile, sess.turn_count
+                    ),
                     Style::default().fg(theme.muted),
                 ),
                 Span::styled(active_tag, Style::default().fg(theme.warning)),

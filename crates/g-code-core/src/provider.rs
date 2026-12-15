@@ -37,6 +37,9 @@ pub enum ProviderError {
     #[error("invalid SSE stream payload: {0}")]
     InvalidStream(String),
 
+    #[error("provider API error: {0}")]
+    Api(String),
+
     #[error("request cancelled")]
     Cancelled,
 }
@@ -81,8 +84,12 @@ impl StreamAccumulator {
             ProviderEvent::ThinkingDelta(delta) => self.thinking.push_str(delta),
             ProviderEvent::ToolCallStart { index, id, name } => {
                 let entry = self.tool_calls.entry(*index).or_default();
-                entry.id = id.clone();
-                entry.name = name.clone();
+                if !id.is_empty() {
+                    entry.id = id.clone();
+                }
+                if !name.is_empty() {
+                    entry.name = name.clone();
+                }
             }
             ProviderEvent::ToolCallArgsDelta { index, delta } => {
                 self.tool_calls

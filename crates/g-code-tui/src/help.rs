@@ -48,6 +48,11 @@ const CHAT_SHORTCUTS: &[ShortcutEntry] = &[
         command: Some("/sessions"),
     },
     ShortcutEntry {
+        keys: "/services",
+        desc: "Inspect, restart, or stop background services",
+        command: Some("/services"),
+    },
+    ShortcutEntry {
         keys: "/setup",
         desc: "Configure providers & test API keys",
         command: Some("/setup"),
@@ -278,7 +283,9 @@ impl HelpModalState {
     }
 
     pub fn selected_command(&self) -> Option<&'static str> {
-        self.entries().get(self.selected_idx).and_then(|e| e.command)
+        self.entries()
+            .get(self.selected_idx)
+            .and_then(|e| e.command)
     }
 }
 
@@ -408,11 +415,19 @@ mod tests {
 
         help.toggle(ScreenContext::SessionPicker);
         assert!(help.open);
-        assert!(help.entries().iter().any(|e| e.command == Some("sess:resume")));
+        assert!(
+            help.entries()
+                .iter()
+                .any(|e| e.command == Some("sess:resume"))
+        );
 
         help.toggle(ScreenContext::SetupWizard);
         assert!(help.open);
-        assert!(help.entries().iter().any(|e| e.command == Some("setup:test")));
+        assert!(
+            help.entries()
+                .iter()
+                .any(|e| e.command == Some("setup:test"))
+        );
 
         help.toggle(ScreenContext::SetupWizard);
         assert!(!help.open);

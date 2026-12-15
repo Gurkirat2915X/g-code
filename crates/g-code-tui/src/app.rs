@@ -6,17 +6,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
 use tokio::sync::oneshot;
 
 use g_code_core::storage::unix_now_secs;
 use g_code_core::{
     AgentUiEvent, AppConfig, AppPaths, ApprovalDecision, ApprovalPreview, AuthStore, ContentBlock,
-    Message, PermissionMode, PolicyEngine, ProviderEvent, ProviderProfile, Role, SessionStore,
-    StopReason, StreamAccumulator, TokenUsage, summarize_tool_target,
+    Message, PermissionMode, PolicyEngine, ProviderEvent, ProviderProfile, Role, ServiceManager,
+    SessionStore, StopReason, StreamAccumulator, TokenUsage, summarize_tool_target,
 };
 
 use crate::help::{HelpModalState, ScreenContext};
 use crate::picker::{ModelPickerState, PickerFocus};
+use crate::services_ui::ServicesModalState;
 use crate::sessions::SessionPickerState;
 use crate::setup::{SetupMode, SetupWizardState};
 use crate::widgets::TextInput;
@@ -29,15 +31,25 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new chat session (Ctrl+L)"),
     ("/model", "Open provider & model picker (Ctrl+M)"),
     ("/sessions", "Resume or manage saved chats (Ctrl+S)"),
+    ("/services", "Inspect, restart, or stop background services"),
     ("/usage", "Show 200k context & token breakdown (Ctrl+U)"),
     ("/ask", "Permission mode: Ask before writes & shell"),
-    ("/auto", "Permission mode: Auto-allow workspace writes & edits"),
-    ("/yolo", "Permission mode: Auto-approve all tools & commands"),
+    (
+        "/auto",
+        "Permission mode: Auto-allow workspace writes & edits",
+    ),
+    (
+        "/yolo",
+        "Permission mode: Auto-approve all tools & commands",
+    ),
     ("/setup", "Configure providers & test API keys"),
     ("/secret", "Toggle Secret Mode (stealth theme, no saving)"),
     ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
     ("/clear", "Clear current chat (Ctrl+L)"),
-    ("/help", "Open contextual options & shortcuts dialog (Ctrl+H)"),
+    (
+        "/help",
+        "Open contextual options & shortcuts dialog (Ctrl+H)",
+    ),
     ("/update", "Check GitHub for newer release & auto-install"),
     ("/exit", "Exit g-code"),
     ("/quit", "Exit g-code"),
@@ -143,6 +155,7 @@ pub enum ClickAction {
     RefreshCatalog(String),
     RunCommand(&'static str),
     SetupAction(&'static str),
+    ServiceAction(&'static str),
 }
 
 /// Screen rectangles recorded during rendering so mouse clicks hit exact UI controls.
@@ -151,6 +164,7 @@ pub struct UiHitboxes {
     pub model_badge: Option<Rect>,
     pub secret_badge: Option<Rect>,
     pub mode_badge: Option<Rect>,
+    pub services_badge: Option<Rect>,
     pub scrollbar_track: Option<Rect>,
     pub composer_text_area: Option<Rect>,
     pub composer_h_scroll: usize,
@@ -192,6 +206,43 @@ pub struct UiHitboxes {
     pub usage_badge: Option<Rect>,
     pub usage_modal: Option<Rect>,
     pub usage_close_btn: Option<Rect>,
+    pub services_modal: Option<Rect>,
+    pub services_rows: Vec<(Rect, usize)>,
+    pub services_actions: Vec<(Rect, &'static str)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedEntryRender {
+    pub(crate) role: ChatRole,
+    pub(crate) md_width: u16,
+    pub(crate) show_thinking: bool,
+    pub(crate) secret_mode: bool,
+    pub(crate) thinking_len: usize,
+    pub(crate) content_len: usize,
+    pub(crate) tool_sig: u64,
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) thinking_header_rel: Option<usize>,
+    pub(crate) tool_header_rels: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct UsageTokenCache {
+    pub(crate) prefix_count: usize,
+    pub(crate) prefix_user: u64,
+    pub(crate) prefix_thinking: u64,
+    pub(crate) prefix_reply: u64,
+    pub(crate) system_ptr: usize,
+    pub(crate) system_len: usize,
+    pub(crate) system_tokens: u64,
+}
+
+impl UsageTokenCache {
+    pub(crate) fn invalidate_entries(&mut self) {
+        self.prefix_count = 0;
+        self.prefix_user = 0;
+        self.prefix_thinking = 0;
+        self.prefix_reply = 0;
+    }
 }
 
 /// UI and conversation state backed by optional JSONL session persistence.
@@ -201,6 +252,7 @@ pub struct AppState {
     pub dotenv: BTreeMap<String, String>,
     pub auth: AuthStore,
     pub paths: AppPaths,
+    pub launch_cwd: String,
     pub current_cwd: String,
     pub session_store: Option<SessionStore>,
     pub active_session_id: Option<String>,
@@ -229,7 +281,11 @@ pub struct AppState {
     pub sessions_picker: SessionPickerState,
     pub setup: SetupWizardState,
     pub help: HelpModalState,
+    pub services: Arc<ServiceManager>,
+    pub services_modal: ServicesModalState,
     pub hitboxes: UiHitboxes,
+    pub(crate) render_cache: Vec<Option<CachedEntryRender>>,
+    pub(crate) usage_cache: UsageTokenCache,
     accumulator: Option<StreamAccumulator>,
     turn_usage_counted: bool,
     needs_paragraph_break: bool,
@@ -292,6 +348,7 @@ impl AppState {
             dotenv,
             auth,
             paths,
+            launch_cwd: current_cwd.clone(),
             current_cwd,
             session_store,
             active_session_id: None,
@@ -320,7 +377,11 @@ impl AppState {
             sessions_picker: SessionPickerState::default(),
             setup: SetupWizardState::default(),
             help: HelpModalState::default(),
+            services: Arc::new(ServiceManager::new()),
+            services_modal: ServicesModalState::default(),
             hitboxes: UiHitboxes::default(),
+            render_cache: Vec::new(),
+            usage_cache: UsageTokenCache::default(),
             accumulator: None,
             turn_usage_counted: false,
             needs_paragraph_break: false,
@@ -345,6 +406,9 @@ impl AppState {
             && let Some(card) = entry.tool_calls.get_mut(tool_idx)
         {
             card.expanded = !card.expanded;
+            if let Some(slot) = self.render_cache.get_mut(entry_idx) {
+                *slot = None;
+            }
         }
     }
 
@@ -513,7 +577,12 @@ impl AppState {
                     }
                 }
                 self.entries = restored_entries;
+                self.render_cache.clear();
+                self.usage_cache.invalidate_entries();
                 self.active_session_id = Some(loaded.meta.id);
+                if !loaded.meta.cwd.is_empty() {
+                    self.current_cwd = loaded.meta.cwd;
+                }
                 self.secret_mode = false;
                 self.scroll_from_bottom = 0;
                 self.last_usage = None;
@@ -526,7 +595,11 @@ impl AppState {
                     self.active_profile = loaded.current_profile;
                     self.active_model = loaded.current_model;
                     self.status_notice = if prof
-                        .resolve_api_key_with_sources(&self.active_profile, &self.dotenv, &self.auth)
+                        .resolve_api_key_with_sources(
+                            &self.active_profile,
+                            &self.dotenv,
+                            &self.auth,
+                        )
                         .is_ok()
                     {
                         "Resumed".into()
@@ -677,7 +750,9 @@ impl AppState {
         let save_err = self.config.save_to_path(&self.paths.config_file()).err();
         self.apply_model_selection(profile_name, model.clone());
         if let Some(ref err) = save_err {
-            self.push_system(format!("Default updated in memory (config save failed: {err})"));
+            self.push_system(format!(
+                "Default updated in memory (config save failed: {err})"
+            ));
         } else {
             self.push_system(format!("Default saved: {profile_name}:{model}"));
         }
@@ -726,19 +801,15 @@ impl AppState {
 
     pub fn toggle_thinking(&mut self) {
         self.show_thinking = !self.show_thinking;
-        if !self.is_streaming {
-            self.status_notice = if self.show_thinking {
-                "Thinking expanded".into()
-            } else {
-                "Thinking minimized".into()
-            };
-        }
     }
 
     pub fn clear_chat(&mut self) {
         self.history.clear();
         self.entries.clear();
+        self.render_cache.clear();
+        self.usage_cache.invalidate_entries();
         self.active_session_id = None;
+        self.current_cwd = self.launch_cwd.clone();
         self.last_usage = None;
         self.session_usage = TokenUsage::default();
         self.session_turns = 0;
@@ -862,6 +933,35 @@ impl AppState {
             }
             if self.hitboxes.setup_modal.is_some_and(|m| !m.contains(pos)) {
                 return Some(ClickAction::SetupAction("setup_save"));
+            }
+            return None;
+        }
+
+        if self.services_modal.open {
+            for (rect, action) in &self.hitboxes.services_actions {
+                if rect.contains(pos) {
+                    let act = *action;
+                    if act == "svc_close" {
+                        self.services_modal.close();
+                        return Some(ClickAction::Redraw);
+                    }
+                    return Some(ClickAction::ServiceAction(act));
+                }
+            }
+            if self
+                .hitboxes
+                .services_modal
+                .is_some_and(|m| !m.contains(pos))
+            {
+                self.services_modal.close();
+                return Some(ClickAction::Redraw);
+            }
+            for (rect, idx) in &self.hitboxes.services_rows {
+                if rect.contains(pos) {
+                    self.services_modal.selected_idx = *idx;
+                    self.services_modal.status_line.clear();
+                    return Some(ClickAction::Redraw);
+                }
             }
             return None;
         }
@@ -1081,12 +1181,7 @@ impl AppState {
             return None;
         }
 
-        if !self.is_streaming
-            && self
-                .hitboxes
-                .model_badge
-                .is_some_and(|r| r.contains(pos))
-        {
+        if !self.is_streaming && self.hitboxes.model_badge.is_some_and(|r| r.contains(pos)) {
             let profile = self.active_profile.clone();
             self.open_model_picker(&profile, "");
             return Some(ClickAction::OpenModelPicker(profile));
@@ -1105,30 +1200,26 @@ impl AppState {
             return None;
         }
 
-        if self
-            .hitboxes
-            .usage_badge
-            .is_some_and(|r| r.contains(pos))
-        {
+        if self.hitboxes.usage_badge.is_some_and(|r| r.contains(pos)) {
             self.usage_open = !self.usage_open;
             return Some(ClickAction::Redraw);
         }
 
-        if !self.is_streaming
-            && self
-                .hitboxes
-                .secret_badge
-                .is_some_and(|r| r.contains(pos))
-        {
+        if !self.is_streaming && self.hitboxes.secret_badge.is_some_and(|r| r.contains(pos)) {
             self.toggle_secret_mode();
             return Some(ClickAction::Redraw);
         }
 
         if self
             .hitboxes
-            .mode_badge
+            .services_badge
             .is_some_and(|r| r.contains(pos))
         {
+            self.services_modal.open_modal();
+            return Some(ClickAction::Redraw);
+        }
+
+        if self.hitboxes.mode_badge.is_some_and(|r| r.contains(pos)) {
             self.cycle_permission_mode();
             return Some(ClickAction::CyclePermissionMode);
         }
@@ -1188,7 +1279,11 @@ impl AppState {
                     self.help.toggle(ScreenContext::Chat);
                     return Some(ClickAction::Redraw);
                 }
-                if !self.is_streaming || cmd_str == "/thinking" || cmd_str == "/quit" {
+                if !self.is_streaming
+                    || cmd_str == "/thinking"
+                    || cmd_str == "/quit"
+                    || cmd_str == "/services"
+                {
                     self.composer.set(cmd_str);
                     return Some(ClickAction::RunCommand(cmd_str));
                 }
@@ -1214,7 +1309,11 @@ impl AppState {
         if trimmed.is_empty() {
             return None;
         }
-        if self.is_streaming && !trimmed.starts_with("/quit") && !trimmed.starts_with("/exit") {
+        if self.is_streaming
+            && !trimmed.starts_with("/quit")
+            && !trimmed.starts_with("/exit")
+            && trimmed != "/services"
+        {
             self.status_notice = "Streaming (Esc/Ctrl+C to cancel)".into();
             return None;
         }
@@ -1250,28 +1349,22 @@ impl AppState {
             }
         };
 
-        let api_key = match profile.resolve_api_key_with_sources(
-            &profile_name,
-            &self.dotenv,
-            &self.auth,
-        ) {
-            Ok((key, _)) => key,
-            Err(err) => {
-                self.push_system(format!("Error: {err} (run /setup to configure)"));
-                self.status_notice = format!("Missing {}", profile.api_key_env);
-                return None;
-            }
-        };
+        let api_key =
+            match profile.resolve_api_key_with_sources(&profile_name, &self.dotenv, &self.auth) {
+                Ok((key, _)) => key,
+                Err(err) => {
+                    self.push_system(format!("Error: {err} (run /setup to configure)"));
+                    self.status_notice = format!("Missing {}", profile.api_key_env);
+                    return None;
+                }
+            };
 
         if !self.secret_mode {
             if let Some(store) = &self.session_store {
                 if self.active_session_id.is_none() {
-                    if let Ok(meta) = store.create_session(
-                        &trimmed,
-                        &self.current_cwd,
-                        &profile_name,
-                        &model,
-                    ) {
+                    if let Ok(meta) =
+                        store.create_session(&trimmed, &self.current_cwd, &profile_name, &model)
+                    {
                         self.active_session_id = Some(meta.id);
                     }
                 }
@@ -1349,11 +1442,7 @@ impl AppState {
                     self.turn_usage_counted = true;
                 }
             }
-            AgentUiEvent::ToolStarted {
-                id,
-                name,
-                target,
-            } => {
+            AgentUiEvent::ToolStarted { id, name, target } => {
                 self.status_notice = if target.is_empty() {
                     format!("Running {name}...")
                 } else {
@@ -1436,8 +1525,7 @@ impl AppState {
             AgentUiEvent::MessageProduced(msg) => {
                 let is_tool = msg.role == Role::Tool;
                 if !self.secret_mode
-                    && let (Some(store), Some(id)) =
-                        (&self.session_store, &self.active_session_id)
+                    && let (Some(store), Some(id)) = (&self.session_store, &self.active_session_id)
                 {
                     let _ = store.append_message(id, &msg);
                 }
@@ -1598,6 +1686,7 @@ impl AppState {
                 }
             }
             "/sessions" | "/resume" => self.open_session_picker(),
+            "/services" => self.services_modal.open_modal(),
             "/setup" => {
                 self.setup.open_with(&self.config, false);
                 return Some(SubmitAction::OpenSetup);
@@ -1993,10 +2082,7 @@ mod tests {
         state.composer.set("/auto");
         assert!(state.submit_input().is_none());
         assert_eq!(state.permission_mode, PermissionMode::Auto);
-        assert_eq!(
-            state.policy.lock().unwrap().mode,
-            PermissionMode::Auto
-        );
+        assert_eq!(state.policy.lock().unwrap().mode, PermissionMode::Auto);
 
         state.composer.set("/yolo");
         assert!(state.submit_input().is_none());
@@ -2049,15 +2135,49 @@ mod tests {
         assert_eq!(state.selected_command(), Some("/sessions"));
 
         state.move_command_down();
-        assert_eq!(state.selected_command(), Some("/setup"));
+        assert_eq!(state.selected_command(), Some("/services"));
 
         state.move_command_up();
         assert_eq!(state.selected_command(), Some("/sessions"));
 
         state.move_command_down();
+        state.move_command_down();
+        assert_eq!(state.selected_command(), Some("/setup"));
         assert!(matches!(
             state.submit_input(),
             Some(SubmitAction::OpenSetup)
         ));
+    }
+
+    #[test]
+    fn resume_session_locks_to_original_cwd_and_new_chat_restores_launch_cwd() {
+        let mut state = test_state();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "g_code_app_resume_cwd_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let store = SessionStore::new(temp_dir.clone());
+        let meta = store
+            .create_session("Work in Repo A", r"C:\Work\RepoA", "nvidia", "m1")
+            .unwrap();
+        store
+            .append_turn(&meta.id, Role::User, "", "hello A")
+            .unwrap();
+        state.session_store = Some(store);
+
+        assert_eq!(state.current_cwd, r"C:\Github\g-code");
+        state.resume_session(&meta.id);
+        assert_eq!(state.current_cwd, r"C:\Work\RepoA");
+
+        state.toggle_thinking();
+        assert!(!state.status_notice.contains("Thinking minimized"));
+
+        state.clear_chat();
+        assert_eq!(state.current_cwd, r"C:\Github\g-code");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

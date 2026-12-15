@@ -5,6 +5,7 @@ pub mod approval;
 pub mod help;
 pub mod markdown;
 pub mod picker;
+pub mod services_ui;
 pub mod sessions;
 pub mod setup;
 pub mod splash;
@@ -128,14 +129,22 @@ pub async fn run_tui(
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".into());
 
-        let mut state = AppState::new(config, dotenv, auth, paths, current_cwd.clone(), true, &opts);
+        let mut state = AppState::new(
+            config,
+            dotenv,
+            auth,
+            paths,
+            current_cwd.clone(),
+            true,
+            &opts,
+        );
 
         // Handle CLI launch modes (-c / -r / setup).
         if let Some(ref resume_id) = opts.resume_session_id {
             state.resume_session(resume_id);
         } else if opts.continue_latest {
             if let Some(store) = &state.session_store {
-                if let Ok(Some(latest)) = store.latest_for_cwd(&current_cwd) {
+                if let Ok(Some(latest)) = store.latest_session() {
                     state.resume_session(&latest.id);
                 }
             }
@@ -169,7 +178,9 @@ pub async fn run_tui(
             }
         });
 
-        if !opts.open_setup_on_start && run_splash_intro(&mut terminal, &mut term_rx, &state).await? {
+        if !opts.open_setup_on_start
+            && run_splash_intro(&mut terminal, &mut term_rx, &state).await?
+        {
             return Ok(());
         }
 
@@ -183,6 +194,7 @@ pub async fn run_tui(
 
         loop {
             let is_loading = state.is_streaming
+                || (state.services_modal.open && state.services.running_count() > 0)
                 || matches!(
                     state.picker.cache.get(state.picker.active_provider()),
                     Some(CatalogEntry::Loading)
@@ -414,6 +426,7 @@ pub async fn run_tui(
                 }
             }
         }
+        state.services.stop_all_sync();
     }
 
     if let Some((exe, tag, relaunch_args)) = relaunch_after_exit {
@@ -555,7 +568,9 @@ async fn handle_terminal_event(
                         match submit_and_start_agent(state, active_agent, http_pool).await {
                             SubmitOutcome::Quit => (true, false),
                             SubmitOutcome::OpenPicker(profile) => {
-                                ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+                                ensure_catalog_loaded(
+                                    &profile, state, http_pool, catalog_tx, false,
+                                );
                                 (false, true)
                             }
                             SubmitOutcome::CheckForUpdates => {
@@ -594,6 +609,10 @@ async fn handle_terminal_event(
                     }
                     Some(ClickAction::SetupAction(action)) => {
                         run_setup_action(action, state, http_pool, catalog_tx, key_test_tx);
+                        (false, true)
+                    }
+                    Some(ClickAction::ServiceAction(action)) => {
+                        perform_service_modal_action(action, state).await;
                         (false, true)
                     }
                     None => (false, false),
@@ -663,6 +682,10 @@ async fn handle_key_event(
 
     if state.setup.open {
         return handle_setup_key(key, ctrl, state, http_pool, catalog_tx, key_test_tx);
+    }
+
+    if state.services_modal.open {
+        return handle_services_key(key, ctrl, state).await;
     }
 
     if state.sessions_picker.open {
@@ -947,15 +970,18 @@ async fn submit_and_start_agent(
             let (tx, rx) = mpsc::unbounded_channel();
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let policy = Arc::clone(&state.policy);
+            let services = Arc::clone(&state.services);
             tokio::spawn(async move {
                 let cwd_for_prompt = cwd.clone();
-                let prompt = tokio::task::spawn_blocking(move || {
-                    build_agent_system_prompt(&cwd_for_prompt)
-                })
-                .await
-                .unwrap_or(fallback_prompt);
+                let prompt =
+                    tokio::task::spawn_blocking(move || build_agent_system_prompt(&cwd_for_prompt))
+                        .await
+                        .unwrap_or(fallback_prompt);
                 let config = AgentConfig::new(model, prompt);
-                run_agent_loop(provider, cwd, config, history, policy, tx, cancel_rx).await;
+                run_agent_loop(
+                    provider, cwd, config, history, policy, services, tx, cancel_rx,
+                )
+                .await;
             });
             *active_agent = Some(ActiveAgent { rx, cancel_tx });
             SubmitOutcome::Handled
@@ -1092,6 +1118,65 @@ fn handle_sessions_key(key: KeyEvent, ctrl: bool, state: &mut AppState) -> bool 
         }
     }
     false
+}
+
+async fn handle_services_key(key: KeyEvent, ctrl: bool, state: &mut AppState) -> bool {
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        state.services_modal.close();
+        return false;
+    }
+
+    match key.code {
+        KeyCode::Esc => state.services_modal.close(),
+        KeyCode::Up => state.services_modal.move_up(),
+        KeyCode::Down => {
+            let count = state.services.snapshots().len();
+            state.services_modal.move_down(count);
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            perform_service_modal_action("svc_restart", state).await;
+        }
+        KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Delete => {
+            perform_service_modal_action("svc_stop", state).await;
+        }
+        _ => {}
+    }
+    false
+}
+
+async fn perform_service_modal_action(action: &str, state: &mut AppState) {
+    let snapshots = state.services.snapshots();
+    let Some(name) = state
+        .services_modal
+        .selected_name(&snapshots)
+        .map(ToOwned::to_owned)
+    else {
+        return;
+    };
+
+    match action {
+        "svc_stop" => match state.services.stop(&name).await {
+            Ok(snap) => {
+                state.services_modal.status_line = format!("Stopped `{}`", snap.name);
+            }
+            Err(err) => {
+                state.services_modal.status_line = format!("Stop failed: {err}");
+            }
+        },
+        "svc_restart" => match state.services.restart(&name, None, None, None, 2).await {
+            Ok(outcome) => {
+                state.services_modal.status_line = format!(
+                    "Restarted `{}` ({})",
+                    outcome.snapshot.name,
+                    outcome.snapshot.status.label()
+                );
+            }
+            Err(err) => {
+                state.services_modal.status_line = format!("Restart failed: {err}");
+            }
+        },
+        _ => {}
+    }
 }
 
 fn handle_setup_key(
@@ -1280,7 +1365,9 @@ fn run_setup_action(
             ) {
                 Ok((k, _)) => k,
                 Err(err) => {
-                    state.setup.set_test_result(&profile_name, Err(err.to_string()));
+                    state
+                        .setup
+                        .set_test_result(&profile_name, Err(err.to_string()));
                     return;
                 }
             };
@@ -1340,14 +1427,10 @@ fn run_setup_action(
                 Ok(()) => {
                     state.setup.close();
                     let def_profile = state.config.default_profile.clone();
-                    let def_has_key = state
-                        .config
-                        .profiles
-                        .get(&def_profile)
-                        .is_some_and(|p| {
-                            p.resolve_api_key_with_sources(&def_profile, &state.dotenv, &state.auth)
-                                .is_ok()
-                        });
+                    let def_has_key = state.config.profiles.get(&def_profile).is_some_and(|p| {
+                        p.resolve_api_key_with_sources(&def_profile, &state.dotenv, &state.auth)
+                            .is_ok()
+                    });
                     if (was_first_boot || auto_switched_default) && !picked && def_has_key {
                         state.open_default_model_picker(&def_profile, false);
                         ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
@@ -1417,7 +1500,9 @@ fn spawn_update_check(
     let tx = update_tx.clone();
     tokio::spawn(async move {
         let ev = match check_for_update(&pool, DEFAULT_RELEASE_REPO, version()).await {
-            Ok(UpdateCheckResult::UpdateAvailable(release)) => UpdateEvent::Found { release, manual },
+            Ok(UpdateCheckResult::UpdateAvailable(release)) => {
+                UpdateEvent::Found { release, manual }
+            }
             Ok(UpdateCheckResult::UpToDate) => UpdateEvent::UpToDate { manual },
             Err(err) => UpdateEvent::CheckFailed { err, manual },
         };
@@ -1736,12 +1821,7 @@ mod win_input {
             let mut consumed = vec![WinInputRecord::default(); run_len];
             let mut read_cnt: u32 = 0;
             let ok_read = unsafe {
-                ReadConsoleInputW(
-                    handle,
-                    consumed.as_mut_ptr(),
-                    run_len as u32,
-                    &mut read_cnt,
-                )
+                ReadConsoleInputW(handle, consumed.as_mut_ptr(), run_len as u32, &mut read_cnt)
             };
             if ok_read == 0 || read_cnt == 0 {
                 return None;

@@ -48,11 +48,7 @@ pub struct ModelPickerState {
 
 impl ModelPickerState {
     /// Initializes picker providers from `config` and tracks which have keys configured.
-    pub fn new(
-        config: &AppConfig,
-        dotenv: &BTreeMap<String, String>,
-        auth: &AuthStore,
-    ) -> Self {
+    pub fn new(config: &AppConfig, dotenv: &BTreeMap<String, String>, auth: &AuthStore) -> Self {
         let mut state = Self {
             open: false,
             pick_default_mode: false,
@@ -139,7 +135,8 @@ impl ModelPickerState {
     }
 
     pub fn set_loading(&mut self, profile: &str) {
-        self.cache.insert(profile.to_string(), CatalogEntry::Loading);
+        self.cache
+            .insert(profile.to_string(), CatalogEntry::Loading);
     }
 
     pub fn set_loaded(&mut self, profile: &str, models: Vec<ModelInfo>) {
@@ -317,8 +314,8 @@ pub fn render_picker(
     );
 
     let rows = Layout::vertical([Constraint::Min(6), Constraint::Length(1)]).split(inner);
-    let panes = Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
-        .split(rows[0]);
+    let panes =
+        Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).split(rows[0]);
 
     hitboxes.picker_provider_panel = Some(panes[0]);
     hitboxes.picker_model_panel = Some(panes[1]);
@@ -390,7 +387,9 @@ fn render_provider_pane(
     frame.render_widget(Paragraph::new(search_line), sections[0]);
 
     if focused {
-        let cx = sections[0].x + lw + (picker.provider_search.cursor as u16).min(sections[0].width.saturating_sub(lw + 1));
+        let cx = sections[0].x
+            + lw
+            + (picker.provider_search.cursor as u16).min(sections[0].width.saturating_sub(lw + 1));
         frame.set_cursor_position(Position::new(cx, sections[0].y));
     }
 
@@ -631,12 +630,7 @@ fn render_model_pane(
     frame.render_widget(Paragraph::new(lines), list_area);
 }
 
-fn render_picker_footer(
-    frame: &mut Frame,
-    area: Rect,
-    theme: &Theme,
-    hitboxes: &mut UiHitboxes,
-) {
+fn render_picker_footer(frame: &mut Frame, area: Rect, theme: &Theme, hitboxes: &mut UiHitboxes) {
     widgets::render_options_footer(frame, area, false, theme, &mut hitboxes.footer_actions);
 }
 

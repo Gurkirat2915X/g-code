@@ -82,7 +82,8 @@ impl Default for SetupWizardState {
             selected_idx: 0,
             mode: SetupMode::Browse,
             test_results: BTreeMap::new(),
-            status_line: "Configure API keys for one or more providers, test them live, and save.".into(),
+            status_line: "Configure API keys for one or more providers, test them live, and save."
+                .into(),
         }
     }
 }
@@ -225,7 +226,16 @@ pub fn render_setup(
 
     match &setup.mode {
         SetupMode::Browse => {
-            render_browse_body(frame, sections[2], setup, config, dotenv, auth, theme, hitboxes);
+            render_browse_body(
+                frame,
+                sections[2],
+                setup,
+                config,
+                dotenv,
+                auth,
+                theme,
+                hitboxes,
+            );
         }
         SetupMode::EditingKey { profile, input } => {
             render_edit_key_body(frame, sections[2], profile, input, theme);
@@ -305,9 +315,10 @@ fn render_browse_body(
             Some(KeyTestStatus::Testing) => {
                 Span::styled("  [testing...]", Style::default().fg(theme.accent))
             }
-            Some(KeyTestStatus::Valid(n)) => {
-                Span::styled(format!("  [✓ {n} models]"), Style::default().fg(theme.success))
-            }
+            Some(KeyTestStatus::Valid(n)) => Span::styled(
+                format!("  [✓ {n} models]"),
+                Style::default().fg(theme.success),
+            ),
             Some(KeyTestStatus::Invalid(_)) => {
                 Span::styled("  [✗ failed]", Style::default().fg(theme.error))
             }
@@ -326,15 +337,17 @@ fn render_browse_body(
             Span::raw("  "),
             Span::styled(
                 key_badge,
-                Style::default().fg(if config
-                    .profiles
-                    .get(name)
-                    .is_some_and(|p| p.resolve_api_key_with_sources(name, dotenv, auth).is_ok())
-                {
-                    theme.success
-                } else {
-                    theme.muted
-                }),
+                Style::default().fg(
+                    if config
+                        .profiles
+                        .get(name)
+                        .is_some_and(|p| p.resolve_api_key_with_sources(name, dotenv, auth).is_ok())
+                    {
+                        theme.success
+                    } else {
+                        theme.muted
+                    },
+                ),
             ),
             Span::styled(def_badge, Style::default().fg(theme.warning)),
             test_span,
@@ -414,10 +427,34 @@ fn render_custom_body(
     theme: &Theme,
 ) {
     let rows = [
-        (CustomField::Name, "Provider ID  : ", name.text.as_str(), name.cursor, "e.g. groq, ollama"),
-        (CustomField::BaseUrl, "Base URL     : ", base_url.text.as_str(), base_url.cursor, "https://api.groq.com/openai/v1"),
-        (CustomField::DefaultModel, "Default Model: ", default_model.text.as_str(), default_model.cursor, "e.g. llama-3.3-70b-versatile"),
-        (CustomField::ApiKey, "API Key      : ", "", api_key.cursor, "optional if local/env"),
+        (
+            CustomField::Name,
+            "Provider ID  : ",
+            name.text.as_str(),
+            name.cursor,
+            "e.g. groq, ollama",
+        ),
+        (
+            CustomField::BaseUrl,
+            "Base URL     : ",
+            base_url.text.as_str(),
+            base_url.cursor,
+            "https://api.groq.com/openai/v1",
+        ),
+        (
+            CustomField::DefaultModel,
+            "Default Model: ",
+            default_model.text.as_str(),
+            default_model.cursor,
+            "e.g. llama-3.3-70b-versatile",
+        ),
+        (
+            CustomField::ApiKey,
+            "API Key      : ",
+            "",
+            api_key.cursor,
+            "optional if local/env",
+        ),
     ];
 
     let mut lines = vec![Line::from(Span::styled(
@@ -539,7 +576,10 @@ mod tests {
         wizard.move_down();
         assert_eq!(wizard.selected_provider(), Some("nvidia"));
         wizard.set_testing("nvidia");
-        assert_eq!(wizard.test_results.get("nvidia"), Some(&KeyTestStatus::Testing));
+        assert_eq!(
+            wizard.test_results.get("nvidia"),
+            Some(&KeyTestStatus::Testing)
+        );
         wizard.set_test_result("nvidia", Ok(14));
         assert_eq!(
             wizard.test_results.get("nvidia"),

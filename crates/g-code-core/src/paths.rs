@@ -13,7 +13,11 @@ pub struct AppPaths {
 impl AppPaths {
     /// Detects standard directories from the current process environment.
     pub fn detect() -> Self {
-        Self::detect_with(|k| std::env::var(k).ok(), cfg!(target_os = "windows"), cfg!(target_os = "macos"))
+        Self::detect_with(
+            |k| std::env::var(k).ok(),
+            cfg!(target_os = "windows"),
+            cfg!(target_os = "macos"),
+        )
     }
 
     /// Detects directories using injectable environment lookup and OS flags (unit-testable).
@@ -21,11 +25,16 @@ impl AppPaths {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let non_empty = |key: &str| lookup(key).filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+        let non_empty = |key: &str| {
+            lookup(key)
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        };
 
         if is_windows {
             let home = non_empty("USERPROFILE").unwrap_or_else(|| PathBuf::from("."));
-            let roaming = non_empty("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+            let roaming =
+                non_empty("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
             let local =
                 non_empty("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
             return Self {
@@ -37,7 +46,10 @@ impl AppPaths {
 
         let home = non_empty("HOME").unwrap_or_else(|| PathBuf::from("."));
         if is_macos {
-            let app_support = home.join("Library").join("Application Support").join("g-code");
+            let app_support = home
+                .join("Library")
+                .join("Application Support")
+                .join("g-code");
             let config_dir = non_empty("XDG_CONFIG_HOME")
                 .map(|p| p.join("g-code"))
                 .unwrap_or_else(|| app_support.clone());
@@ -112,10 +124,22 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(win.config_file(), PathBuf::from(r"C:\Users\Alice\AppData\Roaming\g-code\config.toml"));
-        assert_eq!(win.auth_file(), PathBuf::from(r"C:\Users\Alice\AppData\Roaming\g-code\auth.json"));
-        assert_eq!(win.sessions_dir(), PathBuf::from(r"C:\Users\Alice\AppData\Local\g-code\sessions"));
-        assert_eq!(win.install_dir, PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\g-code\bin"));
+        assert_eq!(
+            win.config_file(),
+            PathBuf::from(r"C:\Users\Alice\AppData\Roaming\g-code\config.toml")
+        );
+        assert_eq!(
+            win.auth_file(),
+            PathBuf::from(r"C:\Users\Alice\AppData\Roaming\g-code\auth.json")
+        );
+        assert_eq!(
+            win.sessions_dir(),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\g-code\sessions")
+        );
+        assert_eq!(
+            win.install_dir,
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\g-code\bin")
+        );
 
         let linux = AppPaths::detect_with(
             |k| match k {
@@ -125,8 +149,14 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(linux.config_file(), PathBuf::from("/home/alice/.config/g-code/config.toml"));
-        assert_eq!(linux.sessions_dir(), PathBuf::from("/home/alice/.local/share/g-code/sessions"));
+        assert_eq!(
+            linux.config_file(),
+            PathBuf::from("/home/alice/.config/g-code/config.toml")
+        );
+        assert_eq!(
+            linux.sessions_dir(),
+            PathBuf::from("/home/alice/.local/share/g-code/sessions")
+        );
         assert_eq!(linux.install_dir, PathBuf::from("/home/alice/.local/bin"));
     }
 }
