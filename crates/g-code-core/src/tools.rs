@@ -201,6 +201,13 @@ pub fn resolve_workspace_path(cwd: &Path, raw_path: &str) -> ResolvedPath {
     }
 }
 
+/// Extracts a file/dir path argument across common LLM schema variations.
+pub fn extract_path_arg(args: &Value) -> Option<&str> {
+    ["path", "file_path", "filepath"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+}
+
 /// Summarizes key target metadata (file path, command, or search pattern) for compact UI cards.
 pub fn summarize_tool_target(name: &str, args: &Value) -> String {
     match name {
@@ -214,11 +221,7 @@ pub fn summarize_tool_target(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(|p| format!("'{p}'"))
             .unwrap_or_default(),
-        _ => args
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        _ => extract_path_arg(args).unwrap_or_default().to_string(),
     }
 }
 
@@ -226,14 +229,14 @@ pub fn summarize_tool_target(name: &str, args: &Value) -> String {
 pub fn preview_tool_diff(cwd: &Path, name: &str, args: &Value) -> Option<String> {
     match name {
         "write_file" => {
-            let path = args.get("path")?.as_str()?;
+            let path = extract_path_arg(args)?;
             let content = args.get("content")?.as_str()?;
             let rp = resolve_workspace_path(cwd, path);
             let old = fs::read_to_string(&rp.resolved).unwrap_or_default();
             Some(build_unified_diff(&rp.display, &old, content))
         }
         "edit_file" => {
-            let path = args.get("path")?.as_str()?;
+            let path = extract_path_arg(args)?;
             let specs = parse_edit_specs(args).ok()?;
             let rp = resolve_workspace_path(cwd, path);
             let old = fs::read_to_string(&rp.resolved).ok()?;
@@ -280,10 +283,19 @@ pub async fn execute_tool_with_stream(
 }
 
 fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
-    let Some(path_str) = arg_str(args, "path") else {
+    let Some(path_str) = extract_path_arg(args) else {
         return ToolExecutionOutput::err("read_file", "Missing required string parameter `path`.");
     };
     let rp = resolve_workspace_path(cwd, path_str);
+    if rp.resolved.is_dir() {
+        return ToolExecutionOutput::err(
+            format!("read_file {}", rp.display),
+            format!(
+                "'{}' is a directory, not a file. Use list_files to inspect directories.",
+                rp.display
+            ),
+        );
+    }
     let bytes = match fs::read(&rp.resolved) {
         Ok(b) => b,
         Err(err) => {
@@ -636,7 +648,7 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
 }
 
 fn exec_write_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
-    let Some(path_str) = arg_str(args, "path") else {
+    let Some(path_str) = extract_path_arg(args) else {
         return ToolExecutionOutput::err("write_file", "Missing required string parameter `path`.");
     };
     let Some(content) = args.get("content").and_then(Value::as_str) else {
@@ -647,6 +659,12 @@ fn exec_write_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
     };
 
     let rp = resolve_workspace_path(cwd, path_str);
+    if rp.resolved.is_dir() {
+        return ToolExecutionOutput::err(
+            format!("write_file {}", rp.display),
+            format!("'{}' is an existing directory, cannot overwrite as a file.", rp.display),
+        );
+    }
     let old = fs::read_to_string(&rp.resolved).unwrap_or_default();
     let existed = rp.resolved.exists();
 
@@ -677,15 +695,30 @@ fn exec_write_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
 }
 
 fn exec_edit_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
-    let Some(path_str) = arg_str(args, "path") else {
+    let Some(path_str) = extract_path_arg(args) else {
         return ToolExecutionOutput::err("edit_file", "Missing required string parameter `path`.");
     };
+    let rp = resolve_workspace_path(cwd, path_str);
+    if rp.resolved.is_dir() {
+        return ToolExecutionOutput::err(
+            format!("edit_file {}", rp.display),
+            format!("'{}' is a directory, not a file.", rp.display),
+        );
+    }
+    if !rp.resolved.exists() {
+        return ToolExecutionOutput::err(
+            format!("edit_file {}", rp.display),
+            format!(
+                "'{}' does not exist; use write_file to create a new file.",
+                rp.display
+            ),
+        );
+    }
     let specs = match parse_edit_specs(args) {
         Ok(specs) => specs,
         Err(err) => return ToolExecutionOutput::err("edit_file", err),
     };
 
-    let rp = resolve_workspace_path(cwd, path_str);
     let old = match fs::read_to_string(&rp.resolved) {
         Ok(s) => s,
         Err(err) => {
@@ -777,6 +810,7 @@ async fn exec_run_command(
     let waited = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
     match waited {
         Err(_) => {
+            kill_process_tree(child.id());
             let _ = child.kill().await;
             let _ = child.wait().await;
             let stdout_buf = out_task.await.unwrap_or_default();
@@ -895,21 +929,33 @@ struct EditSpec {
     replace_all: bool,
 }
 
+fn first_str_key<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_str))
+}
+
 fn parse_edit_specs(args: &Value) -> Result<Vec<EditSpec>, String> {
-    if let Some(arr) = args.get("edits").and_then(Value::as_array) {
+    let parsed_string_edits: Option<Value> = match args.get("edits") {
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
+        _ => None,
+    };
+    let edits_array = args
+        .get("edits")
+        .and_then(Value::as_array)
+        .or_else(|| parsed_string_edits.as_ref().and_then(Value::as_array));
+
+    if let Some(arr) = edits_array {
         if arr.is_empty() {
             return Err("`edits` array must not be empty.".into());
         }
         let mut specs = Vec::with_capacity(arr.len());
         for (idx, item) in arr.iter().enumerate() {
-            let target = item
-                .get("target")
-                .and_then(Value::as_str)
+            let target = first_str_key(item, &["target", "old_string", "old_text", "old", "search"])
                 .ok_or_else(|| format!("edits[{idx}] missing string `target`."))?;
-            let replacement = item
-                .get("replacement")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("edits[{idx}] missing string `replacement`."))?;
+            let replacement = first_str_key(
+                item,
+                &["replacement", "new_string", "new_text", "new", "replace"],
+            )
+            .ok_or_else(|| format!("edits[{idx}] missing string `replacement`."))?;
             let replace_all = item
                 .get("replace_all")
                 .and_then(Value::as_bool)
@@ -923,14 +969,15 @@ fn parse_edit_specs(args: &Value) -> Result<Vec<EditSpec>, String> {
         return Ok(specs);
     }
 
-    let target = args
-        .get("target")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing `target` (or `edits` array).".to_string())?;
-    let replacement = args
-        .get("replacement")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing `replacement` (or `edits` array).".to_string())?;
+    let target = first_str_key(args, &["target", "old_string", "old_text", "old", "search"])
+        .ok_or_else(|| "Missing `target` (or `edits` array of {target, replacement}).".to_string())?;
+    let replacement = first_str_key(
+        args,
+        &["replacement", "new_string", "new_text", "new", "replace"],
+    )
+    .ok_or_else(|| {
+        "Missing `replacement` (or `edits` array of {target, replacement}).".to_string()
+    })?;
     let replace_all = args
         .get("replace_all")
         .and_then(Value::as_bool)
@@ -940,6 +987,19 @@ fn parse_edit_specs(args: &Value) -> Result<Vec<EditSpec>, String> {
         replacement: replacement.to_string(),
         replace_all,
     }])
+}
+
+fn kill_process_tree(pid: Option<u32>) {
+    #[cfg(windows)]
+    if let Some(id) = pid {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &id.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
 }
 
 /// Applies single or multi-hunk replacements safely across CRLF or LF files, preserving original line endings.
@@ -1507,6 +1567,47 @@ mod tests {
         )
         .await;
         assert!(partial.output.contains("start_line=3 to continue"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_parses_stringified_edits_aliases_and_guides_directory_or_new_file() {
+        let root = temp_workspace("edit_flex");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.ts"), "setupCounter(el)\n").unwrap();
+
+        // Model sends `edits` double-encoded as a JSON string + `old_string`/`new_string` aliases.
+        let str_edits = serde_json::to_string(&json!([
+            { "old_string": "setupCounter(el)", "new_string": "setupCounter(el, 3)" }
+        ]))
+        .unwrap();
+        let res = execute_tool(
+            &root,
+            "edit_file",
+            &json!({ "file_path": "src/main.ts", "edits": str_edits }),
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.output);
+        assert_eq!(
+            fs::read_to_string(root.join("src/main.ts")).unwrap(),
+            "setupCounter(el, 3)\n"
+        );
+
+        // Missing file tells model to use write_file.
+        let missing = execute_tool(
+            &root,
+            "edit_file",
+            &json!({ "path": "src/new.ts", "target": "a", "replacement": "b" }),
+        )
+        .await;
+        assert!(missing.is_error);
+        assert!(missing.output.contains("write_file"));
+
+        // Reading a directory returns helpful message instead of OS Access Denied.
+        let dir_read = execute_tool(&root, "read_file", &json!({ "path": "src" })).await;
+        assert!(dir_read.is_error);
+        assert!(dir_read.output.contains("list_files"));
 
         let _ = fs::remove_dir_all(&root);
     }

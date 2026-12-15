@@ -2,7 +2,7 @@
 
 A fast, lightweight autonomous AI coding agent & terminal workspace written in **Rust** (`ratatui` + `tokio` + `reqwest`) — supporting **Anthropic (Claude)**, **OpenRouter**, **NVIDIA NIM**, **OpenAI**, and custom OpenAI-compatible APIs with built-in file/shell tools, colored diff approvals, and zero browser or Node/Electron overhead.
 
-![g-code v0.2.0 UI demo](assets/demo.gif)
+![g-code v0.2.0 UI demo](assets/demo-v0.2.0.gif)
 
 ---
 
@@ -128,7 +128,7 @@ g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the ter
 ```text
 g-code/
 ├── assets/
-│   └── demo.gif         # Animated terminal UI walkthrough
+│   └── demo-v0.2.0.gif  # Animated terminal UI walkthrough
 ├── crates/
 │   ├── g-code-core/     # Async HTTP pool, OpenAI/Anthropic clients, agent loop, tools, policy, sessions
 │   ├── g-code-tui/      # Interactive ratatui UI, approval cards, diffs, markdown/tables, modals

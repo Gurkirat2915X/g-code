@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tools::{preview_tool_diff, resolve_workspace_path};
+use crate::tools::{extract_path_arg, preview_tool_diff, resolve_workspace_path};
 
 /// User-selectable permission tier controlling which agent tools run automatically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -109,10 +109,7 @@ impl PolicyEngine {
         let is_read_only = matches!(tool_name, "read_file" | "list_files" | "grep");
         let is_workspace_write = matches!(tool_name, "write_file" | "edit_file");
 
-        let path_info = args
-            .get("path")
-            .and_then(Value::as_str)
-            .map(|p| resolve_workspace_path(cwd, p));
+        let path_info = extract_path_arg(args).map(|p| resolve_workspace_path(cwd, p));
         let inside_workspace = path_info
             .as_ref()
             .map(|rp| rp.inside_workspace)
