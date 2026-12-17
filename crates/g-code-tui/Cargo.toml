@@ -5,8 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arboard.workspace = true
+base64.workspace = true
 crossterm.workspace = true
 g-code-core.workspace = true
+image.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
 tokio.workspace = true

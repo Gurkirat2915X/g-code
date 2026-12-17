@@ -219,9 +219,12 @@ pub fn render_services_modal(
                 Style::default().fg(theme.muted),
             )));
         } else {
+            let max_cols = log_area.width as usize;
             for line in tail {
+                let clean = widgets::sanitize_terminal_text(&line);
+                let clipped = widgets::truncate_preview_line(&clean, max_cols);
                 log_lines.push(Line::from(Span::styled(
-                    line,
+                    clipped,
                     Style::default().fg(theme.text_dim),
                 )));
             }

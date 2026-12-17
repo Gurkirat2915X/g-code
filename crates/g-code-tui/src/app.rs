@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ratatui::layout::{Position, Rect};
@@ -12,16 +12,25 @@ use tokio::sync::oneshot;
 use g_code_core::storage::unix_now_secs;
 use g_code_core::{
     AgentUiEvent, AppConfig, AppPaths, ApprovalDecision, ApprovalPreview, AuthStore, ContentBlock,
-    Message, PermissionMode, PolicyEngine, ProviderEvent, ProviderProfile, Role, ServiceManager,
-    SessionStore, StopReason, StreamAccumulator, TokenUsage, summarize_tool_target,
+    EncodedImage, McpManager, McpTrustStore, Message, PermissionMode, PolicyEngine, ProviderEvent,
+    ProviderProfile, Role, ServiceManager, SessionStore, SkillCatalog, StopReason,
+    StreamAccumulator, TokenUsage, build_agent_system_prompt_with_extras, encode_image_file,
+    estimate_history_tokens, load_global_instructions, load_last_release_notes,
+    summarize_tool_target, take_pending_release_notes, unquote_dragged_path,
 };
 
 use crate::help::{HelpModalState, ScreenContext};
+use crate::mcp_ui::McpModalState;
 use crate::picker::{ModelPickerState, PickerFocus};
+use crate::release_notes_ui::ReleaseNotesModalState;
 use crate::services_ui::ServicesModalState;
 use crate::sessions::SessionPickerState;
 use crate::setup::{SetupMode, SetupWizardState};
+use crate::skills_ui::SkillsModalState;
 use crate::widgets::TextInput;
+
+/// Number of recent transcript entries rendered initially when resuming long sessions.
+pub const HISTORY_PAGE_SIZE: usize = 40;
 
 pub const CHAT_SYSTEM_PROMPT: &str =
     "You are g-code, a helpful, concise Rust and software engineering assistant.";
@@ -29,7 +38,9 @@ pub const CHAT_SYSTEM_PROMPT: &str =
 /// Built-in slash commands shown in `/` autocomplete suggestions.
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new chat session (Ctrl+L)"),
+    ("/compact", "Summarize older context turns (/compact [focus])"),
     ("/model", "Open provider & model picker (Ctrl+M)"),
+    ("/mcp", "Inspect rmcp MCP servers, trust workspace, and tools"),
     ("/sessions", "Resume or manage saved chats (Ctrl+S)"),
     ("/services", "Inspect, restart, or stop background services"),
     ("/usage", "Show 200k context & token breakdown (Ctrl+U)"),
@@ -43,6 +54,9 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
         "Permission mode: Auto-approve all tools & commands",
     ),
     ("/setup", "Configure providers & test API keys"),
+    ("/skills", "Browse & invoke local/global SKILL.md skills"),
+    ("/image", "Attach an image file (/image <path> or Ctrl+V)"),
+    ("/whatsnew", "Show What's New release notes for this version"),
     ("/secret", "Toggle Secret Mode (stealth theme, no saving)"),
     ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
     ("/clear", "Clear current chat (Ctrl+L)"),
@@ -134,9 +148,20 @@ pub enum SubmitAction {
         system_prompt: String,
         history: Vec<Message>,
     },
+    Compact {
+        profile_name: String,
+        profile: ProviderProfile,
+        api_key: String,
+        model: String,
+        cwd: PathBuf,
+        system_prompt: String,
+        history: Vec<Message>,
+        focus: Option<String>,
+    },
     OpenModelPicker {
         profile: String,
     },
+    OpenMcp,
     OpenSetup,
     CheckForUpdates,
     Quit,
@@ -156,6 +181,8 @@ pub enum ClickAction {
     RunCommand(&'static str),
     SetupAction(&'static str),
     ServiceAction(&'static str),
+    SkillsAction(&'static str),
+    McpAction(&'static str),
 }
 
 /// Screen rectangles recorded during rendering so mouse clicks hit exact UI controls.
@@ -165,6 +192,7 @@ pub struct UiHitboxes {
     pub secret_badge: Option<Rect>,
     pub mode_badge: Option<Rect>,
     pub services_badge: Option<Rect>,
+    pub load_older_banner: Option<Rect>,
     pub scrollbar_track: Option<Rect>,
     pub composer_text_area: Option<Rect>,
     pub composer_h_scroll: usize,
@@ -209,6 +237,15 @@ pub struct UiHitboxes {
     pub services_modal: Option<Rect>,
     pub services_rows: Vec<(Rect, usize)>,
     pub services_actions: Vec<(Rect, &'static str)>,
+    pub skills_modal: Option<Rect>,
+    pub skills_rows: Vec<(Rect, usize)>,
+    pub skills_actions: Vec<(Rect, &'static str)>,
+    pub mcp_modal: Option<Rect>,
+    pub mcp_rows: Vec<(Rect, usize)>,
+    pub mcp_actions: Vec<(Rect, &'static str)>,
+    pub release_notes_modal: Option<Rect>,
+    pub release_notes_close_btn: Option<Rect>,
+    pub pending_image_chips: Vec<(Rect, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +258,8 @@ pub(crate) struct CachedEntryRender {
     pub(crate) content_len: usize,
     pub(crate) tool_sig: u64,
     pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) wrapped_rows: u16,
+    pub(crate) line_positions: Vec<u16>,
     pub(crate) thinking_header_rel: Option<usize>,
     pub(crate) tool_header_rels: Vec<(usize, usize)>,
 }
@@ -261,6 +300,10 @@ pub struct AppState {
     pub active_model: String,
     pub history: Vec<Message>,
     pub entries: Vec<ChatEntry>,
+    pub hidden_older_entries: Vec<ChatEntry>,
+    pub persisted_turn_count: usize,
+    pub skills: SkillCatalog,
+    pub cached_system_prompt: String,
     pub composer: TextInput,
     pub scroll_from_bottom: u16,
     pub max_scroll: u16,
@@ -283,6 +326,12 @@ pub struct AppState {
     pub help: HelpModalState,
     pub services: Arc<ServiceManager>,
     pub services_modal: ServicesModalState,
+    pub skills_modal: SkillsModalState,
+    pub mcp: Arc<McpManager>,
+    pub mcp_trust: McpTrustStore,
+    pub mcp_modal: McpModalState,
+    pub pending_images: Vec<EncodedImage>,
+    pub release_notes: ReleaseNotesModalState,
     pub hitboxes: UiHitboxes,
     pub(crate) render_cache: Vec<Option<CachedEntryRender>>,
     pub(crate) usage_cache: UsageTokenCache,
@@ -342,6 +391,18 @@ impl AppState {
             };
 
         let picker = ModelPickerState::new(&config, &dotenv, &auth);
+        let mcp_trust = McpTrustStore::load(&paths.trusted_mcp_file());
+        let mut release_notes = ReleaseNotesModalState::default();
+        if let Some(pending) = take_pending_release_notes(&paths.pending_release_notes_file()) {
+            release_notes.open_with(pending);
+        }
+        let skills =
+            SkillCatalog::discover(Path::new(&current_cwd), Some(&paths.skills_dir()));
+        let cached_system_prompt = build_agent_system_prompt_with_extras(
+            Path::new(&current_cwd),
+            load_global_instructions(&paths.config_dir).as_deref(),
+            skills.format_system_prompt_xml().as_deref(),
+        );
 
         Self {
             config,
@@ -357,6 +418,10 @@ impl AppState {
             active_model,
             history: Vec::new(),
             entries,
+            hidden_older_entries: Vec::new(),
+            persisted_turn_count: 0,
+            skills,
+            cached_system_prompt,
             composer: TextInput::default(),
             scroll_from_bottom: 0,
             max_scroll: 0,
@@ -379,6 +444,12 @@ impl AppState {
             help: HelpModalState::default(),
             services: Arc::new(ServiceManager::new()),
             services_modal: ServicesModalState::default(),
+            skills_modal: SkillsModalState::default(),
+            mcp: Arc::new(McpManager::new()),
+            mcp_trust,
+            mcp_modal: McpModalState::default(),
+            pending_images: Vec::new(),
+            release_notes,
             hitboxes: UiHitboxes::default(),
             render_cache: Vec::new(),
             usage_cache: UsageTokenCache::default(),
@@ -386,6 +457,110 @@ impl AppState {
             turn_usage_counted: false,
             needs_paragraph_break: false,
         }
+    }
+
+    /// Attaches an encoded image to the next outgoing prompt (up to 4 images).
+    pub fn attach_image(&mut self, mut img: EncodedImage) -> Result<String, String> {
+        const MAX_IMAGES_PER_PROMPT: usize = 4;
+        if self.pending_images.len() >= MAX_IMAGES_PER_PROMPT {
+            return Err(format!(
+                "Maximum {MAX_IMAGES_PER_PROMPT} image attachments per message (click a chip to remove)."
+            ));
+        }
+        let base_label = img.label.clone();
+        if self.pending_images.iter().any(|existing| existing.label == img.label) {
+            let n = self.pending_images.len() + 1;
+            img.label = format!("{n}-{base_label}");
+        }
+        let msg = format!(
+            "Attached image `{}` ({}x{}, {})",
+            img.label, img.width, img.height, img.media_type
+        );
+        self.pending_images.push(img);
+        self.status_notice = msg.clone();
+        Ok(msg)
+    }
+
+    /// Resolves `raw_path` relative to `current_cwd`, decodes/scales it, and attaches it.
+    pub fn attach_image_from_path(&mut self, raw_path: &str) -> Result<String, String> {
+        let cleaned = unquote_dragged_path(raw_path);
+        if cleaned.is_empty() {
+            return Err("Usage: /image <path-to-image>".into());
+        }
+        let p = Path::new(cleaned);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(&self.current_cwd).join(p)
+        };
+        let encoded = encode_image_file(&full)?;
+        self.attach_image(encoded)
+    }
+
+    pub fn remove_pending_image(&mut self, idx: usize) {
+        if idx < self.pending_images.len() {
+            self.pending_images.remove(idx);
+            self.status_notice = if self.pending_images.is_empty() {
+                "Ready".into()
+            } else {
+                format!("{} image(s) attached", self.pending_images.len())
+            };
+        }
+    }
+
+    /// Refreshes local + global skills and cached workspace system prompt for `current_cwd`.
+    pub fn refresh_workspace_context(&mut self) {
+        let cwd_path = std::path::Path::new(&self.current_cwd);
+        let global_skills = self.paths.skills_dir();
+        self.skills = SkillCatalog::discover(cwd_path, Some(&global_skills));
+        self.cached_system_prompt = build_agent_system_prompt_with_extras(
+            cwd_path,
+            load_global_instructions(&self.paths.config_dir).as_deref(),
+            self.skills.format_system_prompt_xml().as_deref(),
+        );
+    }
+
+    /// Loads one older page (`HISTORY_PAGE_SIZE`) from `hidden_older_entries` into the top of `entries`.
+    pub fn load_older_history_page(&mut self) -> bool {
+        if self.hidden_older_entries.is_empty() {
+            return false;
+        }
+        let take_start = self
+            .hidden_older_entries
+            .len()
+            .saturating_sub(HISTORY_PAGE_SIZE);
+        let mut page: Vec<ChatEntry> = self.hidden_older_entries.drain(take_start..).collect();
+        let old_entries = std::mem::take(&mut self.entries);
+        page.extend(old_entries);
+        self.entries = page;
+        self.render_cache.clear();
+        self.usage_cache.invalidate_entries();
+        true
+    }
+
+    /// Replaces in-memory `history` with compacted messages, writes a JSONL checkpoint, and shows a notice.
+    pub fn apply_compacted_context(
+        &mut self,
+        summary: String,
+        compacted_messages: Vec<Message>,
+        dropped_count: usize,
+    ) {
+        let kept_count = compacted_messages.len().saturating_sub(1);
+        let kept_disk_idx = self.persisted_turn_count.saturating_sub(kept_count);
+        if !self.secret_mode
+            && let (Some(store), Some(id)) = (&self.session_store, &self.active_session_id)
+        {
+            let _ = store.append_compacted(id, &summary, kept_disk_idx);
+        }
+        self.history = compacted_messages;
+        let est_tokens = estimate_history_tokens(&self.cached_system_prompt, &self.history);
+        self.last_usage = Some(TokenUsage {
+            input_tokens: est_tokens,
+            ..Default::default()
+        });
+        self.push_system(format!(
+            "🗜 Context compacted ({dropped_count} earlier messages summarized; {kept_count} recent messages retained)."
+        ));
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
@@ -463,6 +638,7 @@ impl AppState {
 
     /// Refreshes provider list and status notice after saving Setup Wizard edits.
     pub fn refresh_after_config_change(&mut self) {
+        self.picker.cache.clear();
         self.picker
             .sync_providers(&self.config, &self.dotenv, &self.auth);
         self.setup.sync_providers(&self.config);
@@ -501,6 +677,7 @@ impl AppState {
         match store.load_session(session_id) {
             Ok(loaded) => {
                 self.history = loaded.to_messages();
+                self.persisted_turn_count = loaded.turns.len();
                 let mut restored_entries: Vec<ChatEntry> = Vec::new();
                 for t in loaded.turns {
                     match t.role {
@@ -576,13 +753,22 @@ impl AppState {
                         }),
                     }
                 }
-                self.entries = restored_entries;
+                if restored_entries.len() > HISTORY_PAGE_SIZE {
+                    let keep_start = restored_entries.len() - HISTORY_PAGE_SIZE;
+                    self.entries = restored_entries.split_off(keep_start);
+                    self.hidden_older_entries = restored_entries;
+                } else {
+                    self.hidden_older_entries.clear();
+                    self.entries = restored_entries;
+                }
                 self.render_cache.clear();
                 self.usage_cache.invalidate_entries();
                 self.active_session_id = Some(loaded.meta.id);
+                self.pending_images.clear();
                 if !loaded.meta.cwd.is_empty() {
                     self.current_cwd = loaded.meta.cwd;
                 }
+                self.refresh_workspace_context();
                 self.secret_mode = false;
                 self.scroll_from_bottom = 0;
                 self.last_usage = None;
@@ -806,10 +992,14 @@ impl AppState {
     pub fn clear_chat(&mut self) {
         self.history.clear();
         self.entries.clear();
+        self.hidden_older_entries.clear();
+        self.pending_images.clear();
+        self.persisted_turn_count = 0;
         self.render_cache.clear();
         self.usage_cache.invalidate_entries();
         self.active_session_id = None;
         self.current_cwd = self.launch_cwd.clone();
+        self.refresh_workspace_context();
         self.last_usage = None;
         self.session_usage = TokenUsage::default();
         self.session_turns = 0;
@@ -840,10 +1030,15 @@ impl AppState {
     }
 
     pub fn scroll_up(&mut self, lines: u16) {
-        self.scroll_from_bottom = self
-            .scroll_from_bottom
-            .saturating_add(lines)
-            .min(self.max_scroll);
+        let paged = self.scroll_from_bottom >= self.max_scroll
+            && !self.hidden_older_entries.is_empty()
+            && self.load_older_history_page();
+        let next = self.scroll_from_bottom.saturating_add(lines);
+        self.scroll_from_bottom = if paged {
+            next
+        } else {
+            next.min(self.max_scroll)
+        };
     }
 
     pub fn scroll_down(&mut self, lines: u16) {
@@ -862,6 +1057,17 @@ impl AppState {
         }
     }
 
+    pub fn drag_composer_selection(&mut self, col: u16, row: u16) -> bool {
+        if let Some(area) = self.hitboxes.composer_text_area
+            && row == area.y
+        {
+            self.composer
+                .drag_select_to_click(area.x, col, self.hitboxes.composer_h_scroll);
+            return true;
+        }
+        false
+    }
+
     /// Processes a left mouse click against recorded [`UiHitboxes`].
     pub fn handle_left_click(&mut self, col: u16, row: u16) -> Option<ClickAction> {
         let pos = Position::new(col, row);
@@ -871,6 +1077,22 @@ impl AppState {
                 if rect.contains(pos) {
                     return Some(ClickAction::ApprovalAction(*action));
                 }
+            }
+            return None;
+        }
+
+        if self.release_notes.open {
+            if self
+                .hitboxes
+                .release_notes_close_btn
+                .is_some_and(|r| r.contains(pos))
+                || self
+                    .hitboxes
+                    .release_notes_modal
+                    .is_some_and(|m| !m.contains(pos))
+            {
+                self.release_notes.close();
+                return Some(ClickAction::Redraw);
             }
             return None;
         }
@@ -909,12 +1131,6 @@ impl AppState {
         }
 
         if self.setup.open {
-            for (rect, cmd) in &self.hitboxes.footer_actions {
-                if rect.contains(pos) && *cmd == "/help" {
-                    self.help.toggle(ScreenContext::SetupWizard);
-                    return Some(ClickAction::Redraw);
-                }
-            }
             for (rect, action) in &self.hitboxes.setup_actions {
                 if rect.contains(pos) {
                     return Some(ClickAction::SetupAction(*action));
@@ -933,6 +1149,66 @@ impl AppState {
             }
             if self.hitboxes.setup_modal.is_some_and(|m| !m.contains(pos)) {
                 return Some(ClickAction::SetupAction("setup_save"));
+            }
+            for (rect, cmd) in &self.hitboxes.footer_actions {
+                if rect.contains(pos) && *cmd == "/help" {
+                    self.help.toggle(ScreenContext::SetupWizard);
+                    return Some(ClickAction::Redraw);
+                }
+            }
+            return None;
+        }
+
+        if self.mcp_modal.open {
+            for (rect, action) in &self.hitboxes.mcp_actions {
+                if rect.contains(pos) {
+                    let act = *action;
+                    if act == "mcp:close" {
+                        self.mcp_modal.close();
+                        return Some(ClickAction::Redraw);
+                    }
+                    return Some(ClickAction::McpAction(act));
+                }
+            }
+            if self.hitboxes.mcp_modal.is_some_and(|m| !m.contains(pos)) {
+                self.mcp_modal.close();
+                return Some(ClickAction::Redraw);
+            }
+            for (rect, idx) in &self.hitboxes.mcp_rows {
+                if rect.contains(pos) {
+                    self.mcp_modal.selected_idx = *idx;
+                    self.mcp_modal.status_line.clear();
+                    return Some(ClickAction::Redraw);
+                }
+            }
+            return None;
+        }
+
+        if self.skills_modal.open {
+            for (rect, action) in &self.hitboxes.skills_actions {
+                if rect.contains(pos) {
+                    let act = *action;
+                    if act == "skills:close" {
+                        self.skills_modal.close();
+                        return Some(ClickAction::Redraw);
+                    }
+                    return Some(ClickAction::SkillsAction(act));
+                }
+            }
+            if self
+                .hitboxes
+                .skills_modal
+                .is_some_and(|m| !m.contains(pos))
+            {
+                self.skills_modal.close();
+                return Some(ClickAction::Redraw);
+            }
+            for (rect, idx) in &self.hitboxes.skills_rows {
+                if rect.contains(pos) {
+                    self.skills_modal.selected_idx = *idx;
+                    self.skills_modal.status_line.clear();
+                    return Some(ClickAction::Redraw);
+                }
             }
             return None;
         }
@@ -967,12 +1243,6 @@ impl AppState {
         }
 
         if self.sessions_picker.open {
-            for (rect, cmd) in &self.hitboxes.footer_actions {
-                if rect.contains(pos) && *cmd == "/help" {
-                    self.help.toggle(ScreenContext::SessionPicker);
-                    return Some(ClickAction::Redraw);
-                }
-            }
             if self
                 .hitboxes
                 .sessions_cwd_toggle
@@ -1020,6 +1290,12 @@ impl AppState {
             {
                 self.sessions_picker.close();
                 return Some(ClickAction::Redraw);
+            }
+            for (rect, cmd) in &self.hitboxes.footer_actions {
+                if rect.contains(pos) && *cmd == "/help" {
+                    self.help.toggle(ScreenContext::SessionPicker);
+                    return Some(ClickAction::Redraw);
+                }
             }
             if let Some(search_rect) = self.hitboxes.sessions_search_area {
                 if search_rect.contains(pos) {
@@ -1133,6 +1409,15 @@ impl AppState {
                 return Some(ClickAction::Redraw);
             }
 
+            if self
+                .hitboxes
+                .picker_modal
+                .is_some_and(|modal| !modal.contains(pos))
+            {
+                self.close_picker();
+                return Some(ClickAction::Redraw);
+            }
+
             for (rect, cmd) in &self.hitboxes.footer_actions {
                 if rect.contains(pos) && *cmd == "/help" {
                     self.help.toggle(ScreenContext::ModelPicker);
@@ -1169,22 +1454,7 @@ impl AppState {
                 return Some(ClickAction::Redraw);
             }
 
-            if self
-                .hitboxes
-                .picker_modal
-                .is_some_and(|modal| !modal.contains(pos))
-            {
-                self.close_picker();
-                return Some(ClickAction::Redraw);
-            }
-
             return None;
-        }
-
-        if !self.is_streaming && self.hitboxes.model_badge.is_some_and(|r| r.contains(pos)) {
-            let profile = self.active_profile.clone();
-            self.open_model_picker(&profile, "");
-            return Some(ClickAction::OpenModelPicker(profile));
         }
 
         if self.usage_open {
@@ -1198,6 +1468,12 @@ impl AppState {
                 return Some(ClickAction::Redraw);
             }
             return None;
+        }
+
+        if !self.is_streaming && self.hitboxes.model_badge.is_some_and(|r| r.contains(pos)) {
+            let profile = self.active_profile.clone();
+            self.open_model_picker(&profile, "");
+            return Some(ClickAction::OpenModelPicker(profile));
         }
 
         if self.hitboxes.usage_badge.is_some_and(|r| r.contains(pos)) {
@@ -1222,6 +1498,17 @@ impl AppState {
         if self.hitboxes.mode_badge.is_some_and(|r| r.contains(pos)) {
             self.cycle_permission_mode();
             return Some(ClickAction::CyclePermissionMode);
+        }
+
+        if self
+            .hitboxes
+            .load_older_banner
+            .is_some_and(|r| r.contains(pos))
+        {
+            if self.load_older_history_page() {
+                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(10);
+            }
+            return Some(ClickAction::Redraw);
         }
 
         if self.hitboxes.thinking_rows.iter().any(|r| r.contains(pos)) {
@@ -1291,6 +1578,14 @@ impl AppState {
             }
         }
 
+        for (rect, idx) in &self.hitboxes.pending_image_chips {
+            if rect.contains(pos) {
+                let i = *idx;
+                self.remove_pending_image(i);
+                return Some(ClickAction::Redraw);
+            }
+        }
+
         if self
             .hitboxes
             .composer_text_area
@@ -1307,7 +1602,11 @@ impl AppState {
     pub fn submit_input(&mut self) -> Option<SubmitAction> {
         let trimmed = self.composer.text.trim().to_string();
         if trimmed.is_empty() {
-            return None;
+            if self.pending_images.is_empty() || self.is_streaming {
+                return None;
+            }
+            let default_prompt = "Please inspect the attached image(s).".to_string();
+            return self.submit_user_prompt(default_prompt.clone(), default_prompt);
         }
         if self.is_streaming
             && !trimmed.starts_with("/quit")
@@ -1320,6 +1619,7 @@ impl AppState {
 
         let resolved_slash = if trimmed.starts_with('/')
             && !trimmed.contains(' ')
+            && self.skills.find(&trimmed).is_none()
             && !SLASH_COMMANDS.iter().any(|(c, _)| *c == trimmed)
             && !matches!(
                 trimmed.as_str(),
@@ -1338,8 +1638,15 @@ impl AppState {
         if resolved_slash.starts_with('/') {
             return self.handle_slash_command(&resolved_slash);
         }
-        let trimmed = resolved_slash;
+        let text = resolved_slash;
+        self.submit_user_prompt(text.clone(), text)
+    }
 
+    fn submit_user_prompt(
+        &mut self,
+        display_text: String,
+        wire_text: String,
+    ) -> Option<SubmitAction> {
         let target_spec = format!("{}:{}", self.active_profile, self.active_model);
         let (profile_name, profile, model) = match self.config.resolve_target(Some(&target_spec)) {
             Ok((name, prof, model)) => (name.to_string(), prof.clone(), model),
@@ -1359,26 +1666,58 @@ impl AppState {
                 }
             };
 
+        let images = std::mem::take(&mut self.pending_images);
+        let wire_msg = if images.is_empty() {
+            Message::user(&wire_text)
+        } else {
+            Message::user_with_images(
+                &wire_text,
+                images
+                    .iter()
+                    .map(|img| {
+                        (
+                            img.media_type.clone(),
+                            img.data_base64.clone(),
+                            Some(img.label.clone()),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let ui_display = if images.is_empty() {
+            display_text
+        } else {
+            let labels: Vec<String> = images
+                .iter()
+                .map(|i| format!("[🖼 {} ({}x{})]", i.label, i.width, i.height))
+                .collect();
+            format!("{}\n{display_text}", labels.join(" "))
+        };
         if !self.secret_mode {
             if let Some(store) = &self.session_store {
                 if self.active_session_id.is_none() {
-                    if let Ok(meta) =
-                        store.create_session(&trimmed, &self.current_cwd, &profile_name, &model)
-                    {
+                    if let Ok(meta) = store.create_session(
+                        &ui_display,
+                        &self.current_cwd,
+                        &profile_name,
+                        &model,
+                    ) {
                         self.active_session_id = Some(meta.id);
                     }
                 }
                 if let Some(id) = &self.active_session_id {
-                    let _ = store.append_turn(id, Role::User, "", &trimmed);
+                    if store.append_message(id, &wire_msg).is_ok() {
+                        self.persisted_turn_count += 1;
+                    }
                 }
             }
         }
 
-        self.history.push(Message::user(&trimmed));
+        self.history.push(wire_msg);
         self.entries.push(ChatEntry {
             role: ChatRole::User,
             thinking: String::new(),
-            content: trimmed,
+            content: ui_display,
             tool_calls: Vec::new(),
         });
         self.entries.push(ChatEntry {
@@ -1404,7 +1743,7 @@ impl AppState {
             api_key,
             model,
             cwd,
-            system_prompt: CHAT_SYSTEM_PROMPT.to_string(),
+            system_prompt: self.cached_system_prompt.clone(),
             history: self.history.clone(),
         })
     }
@@ -1418,7 +1757,6 @@ impl AppState {
                 {
                     last.thinking.push_str(&delta);
                 }
-                self.scroll_from_bottom = 0;
             }
             AgentUiEvent::TextDelta(delta) => {
                 if let Some(last) = self.entries.last_mut()
@@ -1432,7 +1770,6 @@ impl AppState {
                     }
                     last.content.push_str(&delta);
                 }
-                self.scroll_from_bottom = 0;
             }
             AgentUiEvent::Usage(usage) => {
                 self.last_usage = Some(usage);
@@ -1469,7 +1806,6 @@ impl AppState {
                         expanded: false,
                     });
                 }
-                self.scroll_from_bottom = 0;
             }
             AgentUiEvent::ApprovalNeeded(req) => {
                 self.status_notice = format!("Approve {}? (y/a/n)", req.preview.tool_name);
@@ -1491,11 +1827,10 @@ impl AppState {
                         while cut < card.output.len() && !card.output.is_char_boundary(cut) {
                             cut += 1;
                         }
-                        card.output = card.output[cut..].to_string();
+                        card.output.drain(..cut);
                     }
                     card.expanded = true;
                 }
-                self.scroll_from_bottom = 0;
             }
             AgentUiEvent::ToolFinished {
                 id,
@@ -1520,19 +1855,30 @@ impl AppState {
                     card.expanded = is_error || diff.is_some();
                     card.diff = diff;
                 }
-                self.scroll_from_bottom = 0;
             }
             AgentUiEvent::MessageProduced(msg) => {
                 let is_tool = msg.role == Role::Tool;
                 if !self.secret_mode
                     && let (Some(store), Some(id)) = (&self.session_store, &self.active_session_id)
+                    && store.append_message(id, &msg).is_ok()
                 {
-                    let _ = store.append_message(id, &msg);
+                    self.persisted_turn_count += 1;
                 }
                 self.history.push(msg);
                 if is_tool {
                     self.turn_usage_counted = false;
                 }
+            }
+            AgentUiEvent::ContextCompacted {
+                summary,
+                compacted_messages,
+                dropped_count,
+                ..
+            } => {
+                self.apply_compacted_context(summary, compacted_messages, dropped_count);
+            }
+            AgentUiEvent::StatusNotice(notice) => {
+                self.status_notice = notice;
             }
             AgentUiEvent::Completed { stop_reason, .. } => {
                 self.is_streaming = false;
@@ -1596,6 +1942,7 @@ impl AppState {
         self.pending_approval = None;
         self.accumulator = None;
         self.needs_paragraph_break = false;
+        self.finalize_incomplete_tool_calls("Interrupted by stream error.");
         self.pop_unanswered_user_turn();
         self.push_system(format!("Stream error: {err}"));
         self.status_notice = "Error".into();
@@ -1609,6 +1956,7 @@ impl AppState {
         self.pending_approval = None;
         self.accumulator = None;
         self.needs_paragraph_break = false;
+        self.finalize_incomplete_tool_calls("Cancelled by user.");
         self.pop_unanswered_user_turn();
 
         if let Some(last) = self.entries.last_mut() {
@@ -1621,6 +1969,65 @@ impl AppState {
             }
         }
         self.status_notice = "Cancelled".into();
+    }
+
+    fn finalize_incomplete_tool_calls(&mut self, reason: &str) {
+        if let Some(last) = self.entries.last_mut()
+            && last.role == ChatRole::Assistant
+        {
+            for card in &mut last.tool_calls {
+                if card.status == ToolCardStatus::Running {
+                    card.status = ToolCardStatus::Error;
+                    card.summary = format!("{} cancelled", card.name);
+                }
+            }
+        }
+        if let Some(slot) = self.render_cache.last_mut() {
+            *slot = None;
+        }
+
+        let mut done_ids = Vec::new();
+        let mut assistant_calls = None;
+        for msg in self.history.iter().rev() {
+            match msg.role {
+                Role::Tool => {
+                    for b in &msg.content {
+                        if let ContentBlock::ToolResult { tool_call_id, .. } = b {
+                            done_ids.push(tool_call_id.clone());
+                        }
+                    }
+                }
+                Role::Assistant => {
+                    let calls: Vec<String> = msg
+                        .content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::ToolCall { id, .. } => Some(id.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    assistant_calls = Some(calls);
+                    break;
+                }
+                Role::User | Role::System => break,
+            }
+        }
+
+        if let Some(calls) = assistant_calls {
+            for id in calls {
+                if !done_ids.iter().any(|d| d == &id) {
+                    let tool_msg = Message::tool_result(id, reason, true);
+                    if !self.secret_mode
+                        && let (Some(store), Some(id)) =
+                            (&self.session_store, &self.active_session_id)
+                        && store.append_message(id, &tool_msg).is_ok()
+                    {
+                        self.persisted_turn_count += 1;
+                    }
+                    self.history.push(tool_msg);
+                }
+            }
+        }
     }
 
     fn finish_stream(&mut self) {
@@ -1638,7 +2045,9 @@ impl AppState {
                                 .map(|e| e.thinking.as_str())
                                 .unwrap_or("");
                             let text = msg.text();
-                            let _ = store.append_turn(id, Role::Assistant, thinking, &text);
+                            if store.append_turn(id, Role::Assistant, thinking, &text).is_ok() {
+                                self.persisted_turn_count += 1;
+                            }
                         }
                     }
                     self.history.push(msg);
@@ -1676,6 +2085,7 @@ impl AppState {
         match cmd {
             "/quit" | "/exit" => return Some(SubmitAction::Quit),
             "/new" | "/clear" => self.clear_chat(),
+            "/compact" => return self.handle_compact_command(arg),
             "/thinking" => self.toggle_thinking(),
             "/secret" => self.toggle_secret_mode(),
             "/normal" => {
@@ -1686,6 +2096,11 @@ impl AppState {
                 }
             }
             "/sessions" | "/resume" => self.open_session_picker(),
+            "/skills" => {
+                self.refresh_workspace_context();
+                self.skills_modal.open_modal();
+            }
+            "/mcp" => return Some(SubmitAction::OpenMcp),
             "/services" => self.services_modal.open_modal(),
             "/setup" => {
                 self.setup.open_with(&self.config, false);
@@ -1697,14 +2112,73 @@ impl AppState {
             "/auto" => self.set_permission_mode(PermissionMode::Auto),
             "/yolo" => self.set_permission_mode(PermissionMode::Yolo),
             "/update" => return Some(SubmitAction::CheckForUpdates),
+            "/whatsnew" | "/release" => {
+                let saved = load_last_release_notes(&self.paths.last_release_notes_file());
+                self.release_notes
+                    .open_for_version(env!("CARGO_PKG_VERSION"), saved);
+            }
+            "/image" => match self.attach_image_from_path(arg) {
+                Ok(msg) => self.push_system(msg),
+                Err(err) => self.push_system(format!("Image attach error: {err}")),
+            },
             "/model" => return self.handle_model_command(arg),
             other => {
+                if let Ok((entry, body)) = self.skills.read_skill_body(other) {
+                    let display = if arg.is_empty() {
+                        format!("/{}", entry.name)
+                    } else {
+                        format!("/{} {arg}", entry.name)
+                    };
+                    let wire = if arg.is_empty() {
+                        format!("Follow this loaded skill `{}`:\n\n{body}", entry.name)
+                    } else {
+                        format!(
+                            "Follow this loaded skill `{}`:\n\n{body}\n\nUser request: {arg}",
+                            entry.name
+                        )
+                    };
+                    return self.submit_user_prompt(display, wire);
+                }
                 self.push_system(format!(
                     "Unknown command '{other}'. Press Ctrl+H or type /help for options."
                 ));
             }
         }
         None
+    }
+
+    fn handle_compact_command(&mut self, arg: &str) -> Option<SubmitAction> {
+        if self.is_streaming {
+            self.push_system("Cannot run /compact while a response is streaming.");
+            return None;
+        }
+        let focus = (!arg.trim().is_empty()).then(|| arg.trim().to_string());
+        let target_spec = format!("{}:{}", self.active_profile, self.active_model);
+        let (profile_name, profile, model) = match self.config.resolve_target(Some(&target_spec)) {
+            Ok((name, prof, model)) => (name.to_string(), prof.clone(), model),
+            Err(err) => {
+                self.push_system(format!("Error: {err}"));
+                return None;
+            }
+        };
+        let api_key =
+            match profile.resolve_api_key_with_sources(&profile_name, &self.dotenv, &self.auth) {
+                Ok((key, _)) => key,
+                Err(err) => {
+                    self.push_system(format!("Error: {err} (run /setup to configure)"));
+                    return None;
+                }
+            };
+        Some(SubmitAction::Compact {
+            profile_name,
+            profile,
+            api_key,
+            model,
+            cwd: PathBuf::from(&self.current_cwd),
+            system_prompt: self.cached_system_prompt.clone(),
+            history: self.history.clone(),
+            focus,
+        })
     }
 
     fn handle_model_command(&mut self, arg: &str) -> Option<SubmitAction> {
@@ -2179,5 +2653,238 @@ mod tests {
         assert_eq!(state.current_cwd, r"C:\Github\g-code");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn cancel_stream_resolves_dangling_tool_calls_and_stops_running_cards() {
+        let mut state = test_state();
+        state.composer.set("Run check");
+        assert!(state.submit_input().is_some());
+
+        let assistant_tool_msg = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: Default::default(),
+            }],
+        };
+        state.on_agent_event(AgentUiEvent::MessageProduced(assistant_tool_msg));
+        state.on_agent_event(AgentUiEvent::ToolStarted {
+            id: "call_1".into(),
+            name: "read_file".into(),
+            target: "Cargo.toml".into(),
+        });
+
+        state.cancel_stream();
+        assert!(!state.is_streaming);
+
+        // Running tool card transitions to Error so spinner never stays stuck.
+        let card = &state.entries.last().unwrap().tool_calls[0];
+        assert_eq!(card.status, ToolCardStatus::Error);
+
+        // History ends with a matching ToolResult for call_1.
+        let last_msg = state.history.last().unwrap();
+        assert_eq!(last_msg.role, Role::Tool);
+        assert!(matches!(
+            &last_msg.content[0],
+            ContentBlock::ToolResult { tool_call_id, is_error: true, .. } if tool_call_id == "call_1"
+        ));
+    }
+
+    #[test]
+    fn usage_modal_blocks_clicks_on_header_model_badge_underneath() {
+        let mut state = test_state();
+        state.usage_open = true;
+        state.hitboxes.usage_modal = Some(Rect::new(10, 4, 60, 14));
+        state.hitboxes.model_badge = Some(Rect::new(20, 0, 30, 1));
+
+        let action = state.handle_left_click(25, 0);
+        assert_eq!(action, Some(ClickAction::Redraw));
+        assert!(!state.usage_open);
+        assert!(!state.picker.open);
+    }
+
+    #[test]
+    fn resume_pages_long_history_and_loads_older_pages_on_demand() {
+        let dir =
+            std::env::temp_dir().join(format!("g_code_paging_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(dir.clone());
+        let meta = store
+            .create_session("Long history", &dir.display().to_string(), "nvidia", "m1")
+            .unwrap();
+        for i in 0..95 {
+            store
+                .append_turn(&meta.id, Role::User, "", &format!("msg {i}"))
+                .unwrap();
+        }
+
+        let mut opts = TuiLaunchOptions::default();
+        opts.resume_session_id = Some(meta.id.clone());
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            install_dir: dir.clone(),
+        };
+        let mut state = AppState::new(
+            AppConfig::default(),
+            BTreeMap::new(),
+            AuthStore::default(),
+            paths,
+            dir.display().to_string(),
+            true,
+            &opts,
+        );
+        state.session_store = Some(store);
+        state.resume_session(&meta.id);
+
+        assert_eq!(state.entries.len(), HISTORY_PAGE_SIZE);
+        assert_eq!(state.hidden_older_entries.len(), 95 - HISTORY_PAGE_SIZE);
+        assert_eq!(state.entries.first().unwrap().content, "msg 55");
+
+        // Scroll up at top automatically pages older entries in cleanly
+        state.max_scroll = 10;
+        state.scroll_from_bottom = 10;
+        state.scroll_up(3);
+        assert_eq!(state.entries.len(), HISTORY_PAGE_SIZE * 2);
+        assert_eq!(state.hidden_older_entries.len(), 15);
+        assert_eq!(state.entries.first().unwrap().content, "msg 15");
+
+        // Loading remaining older entries clears hidden pool
+        assert!(state.load_older_history_page());
+        assert_eq!(state.entries.len(), 95);
+        assert!(state.hidden_older_entries.is_empty());
+        assert_eq!(state.entries.first().unwrap().content, "msg 0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_compacted_event_updates_history_and_usage_and_persists() {
+        let dir =
+            std::env::temp_dir().join(format!("g_code_tui_compact_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(dir.clone());
+        let meta = store
+            .create_session("Compact UI", &dir.display().to_string(), "nvidia", "m1")
+            .unwrap();
+        for i in 0..8 {
+            store
+                .append_turn(&meta.id, Role::User, "", &format!("turn {i}"))
+                .unwrap();
+        }
+
+        let mut state = test_state();
+        state.session_store = Some(store.clone());
+        state.active_session_id = Some(meta.id.clone());
+        state.persisted_turn_count = 8;
+
+        let seed = Message::user("[Compacted Earlier Context]\nSummary here");
+        let tail = vec![Message::user("turn 6"), Message::user("turn 7")];
+        let mut compacted_msgs = vec![seed];
+        compacted_msgs.extend(tail);
+
+        state.on_agent_event(AgentUiEvent::ContextCompacted {
+            summary: "Summary here".into(),
+            compacted_messages: compacted_msgs,
+            dropped_count: 6,
+            kept_count: 2,
+        });
+
+        assert_eq!(state.history.len(), 3);
+        assert!(state
+            .entries
+            .last()
+            .unwrap()
+            .content
+            .contains("Context compacted"));
+
+        let reloaded = store.load_session(&meta.id).unwrap();
+        assert_eq!(reloaded.turns.len(), 8);
+        let loaded_msgs = reloaded.to_messages();
+        assert_eq!(loaded_msgs.len(), 3);
+        assert!(loaded_msgs[0].text().contains("Summary here"));
+        assert_eq!(loaded_msgs[1].text(), "turn 6");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_attachment_renders_chip_and_sends_multimodal_user_message() {
+        let mut state = test_state();
+        state
+            .attach_image(EncodedImage {
+                media_type: "image/png".into(),
+                data_base64: "AAAA".into(),
+                label: "shot.png".into(),
+                width: 640,
+                height: 480,
+                encoded_bytes: 3,
+            })
+            .unwrap();
+        assert_eq!(state.pending_images.len(), 1);
+
+        // Empty composer + attached image submits default vision prompt cleanly
+        let action = state.submit_input();
+        assert!(matches!(action, Some(SubmitAction::StartAgent { .. })));
+        assert!(state.pending_images.is_empty());
+        let last_user = state
+            .history
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .unwrap();
+        assert!(last_user
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { media_type, .. } if media_type == "image/png")));
+    }
+
+    #[test]
+    fn pending_release_notes_auto_opens_modal_on_boot_and_consumes_file() {
+        let dir =
+            std::env::temp_dir().join(format!("g_code_boot_notes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            install_dir: dir.clone(),
+        };
+        let rel = g_code_core::updater::ReleaseInfo {
+            tag_name: "v0.3.0".into(),
+            version: g_code_core::updater::SemVer::parse("0.3.0").unwrap(),
+            html_url: "https://example.invalid/v0.3.0".into(),
+            asset_name: "g-code.exe".into(),
+            asset_url: "https://example.invalid/g-code.exe".into(),
+            asset_size: 100,
+            sha256_url: None,
+            name: "v0.3.0 Release".into(),
+            body: "## Added\n- MCP\n- Image paste".into(),
+        };
+        g_code_core::save_release_notes_after_update(
+            &paths.pending_release_notes_file(),
+            &paths.last_release_notes_file(),
+            "0.2.1",
+            &rel,
+        )
+        .unwrap();
+
+        let state = AppState::new(
+            AppConfig::default(),
+            BTreeMap::new(),
+            AuthStore::default(),
+            paths.clone(),
+            dir.display().to_string(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+        assert!(state.release_notes.open);
+        assert_eq!(
+            state.release_notes.notes.as_ref().unwrap().from_version,
+            "0.2.1"
+        );
+        assert!(!paths.pending_release_notes_file().exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

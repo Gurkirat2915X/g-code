@@ -14,16 +14,18 @@ use ratatui::widgets::{
 use g_code_core::PermissionMode;
 
 use crate::app::{
-    AppState, CHAT_SYSTEM_PROMPT, CachedEntryRender, ChatEntry, ChatRole, ToolCallCard,
-    ToolCardStatus, UiHitboxes,
+    AppState, CachedEntryRender, ChatEntry, ChatRole, ToolCallCard, ToolCardStatus, UiHitboxes,
 };
 use crate::approval;
 use crate::help;
 use crate::markdown;
+use crate::mcp_ui;
 use crate::picker;
+use crate::release_notes_ui;
 use crate::services_ui;
 use crate::sessions;
 use crate::setup;
+use crate::skills_ui;
 use crate::splash::LOGO_LINES;
 use crate::usage;
 use crate::widgets::{self, Theme};
@@ -36,10 +38,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     let theme = Theme::for_mode(state.secret_mode);
 
     let matches = state.matching_commands();
+    let attach_h: u16 = if state.pending_images.is_empty() { 0 } else { 1 };
 
     let chunks = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(6),
+        Constraint::Length(attach_h),
         Constraint::Length(3),
         Constraint::Length(1),
     ])
@@ -53,15 +57,22 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         render_chat(frame, chunks[1], state, &theme);
     }
 
-    render_composer(frame, chunks[2], state, &theme);
-    render_footer(frame, chunks[3], state, &theme);
+    if attach_h > 0 {
+        render_pending_images_strip(frame, chunks[2], state, &theme);
+    }
+
+    render_composer(frame, chunks[3], state, &theme);
+    render_footer(frame, chunks[4], state, &theme);
 
     let any_modal = state.picker.open
         || state.sessions_picker.open
         || state.setup.open
         || state.help.open
+        || state.release_notes.open
         || state.usage_open
         || state.services_modal.open
+        || state.skills_modal.open
+        || state.mcp_modal.open
         || state.pending_approval.is_some();
 
     if !matches.is_empty() && !any_modal {
@@ -69,8 +80,8 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         let palette_h = FIXED_PALETTE_H.min(chunks[1].height);
         if palette_h >= 4 {
             let anchor_y = chunks[2].y.saturating_sub(palette_h);
-            let palette_w = chunks[2].width.min(78).max(32.min(chunks[2].width));
-            let palette_area = Rect::new(chunks[2].x, anchor_y, palette_w, palette_h);
+            let palette_w = chunks[3].width.min(78).max(32.min(chunks[3].width));
+            let palette_area = Rect::new(chunks[3].x, anchor_y, palette_w, palette_h);
             render_command_palette(
                 frame,
                 palette_area,
@@ -120,8 +131,17 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         help::render_help(frame, &state.help, &theme, &mut state.hitboxes);
     }
 
+    if state.release_notes.open {
+        release_notes_ui::render_release_notes_modal(
+            frame,
+            &mut state.release_notes,
+            &theme,
+            &mut state.hitboxes,
+        );
+    }
+
     if state.usage_open {
-        usage::render_usage_modal(frame, state, CHAT_SYSTEM_PROMPT, &theme);
+        usage::render_usage_modal_for_state(frame, state, &theme);
     }
 
     if state.services_modal.open {
@@ -132,6 +152,20 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
             &theme,
             &mut state.hitboxes,
         );
+    }
+
+    if state.skills_modal.open {
+        skills_ui::render_skills_modal(
+            frame,
+            &mut state.skills_modal,
+            &state.skills,
+            &theme,
+            &mut state.hitboxes,
+        );
+    }
+
+    if state.mcp_modal.open {
+        mcp_ui::render_mcp_modal(frame, &mut state.mcp_modal, &theme, &mut state.hitboxes);
     }
 
     if let Some(pending) = &state.pending_approval {
@@ -173,20 +207,31 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
         PermissionMode::Yolo => theme.error,
     };
 
-    let mode_x = area.x + brand_w + 2;
-    let mode_w = mode_text.chars().count() as u16;
-    state.hitboxes.mode_badge = Some(Rect::new(mode_x, area.y, mode_w, 1));
-
-    let model_x = mode_x + mode_w + 2;
-    let model_w = model_text.chars().count() as u16;
-    state.hitboxes.model_badge = Some(Rect::new(model_x, area.y, model_w, 1));
-
     let top_row = Rect::new(area.x, area.y, area.width, 1);
     let header_cols = Layout::horizontal([
         Constraint::Min(1),
         Constraint::Length(version_w.min(area.width)),
     ])
     .split(top_row);
+    let avail_end = header_cols[0].x + header_cols[0].width;
+
+    let mode_x = area.x + brand_w + 2;
+    let mode_w = mode_text.chars().count() as u16;
+    if mode_x < avail_end {
+        state.hitboxes.mode_badge =
+            Some(Rect::new(mode_x, area.y, mode_w.min(avail_end - mode_x), 1));
+    }
+
+    let model_x = mode_x + mode_w + 2;
+    let model_w = model_text.chars().count() as u16;
+    if model_x < avail_end {
+        state.hitboxes.model_badge = Some(Rect::new(
+            model_x,
+            area.y,
+            model_w.min(avail_end - model_x),
+            1,
+        ));
+    }
 
     let running_svcs = state.services.running_count();
     let mut bar_spans = vec![
@@ -343,10 +388,11 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
     let mut active_entry_render: Option<(
         usize,
         Vec<Line<'static>>,
+        u16,
+        Vec<u16>,
         Option<usize>,
         Vec<(usize, usize)>,
     )> = None;
-    let mut total_line_hint = entries_len.saturating_sub(1);
 
     for (idx, entry) in state.entries.iter().enumerate() {
         let is_active = state.is_streaming && idx + 1 == entries_len;
@@ -376,6 +422,8 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
                     inner_width,
                     theme,
                 );
+                let (wrapped_rows, line_positions) =
+                    measure_wrapped_lines(&rendered, inner_width as usize);
                 state.render_cache[idx] = Some(CachedEntryRender {
                     role: entry.role,
                     md_width: inner_width,
@@ -385,12 +433,11 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
                     content_len: entry.content.len(),
                     tool_sig,
                     lines: rendered,
+                    wrapped_rows: wrapped_rows.max(1),
+                    line_positions,
                     thinking_header_rel,
                     tool_header_rels,
                 });
-            }
-            if let Some(c) = &state.render_cache[idx] {
-                total_line_hint += c.lines.len();
             }
         } else {
             state.render_cache[idx] = None;
@@ -402,92 +449,182 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
                 inner_width,
                 theme,
             );
-            total_line_hint += rendered.len();
-            active_entry_render = Some((idx, rendered, thinking_header_rel, tool_header_rels));
+            let (wrapped_rows, line_positions) =
+                measure_wrapped_lines(&rendered, inner_width as usize);
+            active_entry_render = Some((
+                idx,
+                rendered,
+                wrapped_rows.max(1),
+                line_positions,
+                thinking_header_rel,
+                tool_header_rels,
+            ));
         }
     }
 
-    let mut lines: Vec<Line<'_>> = Vec::with_capacity(total_line_hint);
-    let mut thinking_header_indices: Vec<usize> = Vec::new();
-    let mut tool_header_indices: Vec<(usize, usize, usize)> = Vec::new();
-
+    let banner_rows = if !state.hidden_older_entries.is_empty() {
+        2usize
+    } else {
+        0usize
+    };
+    let mut entry_spans: Vec<(usize, usize)> = Vec::with_capacity(entries_len);
+    let mut cursor_row = banner_rows;
     for idx in 0..entries_len {
         if idx > 0 {
-            lines.push(Line::default());
+            cursor_row += 1;
         }
-        let base_idx = lines.len();
-        if let Some(cached) = &state.render_cache[idx] {
-            if let Some(rel) = cached.thinking_header_rel {
-                thinking_header_indices.push(base_idx + rel);
-            }
-            for &(rel, tool_idx) in &cached.tool_header_rels {
-                tool_header_indices.push((base_idx + rel, idx, tool_idx));
-            }
-            for line in &cached.lines {
-                lines.push(borrow_line(line));
-            }
-        } else if let Some((active_idx, rendered, thinking_rel, tool_rels)) = &active_entry_render
+        let rows = if let Some(c) = &state.render_cache[idx] {
+            c.wrapped_rows as usize
+        } else if let Some((active_idx, _, wrapped_rows, _, _, _)) = &active_entry_render
             && *active_idx == idx
         {
-            if let Some(rel) = *thinking_rel {
-                thinking_header_indices.push(base_idx + rel);
-            }
-            for &(rel, tool_idx) in tool_rels {
-                tool_header_indices.push((base_idx + rel, idx, tool_idx));
-            }
-            for line in rendered {
-                lines.push(borrow_line(line));
-            }
-        }
+            *wrapped_rows as usize
+        } else {
+            1
+        };
+        entry_spans.push((cursor_row, rows));
+        cursor_row += rows;
     }
 
-    let (total_lines, line_positions) = measure_wrapped_lines(&lines, inner_width as usize);
-    let max_scroll = total_lines.saturating_sub(inner_height);
+    let total_lines = cursor_row;
+    let max_scroll = total_lines
+        .saturating_sub(inner_height as usize)
+        .min(u16::MAX as usize) as u16;
     let clamped_from_bottom = if max_scroll == 0 {
         0
     } else {
         state.scroll_from_bottom.min(max_scroll)
     };
     let scroll_y = max_scroll.saturating_sub(clamped_from_bottom);
+    let view_start = scroll_y as usize;
+    let view_end = view_start + inner_height as usize;
 
-    let content_area = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
-    let paragraph = Paragraph::new(Text::from(lines))
-        .block(Block::default().padding(Padding::horizontal(2)))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
+    let mut visible_lines: Vec<Line<'_>> = Vec::new();
+    let mut window_start_row: Option<usize> = None;
 
-    frame.render_widget(paragraph, content_area);
-
-    state.clamp_scroll(max_scroll);
-
-    for line_idx in thinking_header_indices {
-        if let Some(&visual_row) = line_positions.get(line_idx)
-            && visual_row >= scroll_y
-            && (visual_row - scroll_y) < area.height
-        {
-            let screen_y = area.y + (visual_row - scroll_y);
-            state.hitboxes.thinking_rows.push(Rect::new(
+    if banner_rows > 0 && view_start < banner_rows {
+        window_start_row = Some(0);
+        let banner_text = format!(
+            "  ↑ Load earlier messages ({} hidden · click or scroll up)",
+            state.hidden_older_entries.len()
+        );
+        visible_lines.push(Line::from(Span::styled(
+            banner_text,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        visible_lines.push(Line::default());
+        if view_start == 0 {
+            state.hitboxes.load_older_banner = Some(Rect::new(
                 area.x,
-                screen_y,
+                area.y,
                 area.width.saturating_sub(1),
                 1,
             ));
         }
     }
 
-    for (line_idx, entry_idx, tool_idx) in tool_header_indices {
-        if let Some(&visual_row) = line_positions.get(line_idx)
-            && visual_row >= scroll_y
-            && (visual_row - scroll_y) < area.height
+    for idx in 0..entries_len {
+        let (entry_start, entry_rows) = entry_spans[idx];
+        let entry_end = entry_start + entry_rows;
+        let sep_start = if idx > 0 { entry_start - 1 } else { entry_start };
+        if entry_end <= view_start || sep_start >= view_end {
+            continue;
+        }
+
+        if window_start_row.is_none() {
+            if idx > 0 && sep_start >= view_start {
+                window_start_row = Some(sep_start);
+                visible_lines.push(Line::default());
+            } else {
+                window_start_row = Some(entry_start);
+            }
+        } else if idx > 0 {
+            visible_lines.push(Line::default());
+        }
+
+        if let Some(cached) = &state.render_cache[idx] {
+            if let Some(rel) = cached.thinking_header_rel
+                && let Some(&rel_row) = cached.line_positions.get(rel)
+            {
+                let visual_row = entry_start + rel_row as usize;
+                if visual_row >= view_start && visual_row < view_end {
+                    let screen_y = area.y + (visual_row - view_start) as u16;
+                    state.hitboxes.thinking_rows.push(Rect::new(
+                        area.x,
+                        screen_y,
+                        area.width.saturating_sub(1),
+                        1,
+                    ));
+                }
+            }
+            for &(rel, tool_idx) in &cached.tool_header_rels {
+                if let Some(&rel_row) = cached.line_positions.get(rel) {
+                    let visual_row = entry_start + rel_row as usize;
+                    if visual_row >= view_start && visual_row < view_end {
+                        let screen_y = area.y + (visual_row - view_start) as u16;
+                        state.hitboxes.tool_card_rows.push((
+                            Rect::new(area.x, screen_y, area.width.saturating_sub(1), 1),
+                            idx,
+                            tool_idx,
+                        ));
+                    }
+                }
+            }
+            for line in &cached.lines {
+                visible_lines.push(borrow_line(line));
+            }
+        } else if let Some((active_idx, rendered, _, line_positions, thinking_rel, tool_rels)) =
+            &active_entry_render
+            && *active_idx == idx
         {
-            let screen_y = area.y + (visual_row - scroll_y);
-            state.hitboxes.tool_card_rows.push((
-                Rect::new(area.x, screen_y, area.width.saturating_sub(1), 1),
-                entry_idx,
-                tool_idx,
-            ));
+            if let Some(rel) = *thinking_rel
+                && let Some(&rel_row) = line_positions.get(rel)
+            {
+                let visual_row = entry_start + rel_row as usize;
+                if visual_row >= view_start && visual_row < view_end {
+                    let screen_y = area.y + (visual_row - view_start) as u16;
+                    state.hitboxes.thinking_rows.push(Rect::new(
+                        area.x,
+                        screen_y,
+                        area.width.saturating_sub(1),
+                        1,
+                    ));
+                }
+            }
+            for &(rel, tool_idx) in tool_rels {
+                if let Some(&rel_row) = line_positions.get(rel) {
+                    let visual_row = entry_start + rel_row as usize;
+                    if visual_row >= view_start && visual_row < view_end {
+                        let screen_y = area.y + (visual_row - view_start) as u16;
+                        state.hitboxes.tool_card_rows.push((
+                            Rect::new(area.x, screen_y, area.width.saturating_sub(1), 1),
+                            idx,
+                            tool_idx,
+                        ));
+                    }
+                }
+            }
+            for line in rendered {
+                visible_lines.push(borrow_line(line));
+            }
         }
     }
+
+    let local_scroll = view_start
+        .saturating_sub(window_start_row.unwrap_or(view_start))
+        .min(u16::MAX as usize) as u16;
+
+    let content_area = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+    let paragraph = Paragraph::new(Text::from(visible_lines))
+        .block(Block::default().padding(Padding::horizontal(2)))
+        .wrap(Wrap { trim: false })
+        .scroll((local_scroll, 0));
+
+    frame.render_widget(paragraph, content_area);
+
+    state.clamp_scroll(max_scroll);
 
     if max_scroll > 0 {
         state.hitboxes.scrollbar_track = Some(Rect::new(
@@ -521,11 +658,11 @@ fn compute_tool_sig(tool_calls: &[ToolCallCard]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     tool_calls.len().hash(&mut hasher);
     for t in tool_calls {
-        t.name.len().hash(&mut hasher);
-        t.target.len().hash(&mut hasher);
-        t.summary.len().hash(&mut hasher);
-        t.output.len().hash(&mut hasher);
-        t.diff.as_ref().map(String::len).hash(&mut hasher);
+        t.name.hash(&mut hasher);
+        t.target.hash(&mut hasher);
+        t.summary.hash(&mut hasher);
+        t.output.hash(&mut hasher);
+        t.diff.hash(&mut hasher);
         t.expanded.hash(&mut hasher);
         let status_code: u8 = match t.status {
             ToolCardStatus::Running => 0,
@@ -638,13 +775,44 @@ fn render_entry_lines(
                     ]));
 
                     if tool.expanded {
+                        const MAX_CARD_DIFF_LINES: usize = 14;
+                        let max_line_cols = (inner_width as usize).saturating_mul(3).clamp(80, 220);
+
                         if let Some(diff) = &tool.diff {
-                            for mut dline in approval::render_diff_lines(diff, theme) {
+                            let body_lines: Vec<Line<'static>> = approval::render_diff_lines(diff, theme)
+                                .into_iter()
+                                .filter(|dline| {
+                                    let txt = dline
+                                        .spans
+                                        .first()
+                                        .map(|s| s.content.as_ref())
+                                        .unwrap_or("");
+                                    !txt.starts_with("--- ") && !txt.starts_with("+++ ")
+                                })
+                                .collect();
+                            let total_diff = body_lines.len();
+                            for mut dline in body_lines.into_iter().take(MAX_CARD_DIFF_LINES) {
+                                for span in &mut dline.spans {
+                                    let clipped = widgets::truncate_preview_line(
+                                        span.content.as_ref(),
+                                        max_line_cols,
+                                    );
+                                    span.content = clipped.into();
+                                }
                                 dline.spans.insert(
                                     0,
                                     Span::styled("│   ", Style::default().fg(theme.muted)),
                                 );
                                 lines.push(dline);
+                            }
+                            if total_diff > MAX_CARD_DIFF_LINES {
+                                lines.push(Line::from(Span::styled(
+                                    format!(
+                                        "│   ... (+{} more diff lines)",
+                                        total_diff - MAX_CARD_DIFF_LINES
+                                    ),
+                                    Style::default().fg(theme.muted),
+                                )));
                             }
                         } else if !tool.output.is_empty() {
                             if tool.status == ToolCardStatus::Running {
@@ -664,12 +832,12 @@ fn render_entry_lines(
                                     )));
                                 }
                                 for raw in tail {
+                                    let clean = widgets::sanitize_terminal_text(raw);
+                                    let clipped =
+                                        widgets::truncate_preview_line(&clean, max_line_cols);
                                     lines.push(Line::from(vec![
                                         Span::styled("│   ", Style::default().fg(theme.muted)),
-                                        Span::styled(
-                                            raw.to_string(),
-                                            Style::default().fg(theme.muted),
-                                        ),
+                                        Span::styled(clipped, Style::default().fg(theme.muted)),
                                     ]));
                                 }
                             } else {
@@ -677,12 +845,12 @@ fn render_entry_lines(
                                 let mut extra = 0usize;
                                 for raw in tool.output.lines() {
                                     if shown < 24 {
+                                        let clean = widgets::sanitize_terminal_text(raw);
+                                        let clipped =
+                                            widgets::truncate_preview_line(&clean, max_line_cols);
                                         lines.push(Line::from(vec![
                                             Span::styled("│   ", Style::default().fg(theme.muted)),
-                                            Span::styled(
-                                                raw.to_string(),
-                                                Style::default().fg(theme.muted),
-                                            ),
+                                            Span::styled(clipped, Style::default().fg(theme.muted)),
                                         ]));
                                         shown += 1;
                                     } else {
@@ -807,6 +975,34 @@ fn render_command_palette(
     }
 }
 
+fn render_pending_images_strip(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    theme: &Theme,
+) {
+    let mut spans = Vec::new();
+    let mut x = area.x.saturating_add(1);
+    for (idx, img) in state.pending_images.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
+        }
+        let label = format!("[🖼 {} ({}x{}) ×]", img.label, img.width, img.height);
+        let w = widgets::str_display_width(&label) as u16;
+        if x < area.x.saturating_add(area.width) {
+            let clipped_w = w.min(area.x.saturating_add(area.width).saturating_sub(x));
+            state
+                .hitboxes
+                .pending_image_chips
+                .push((Rect::new(x, area.y, clipped_w, 1), idx));
+        }
+        x = x.saturating_add(w);
+        spans.push(Span::styled(label, theme.pill_active()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let prefix = "❯ ";
     let prefix_len = widgets::str_display_width(prefix);
@@ -820,8 +1016,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
     let inner_w = area.width.saturating_sub(4).max(1) as usize;
     let avail_for_input = inner_w.saturating_sub(prefix_len + btn_w + 1).max(1);
 
-    let (h_scroll, clipped, clipped_cols, cursor_col_abs) =
-        state.composer.visible_window(avail_for_input);
+    let (h_scroll, before_sel, selected_seg, after_sel, clipped_cols, cursor_col_abs) =
+        state.composer.visible_selection_segments(avail_for_input);
 
     state.hitboxes.composer_text_area = Some(Rect::new(
         area.x + 2 + prefix_len as u16,
@@ -850,13 +1046,14 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
 
     let line = if state.composer.text.is_empty() && !state.is_streaming {
         let mode_label = state.permission_mode.label();
-        let placeholder = if state.secret_mode {
+        let placeholder_raw = if state.secret_mode {
             format!(
                 "Secret Mode (not saved, Mode: {mode_label}) — ask anything or / for commands..."
             )
         } else {
             format!("Ask anything (Mode: {mode_label}) or type / for commands...")
         };
+        let placeholder = clip_to_display_cols(&placeholder_raw, avail_for_input);
         let ph_len = widgets::str_display_width(&placeholder);
         let pad = inner_w.saturating_sub(prefix_len + ph_len + btn_w).max(1);
         Line::from(vec![
@@ -869,12 +1066,19 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
         let pad = inner_w
             .saturating_sub(prefix_len + clipped_cols + btn_w)
             .max(1);
-        Line::from(vec![
-            Span::styled(prefix, theme.title_bold(border_color)),
-            Span::styled(clipped, Style::default().fg(theme.text)),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(btn_label, btn_style),
-        ])
+        let mut spans = vec![Span::styled(prefix, theme.title_bold(border_color))];
+        if !before_sel.is_empty() {
+            spans.push(Span::styled(before_sel, Style::default().fg(theme.text)));
+        }
+        if !selected_seg.is_empty() {
+            spans.push(Span::styled(selected_seg, theme.pill_active()));
+        }
+        if !after_sel.is_empty() {
+            spans.push(Span::styled(after_sel, Style::default().fg(theme.text)));
+        }
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(btn_label, btn_style));
+        Line::from(spans)
     };
 
     let block = widgets::rounded_panel(None, border_color, 1);
@@ -886,9 +1090,30 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
     frame.set_cursor_position(Position::new(cursor_x, cursor_y));
 }
 
+fn clip_to_display_cols(s: &str, max_cols: usize) -> String {
+    if widgets::str_display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols <= 1 {
+        return String::new();
+    }
+    let target = max_cols - 1;
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        let w = widgets::char_display_width(ch);
+        if cols + w > target {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    out.push('…');
+    out
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
-    let (_, badge_text, badge_color) =
-        usage::footer_context_badge_cached(state, CHAT_SYSTEM_PROMPT, theme);
+    let (_, badge_text, badge_color) = usage::footer_context_badge_for_state(state, theme);
     let badge_w = (badge_text.chars().count() as u16).min(area.width.saturating_sub(24));
 
     let cols = Layout::horizontal([Constraint::Min(1), Constraint::Length(badge_w)]).split(
@@ -933,7 +1158,7 @@ fn measure_wrapped_lines(lines: &[Line<'_>], width: usize) -> (u16, Vec<u16>) {
                 let piece_w = if piece.is_ascii() {
                     piece.len()
                 } else {
-                    piece.chars().count()
+                    widgets::str_display_width(piece)
                 };
                 pending_w += piece_w;
                 if piece.ends_with(' ') {
@@ -1251,5 +1476,115 @@ mod tests {
 
         state.clear_chat();
         assert!(state.render_cache.is_empty());
+    }
+
+    #[test]
+    fn edit_diff_card_caps_lines_and_sanitizes_tool_output() {
+        let mut term = Terminal::new(TestBackend::new(90, 26)).unwrap();
+        let mut state = AppState::new(
+            AppConfig::default(),
+            BTreeMap::new(),
+            AuthStore::default(),
+            AppPaths::detect(),
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+        let big_diff = (0..40)
+            .map(|i| format!("+line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full_diff = format!("--- a/src/foo.rs\n+++ b/src/foo.rs\n@@ -1,1 +1,40 @@\n{big_diff}");
+        state.entries.push(ChatEntry {
+            role: ChatRole::Assistant,
+            thinking: String::new(),
+            content: String::new(),
+            tool_calls: vec![
+                ToolCallCard {
+                    id: "t1".into(),
+                    name: "edit_file".into(),
+                    target: "src/foo.rs".into(),
+                    status: ToolCardStatus::Done,
+                    summary: "edit_file src/foo.rs".into(),
+                    output: String::new(),
+                    diff: Some(full_diff),
+                    expanded: true,
+                },
+                ToolCallCard {
+                    id: "t2".into(),
+                    name: "run_command".into(),
+                    target: "cargo check".into(),
+                    status: ToolCardStatus::Done,
+                    summary: "run_command `cargo check` (exit 0)".into(),
+                    output: "\x1b[32mCompiling\x1b[0m\tpkg\nstep 1\rstep 2 done".into(),
+                    diff: None,
+                    expanded: true,
+                },
+            ],
+        });
+
+        term.draw(|f| render(f, &mut state)).unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..26)
+            .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!screen.contains("--- a/src/foo.rs"), "should hide redundant file header");
+        assert!(screen.contains("... (+27 more diff lines)"), "got:\n{screen}");
+        assert!(screen.contains("Compiling    pkg"), "got:\n{screen}");
+        assert!(screen.contains("step 2 done"), "got:\n{screen}");
+        assert!(!screen.contains("step 1"), "CR overwrite should strip stale step 1");
+    }
+
+    #[test]
+    fn virtualized_chat_renders_load_older_banner_at_top_and_bottom_entries() {
+        let mut term = Terminal::new(TestBackend::new(90, 22)).unwrap();
+        let mut state = AppState::new(
+            AppConfig::default(),
+            BTreeMap::new(),
+            AuthStore::default(),
+            AppPaths::detect(),
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+        state.hidden_older_entries = (0..12)
+            .map(|i| ChatEntry {
+                role: ChatRole::User,
+                thinking: String::new(),
+                content: format!("older hidden {i}"),
+                tool_calls: Vec::new(),
+            })
+            .collect();
+        for i in 0..80 {
+            state.entries.push(ChatEntry {
+                role: ChatRole::User,
+                thinking: String::new(),
+                content: format!("visible turn {i}"),
+                tool_calls: Vec::new(),
+            });
+        }
+
+        // Bottom view shows latest visible turns cleanly without older entries on screen
+        term.draw(|f| render(f, &mut state)).unwrap();
+        let buf = term.backend().buffer();
+        let bottom_screen: String = (0..22)
+            .map(|y| (0..90).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(bottom_screen.contains("visible turn 79"));
+        assert!(!bottom_screen.contains("Load earlier messages"));
+
+        // Scroll to very top reveals Load earlier banner + clickable hitbox
+        state.scroll_from_bottom = state.max_scroll;
+        term.draw(|f| render(f, &mut state)).unwrap();
+        assert!(state.hitboxes.load_older_banner.is_some());
+        let buf_top = term.backend().buffer();
+        let top_screen: String = (0..22)
+            .map(|y| (0..90).map(|x| buf_top[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(top_screen.contains("12 hidden"));
+        assert!(top_screen.contains("visible turn 0"));
     }
 }

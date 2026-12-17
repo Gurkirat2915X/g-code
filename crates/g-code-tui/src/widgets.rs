@@ -1,6 +1,6 @@
 //! Reusable TUI component library, shared UTF-8 text input, theme tokens, and modal primitives.
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -93,11 +93,12 @@ impl Theme {
     }
 }
 
-/// Reusable UTF-8-safe single-line text buffer and cursor used by composer and search boxes.
+/// Reusable UTF-8-safe single-line text buffer, cursor, and selection used by composer and search boxes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TextInput {
     pub text: String,
     pub cursor: usize,
+    pub selection_anchor: Option<usize>,
 }
 
 impl TextInput {
@@ -105,18 +106,70 @@ impl TextInput {
     pub fn set(&mut self, value: impl Into<String>) {
         self.text = value.into();
         self.cursor = self.text.chars().count();
+        self.selection_anchor = None;
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.selection_anchor = None;
     }
 
     pub fn len_chars(&self) -> usize {
         self.text.chars().count()
     }
 
+    /// Returns ordered `(start_char, end_char)` if text is actively selected.
+    pub fn selected_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?;
+        let len = self.len_chars();
+        let a = anchor.min(len);
+        let b = self.cursor.min(len);
+        if a == b {
+            None
+        } else if a < b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    /// Returns the currently selected slice if any text is highlighted.
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selected_range()?;
+        let start_b = byte_index_for_char(&self.text, start);
+        let end_b = byte_index_for_char(&self.text, end);
+        Some(&self.text[start_b..end_b])
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    pub fn select_all(&mut self) {
+        let len = self.len_chars();
+        if len > 0 {
+            self.selection_anchor = Some(0);
+            self.cursor = len;
+        }
+    }
+
+    /// Deletes the active selection and positions the cursor at its start.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selected_range() else {
+            self.selection_anchor = None;
+            return false;
+        };
+        let start_b = byte_index_for_char(&self.text, start);
+        let end_b = byte_index_for_char(&self.text, end);
+        self.text.drain(start_b..end_b);
+        self.cursor = start;
+        self.selection_anchor = None;
+        true
+    }
+
     pub fn insert_char(&mut self, ch: char) {
+        self.delete_selection();
         let byte_idx = byte_index_for_char(&self.text, self.cursor);
         self.text.insert(byte_idx, ch);
         self.cursor += 1;
@@ -127,12 +180,16 @@ impl TextInput {
         if s.is_empty() {
             return;
         }
+        self.delete_selection();
         let byte_idx = byte_index_for_char(&self.text, self.cursor);
         self.text.insert_str(byte_idx, s);
         self.cursor += s.chars().count();
     }
 
     pub fn backspace(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
         if self.cursor == 0 {
             return false;
         }
@@ -143,6 +200,9 @@ impl TextInput {
     }
 
     pub fn delete(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
         let len = self.len_chars();
         if self.cursor >= len {
             return false;
@@ -153,25 +213,106 @@ impl TextInput {
     }
 
     pub fn move_left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
+        if let Some((start, _)) = self.selected_range() {
+            self.cursor = start;
+            self.selection_anchor = None;
+        } else {
+            self.cursor = self.cursor.saturating_sub(1);
+        }
     }
 
     pub fn move_right(&mut self) {
-        if self.cursor < self.len_chars() {
+        if let Some((_, end)) = self.selected_range() {
+            self.cursor = end;
+            self.selection_anchor = None;
+        } else if self.cursor < self.len_chars() {
             self.cursor += 1;
         }
     }
 
     pub fn move_home(&mut self) {
+        self.selection_anchor = None;
         self.cursor = 0;
     }
 
     pub fn move_end(&mut self) {
+        self.selection_anchor = None;
         self.cursor = self.len_chars();
     }
 
-    /// Sets cursor based on a horizontal click relative to visible text start and `h_scroll_cols`.
-    pub fn set_cursor_from_click(&mut self, area_x: u16, click_x: u16, h_scroll_cols: usize) {
+    pub fn move_to(&mut self, target: usize, extend_selection: bool) {
+        let clamped = target.min(self.len_chars());
+        if extend_selection {
+            self.selection_anchor.get_or_insert(self.cursor);
+        } else {
+            self.selection_anchor = None;
+        }
+        self.cursor = clamped;
+    }
+
+    fn prev_word_boundary(&self) -> usize {
+        if self.cursor == 0 {
+            return 0;
+        }
+        let chars: Vec<char> = self.text.chars().take(self.cursor).collect();
+        let mut idx = chars.len();
+        while idx > 0 && chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        while idx > 0 && is_word_char(chars[idx - 1]) {
+            idx -= 1;
+        }
+        if idx == chars.len() && idx > 0 {
+            idx -= 1;
+        }
+        idx
+    }
+
+    fn next_word_boundary(&self) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut idx = self.cursor.min(chars.len());
+        while idx < chars.len() && chars[idx].is_whitespace() {
+            idx += 1;
+        }
+        while idx < chars.len() && is_word_char(chars[idx]) {
+            idx += 1;
+        }
+        if idx == self.cursor && idx < chars.len() {
+            idx += 1;
+        }
+        idx
+    }
+
+    pub fn delete_word_left(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let target = self.prev_word_boundary();
+        if target >= self.cursor {
+            return false;
+        }
+        let start_b = byte_index_for_char(&self.text, target);
+        let end_b = byte_index_for_char(&self.text, self.cursor);
+        self.text.drain(start_b..end_b);
+        self.cursor = target;
+        true
+    }
+
+    pub fn delete_word_right(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let target = self.next_word_boundary();
+        if target <= self.cursor {
+            return false;
+        }
+        let start_b = byte_index_for_char(&self.text, self.cursor);
+        let end_b = byte_index_for_char(&self.text, target);
+        self.text.drain(start_b..end_b);
+        true
+    }
+
+    fn char_index_for_click(&self, area_x: u16, click_x: u16, h_scroll_cols: usize) -> usize {
         let target_col = h_scroll_cols + click_x.saturating_sub(area_x) as usize;
         let mut col = 0usize;
         let mut idx = 0usize;
@@ -183,7 +324,54 @@ impl TextInput {
             col += cw;
             idx += 1;
         }
-        self.cursor = idx.min(self.len_chars());
+        idx.min(self.len_chars())
+    }
+
+    /// Sets cursor based on a horizontal click relative to visible text start and `h_scroll_cols`.
+    pub fn set_cursor_from_click(&mut self, area_x: u16, click_x: u16, h_scroll_cols: usize) {
+        self.selection_anchor = None;
+        self.cursor = self.char_index_for_click(area_x, click_x, h_scroll_cols);
+    }
+
+    /// Extends mouse drag selection relative to visible text start and `h_scroll_cols`.
+    pub fn drag_select_to_click(&mut self, area_x: u16, click_x: u16, h_scroll_cols: usize) {
+        self.selection_anchor.get_or_insert(self.cursor);
+        self.cursor = self.char_index_for_click(area_x, click_x, h_scroll_cols);
+    }
+
+    /// Computes `(h_scroll_cols, before_sel, selected, after_sel, visible_cols, cursor_col)` fitted to `max_cols`.
+    pub fn visible_selection_segments(
+        &self,
+        max_cols: usize,
+    ) -> (usize, String, String, String, usize, usize) {
+        let (h_scroll, visible, visible_cols, cursor_col) = self.visible_window(max_cols);
+        let Some((sel_start, sel_end)) = self.selected_range() else {
+            return (h_scroll, visible, String::new(), String::new(), visible_cols, cursor_col);
+        };
+
+        let mut skipped_cols = 0usize;
+        let mut vis_start_char = 0usize;
+        for ch in self.text.chars() {
+            if skipped_cols >= h_scroll {
+                break;
+            }
+            skipped_cols += char_display_width(ch);
+            vis_start_char += 1;
+        }
+
+        let vis_chars = visible.chars().count();
+        let rel_start = sel_start.saturating_sub(vis_start_char).min(vis_chars);
+        let rel_end = sel_end.saturating_sub(vis_start_char).min(vis_chars);
+        let b_start = byte_index_for_char(&visible, rel_start);
+        let b_end = byte_index_for_char(&visible, rel_end);
+        (
+            h_scroll,
+            visible[..b_start].to_string(),
+            visible[b_start..b_end].to_string(),
+            visible[b_end..].to_string(),
+            visible_cols,
+            cursor_col,
+        )
     }
 
     /// Computes `(h_scroll_cols, visible_text, visible_cols, cursor_col)` fitted to `max_cols`.
@@ -226,34 +414,82 @@ impl TextInput {
         (skipped_cols, visible, visible_cols, cursor_col)
     }
 
-    /// Handles common single-line editing keys; returns `true` if text was modified.
-    pub fn handle_edit_key(&mut self, code: KeyCode, ctrl: bool) -> bool {
+    /// Handles single-line editing, selection (`Ctrl+A`, `Shift+Arrows`), and word navigation/deletion.
+    pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let alt = modifiers.contains(KeyModifiers::ALT);
+        let shift = modifiers.contains(KeyModifiers::SHIFT);
+
         match code {
+            KeyCode::Char('a' | 'A') if ctrl && !alt => {
+                self.select_all();
+                false
+            }
+            KeyCode::Char('w' | 'W') if ctrl && !alt => self.delete_word_left(),
+            KeyCode::Char('x' | 'X') if ctrl && !alt => self.delete_selection(),
+            KeyCode::Backspace if ctrl => self.delete_word_left(),
+            KeyCode::Delete if ctrl => self.delete_word_right(),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete(),
+            KeyCode::Left if ctrl => {
+                self.move_to(self.prev_word_boundary(), shift);
+                false
+            }
+            KeyCode::Right if ctrl => {
+                self.move_to(self.next_word_boundary(), shift);
+                false
+            }
             KeyCode::Left => {
-                self.move_left();
+                if shift {
+                    self.move_to(self.cursor.saturating_sub(1), true);
+                } else {
+                    self.move_left();
+                }
                 false
             }
             KeyCode::Right => {
-                self.move_right();
+                if shift {
+                    self.move_to(self.cursor + 1, true);
+                } else {
+                    self.move_right();
+                }
                 false
             }
             KeyCode::Home => {
-                self.move_home();
+                self.move_to(0, shift);
                 false
             }
             KeyCode::End => {
-                self.move_end();
+                self.move_to(self.len_chars(), shift);
                 false
             }
-            KeyCode::Char(ch) if !ctrl => {
+            // Defensive: some terminals deliver `\b` (`0x08`) or `\n`/`\r` as Char events.
+            KeyCode::Char('\x08') => self.backspace(),
+            KeyCode::Char('\n' | '\r' | '\t') => {
+                self.insert_char(' ');
+                true
+            }
+            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
                 self.insert_char(ch);
                 true
             }
             _ => false,
         }
     }
+
+    /// Legacy convenience wrapper when only `ctrl` modifier is tracked.
+    pub fn handle_edit_key(&mut self, code: KeyCode, ctrl: bool) -> bool {
+        let mods = if ctrl {
+            KeyModifiers::CONTROL
+        } else {
+            KeyModifiers::NONE
+        };
+        self.handle_key(code, mods)
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn byte_index_for_char(s: &str, char_idx: usize) -> usize {
@@ -438,6 +674,82 @@ pub fn centered_paragraph(lines: Vec<Line<'static>>) -> Paragraph<'static> {
     Paragraph::new(lines).alignment(Alignment::Center)
 }
 
+/// Strips ANSI CSI/OSC escapes, resolves carriage-return overwrites, expands `\t`, and removes control bytes.
+pub fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut line_start = 0usize;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final byte (0x40..=0x7E)
+                Some('[') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.truncate(line_start);
+                }
+            }
+            '\n' => {
+                out.push('\n');
+                line_start = out.len();
+            }
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Clips `s` cleanly to at most `max_cols` terminal display columns with `…` on overflow.
+pub fn truncate_preview_line(s: &str, max_cols: usize) -> String {
+    if str_display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols <= 1 {
+        return String::new();
+    }
+    let target = max_cols - 1;
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if cols + w > target {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +818,40 @@ mod tests {
         assert_eq!(hitboxes[0], (Rect::new(15, 3, 8, 1), "nvidia".into()));
         assert_eq!(hitboxes[1], (Rect::new(24, 3, 12, 1), "openrouter".into()));
         assert_eq!(end_x, 36);
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_ansi_resolves_cr_and_expands_tabs() {
+        let raw = "\x1b[32mok\x1b[0m\tval\n40%\r100% done";
+        assert_eq!(sanitize_terminal_text(raw), "ok    val\n100% done");
+        assert_eq!(truncate_preview_line("abcdef", 4), "abc…");
+        assert_eq!(truncate_preview_line("ab", 4), "ab");
+    }
+
+    #[test]
+    fn text_input_supports_ctrl_a_delete_shift_selection_and_word_edits() {
+        let mut input = TextInput::default();
+        input.set("hello world foo");
+
+        // Ctrl+A selects all; Delete clears entire prompt in one press.
+        input.handle_key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(input.selected_text(), Some("hello world foo"));
+        assert!(input.handle_key(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(input.text, "");
+        assert_eq!(input.selected_range(), None);
+
+        // Shift+Left selects tail word and typing replaces selection.
+        input.set("hello world");
+        for _ in 0..5 {
+            input.handle_key(KeyCode::Left, KeyModifiers::SHIFT);
+        }
+        assert_eq!(input.selected_text(), Some("world"));
+        assert!(input.handle_key(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert_eq!(input.text, "hello !");
+
+        // Ctrl+Backspace deletes whole previous word/token cleanly.
+        input.set("alpha beta");
+        assert!(input.handle_key(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(input.text, "alpha ");
     }
 }

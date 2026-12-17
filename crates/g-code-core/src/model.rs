@@ -33,6 +33,12 @@ pub enum ContentBlock {
         content: String,
         is_error: bool,
     },
+    Image {
+        media_type: String,
+        data_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
 }
 
 /// Single message in canonical conversation history.
@@ -48,6 +54,28 @@ impl Message {
         Self {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    pub fn user_with_images(
+        text: impl Into<String>,
+        images: Vec<(String, String, Option<String>)>,
+    ) -> Self {
+        let mut content = Vec::new();
+        let txt = text.into();
+        if !txt.is_empty() {
+            content.push(ContentBlock::Text { text: txt });
+        }
+        for (media_type, data_base64, label) in images {
+            content.push(ContentBlock::Image {
+                media_type,
+                data_base64,
+                label,
+            });
+        }
+        Self {
+            role: Role::User,
+            content,
         }
     }
 

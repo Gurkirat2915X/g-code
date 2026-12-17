@@ -34,24 +34,41 @@ pub struct ToolExecutionOutput {
     pub output: String,
     pub is_error: bool,
     pub diff: Option<String>,
+    pub image: Option<crate::media::EncodedImage>,
 }
 
 impl ToolExecutionOutput {
-    fn ok(summary: impl Into<String>, output: impl Into<String>, diff: Option<String>) -> Self {
+    pub fn ok(summary: impl Into<String>, output: impl Into<String>, diff: Option<String>) -> Self {
         Self {
             summary: summary.into(),
             output: output.into(),
             is_error: false,
             diff,
+            image: None,
         }
     }
 
-    fn err(summary: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn ok_with_image(
+        summary: impl Into<String>,
+        output: impl Into<String>,
+        image: crate::media::EncodedImage,
+    ) -> Self {
+        Self {
+            summary: summary.into(),
+            output: output.into(),
+            is_error: false,
+            diff: None,
+            image: Some(image),
+        }
+    }
+
+    pub fn err(summary: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             summary: summary.into(),
             output: message.into(),
             is_error: true,
             diff: None,
+            image: None,
         }
     }
 }
@@ -69,7 +86,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "read_file".into(),
-            description: "Read UTF-8 text lines from a file with 1-based line numbers.".into(),
+            description: "Read UTF-8 text lines (with 1-based line numbers) OR inspect local PNG/JPEG/WebP/GIF images directly for vision models.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -210,6 +227,20 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["action"]
             }),
         },
+        ToolDefinition {
+            name: "load_skill".into(),
+            description: "Load the full SKILL.md instructions for an available workspace or global skill listed under <available_skills>.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact skill name from <available_skills>."
+                    }
+                },
+                "required": ["name"]
+            }),
+        },
     ]
 }
 
@@ -326,6 +357,18 @@ pub async fn execute_tool_with_services(
     output_tx: Option<mpsc::UnboundedSender<String>>,
     services: Option<&ServiceManager>,
 ) -> ToolExecutionOutput {
+    execute_tool_with_context(cwd, name, args, output_tx, services, None).await
+}
+
+/// Executes a tool call with optional live stream deltas, [`ServiceManager`], and global skills directory.
+pub async fn execute_tool_with_context(
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    output_tx: Option<mpsc::UnboundedSender<String>>,
+    services: Option<&ServiceManager>,
+    global_skills_dir: Option<&Path>,
+) -> ToolExecutionOutput {
     if name == "run_command" {
         return exec_run_command(cwd, args, output_tx).await;
     }
@@ -336,6 +379,7 @@ pub async fn execute_tool_with_services(
     let cwd_owned = cwd.to_path_buf();
     let name_owned = name.to_string();
     let args_owned = args.clone();
+    let skills_dir_owned = global_skills_dir.map(Path::to_path_buf);
 
     tokio::task::spawn_blocking(move || match name_owned.as_str() {
         "read_file" => exec_read_file(&cwd_owned, &args_owned),
@@ -343,6 +387,7 @@ pub async fn execute_tool_with_services(
         "grep" => exec_grep(&cwd_owned, &args_owned),
         "write_file" => exec_write_file(&cwd_owned, &args_owned),
         "edit_file" => exec_edit_file(&cwd_owned, &args_owned),
+        "load_skill" => exec_load_skill(&cwd_owned, skills_dir_owned.as_deref(), &args_owned),
         other => ToolExecutionOutput::err(
             format!("unknown tool `{other}`"),
             format!("Tool '{other}' is not built into g-code."),
@@ -350,6 +395,24 @@ pub async fn execute_tool_with_services(
     })
     .await
     .unwrap_or_else(|err| ToolExecutionOutput::err(name, format!("Tool task panicked: {err}")))
+}
+
+fn exec_load_skill(cwd: &Path, global_skills_dir: Option<&Path>, args: &Value) -> ToolExecutionOutput {
+    let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim) else {
+        return ToolExecutionOutput::err("load_skill", "Missing required string parameter `name`.");
+    };
+    if name.is_empty() {
+        return ToolExecutionOutput::err("load_skill", "Parameter `name` must not be empty.");
+    }
+    let catalog = crate::skills::SkillCatalog::discover(cwd, global_skills_dir);
+    match catalog.read_skill_body(name) {
+        Ok((entry, body)) => ToolExecutionOutput::ok(
+            format!("load_skill {} ({})", entry.name, entry.scope.label()),
+            body,
+            None,
+        ),
+        Err(msg) => ToolExecutionOutput::err(format!("load_skill {name}"), msg),
+    }
 }
 
 fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
@@ -365,6 +428,19 @@ fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
                 rp.display
             ),
         );
+    }
+    if crate::media::is_image_extension(&rp.resolved) {
+        return match crate::media::encode_image_file(&rp.resolved) {
+            Ok(img) => ToolExecutionOutput::ok_with_image(
+                format!("read_file {} ({}x{})", rp.display, img.width, img.height),
+                format!(
+                    "Loaded image {} ({}, {}x{}, {} bytes encoded).",
+                    rp.display, img.media_type, img.width, img.height, img.encoded_bytes
+                ),
+                img,
+            ),
+            Err(err) => ToolExecutionOutput::err(format!("read_file {}", rp.display), err),
+        };
     }
     let bytes = match fs::read(&rp.resolved) {
         Ok(b) => b,
@@ -984,6 +1060,7 @@ async fn exec_run_command(
                     output: format!("Exit code {code}\n{combined}"),
                     is_error: true,
                     diff: None,
+                    image: None,
                 }
             }
         }
@@ -1454,6 +1531,7 @@ fn format_start_outcome(
             output: body,
             is_error: true,
             diff: None,
+            image: None,
         }
     }
 }
@@ -1567,17 +1645,20 @@ fn compute_diff_hunks(old: &[&str], new: &[&str], context: usize) -> Vec<Vec<Str
         ops.push(DiffOp::Equal(i, i, old[i]));
     }
 
-    if mid_old.len() * mid_new.len() <= 40_000 {
-        // LCS on changed core splits separated hunks accurately.
+    if mid_old.len() * mid_new.len() <= 250_000 {
+        // LCS on changed core splits separated hunks accurately using a single flat DP buffer.
         let m = mid_old.len();
         let n = mid_new.len();
-        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
         for i in (0..m).rev() {
+            let row = i * cols;
+            let next_row = (i + 1) * cols;
             for j in (0..n).rev() {
-                dp[i][j] = if mid_old[i] == mid_new[j] {
-                    dp[i + 1][j + 1] + 1
+                dp[row + j] = if mid_old[i] == mid_new[j] {
+                    dp[next_row + j + 1] + 1
                 } else {
-                    dp[i + 1][j].max(dp[i][j + 1])
+                    dp[next_row + j].max(dp[row + j + 1])
                 };
             }
         }
@@ -1587,7 +1668,7 @@ fn compute_diff_hunks(old: &[&str], new: &[&str], context: usize) -> Vec<Vec<Str
                 ops.push(DiffOp::Equal(prefix + i, prefix + j, mid_old[i]));
                 i += 1;
                 j += 1;
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
                 ops.push(DiffOp::Delete(prefix + i, mid_old[i]));
                 i += 1;
             } else {

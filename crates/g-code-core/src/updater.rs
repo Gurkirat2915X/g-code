@@ -112,6 +112,20 @@ pub struct ReleaseInfo {
     pub asset_url: String,
     pub asset_size: u64,
     pub sha256_url: Option<String>,
+    pub name: String,
+    pub body: String,
+}
+
+/// Persisted release notes displayed once on startup after updating or via `/whatsnew`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingReleaseNotes {
+    pub from_version: String,
+    pub to_version: String,
+    pub tag_name: String,
+    pub title: String,
+    pub body: String,
+    pub html_url: String,
+    pub installed_at_secs: u64,
 }
 
 /// Outcome of querying GitHub Releases for a newer version.
@@ -124,6 +138,10 @@ pub enum UpdateCheckResult {
 #[derive(Debug, Deserialize)]
 struct GithubReleaseDto {
     tag_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    body: String,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -177,7 +195,59 @@ pub fn parse_github_release_json(
         asset_url: bin_asset.browser_download_url.clone(),
         asset_size: bin_asset.size,
         sha256_url,
+        name: dto.name,
+        body: dto.body,
     }))
+}
+
+/// Writes `pending_path` (shown once on next TUI launch) and `last_path` (`/whatsnew`).
+pub fn save_release_notes_after_update(
+    pending_path: &Path,
+    last_path: &Path,
+    from_version: &str,
+    release: &ReleaseInfo,
+) -> Result<(), String> {
+    let title = if release.name.trim().is_empty() {
+        format!("g-code {}", release.tag_name)
+    } else {
+        release.name.trim().to_string()
+    };
+    let body = if release.body.trim().is_empty() {
+        format!("Updated cleanly to {}.", release.tag_name)
+    } else {
+        release.body.trim().to_string()
+    };
+    let notes = PendingReleaseNotes {
+        from_version: from_version.trim_start_matches('v').to_string(),
+        to_version: release.tag_name.trim_start_matches('v').to_string(),
+        tag_name: release.tag_name.clone(),
+        title,
+        body,
+        html_url: release.html_url.clone(),
+        installed_at_secs: crate::storage::unix_now_secs(),
+    };
+    let json = serde_json::to_string_pretty(&notes).map_err(|e| e.to_string())?;
+    for path in [pending_path, last_path] {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(path, &json).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Reads and consumes one-time post-update release notes from `pending_path`.
+pub fn take_pending_release_notes(pending_path: &Path) -> Option<PendingReleaseNotes> {
+    let raw = fs::read_to_string(pending_path).ok()?;
+    let parsed = serde_json::from_str::<PendingReleaseNotes>(&raw).ok();
+    let _ = fs::remove_file(pending_path);
+    parsed
+}
+
+/// Reads the most recently installed release notes (`last_release_notes.json`) for `/whatsnew`.
+pub fn load_last_release_notes(last_path: &Path) -> Option<PendingReleaseNotes> {
+    let raw = fs::read_to_string(last_path).ok()?;
+    serde_json::from_str::<PendingReleaseNotes>(&raw).ok()
 }
 
 /// Queries GitHub Releases (`releases/latest`) and compares against `current_version`.
@@ -322,8 +392,10 @@ mod tests {
     #[test]
     fn parses_github_release_payload_and_selects_platform_asset() {
         let payload = format!(
-            r#"{{
+            r###"{{
                 "tag_name": "v0.1.2",
+                "name": "v0.1.2 Bug Fixes",
+                "body": "## Highlights\n- Faster rendering\n- Image support",
                 "draft": false,
                 "prerelease": false,
                 "html_url": "https://github.com/Gurkirat2915X/g-code/releases/tag/v0.1.2",
@@ -339,7 +411,7 @@ mod tests {
                         "size": 77
                     }}
                 ]
-            }}"#,
+            }}"###,
             bin = exe_filename()
         );
 
@@ -347,9 +419,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(info.tag_name, "v0.1.2");
+        assert_eq!(info.name, "v0.1.2 Bug Fixes");
+        assert!(info.body.contains("Image support"));
         assert_eq!(info.version, SemVer::parse("0.1.2").unwrap());
         assert_eq!(info.asset_name, exe_filename());
         assert!(info.sha256_url.is_some());
+
+        let dir = std::env::temp_dir().join(format!("g_code_relnotes_{}", std::process::id()));
+        let pending = dir.join("pending.json");
+        let last = dir.join("last.json");
+        save_release_notes_after_update(&pending, &last, "0.1.1", &info).unwrap();
+        let taken = take_pending_release_notes(&pending).unwrap();
+        assert_eq!(taken.tag_name, "v0.1.2");
+        assert_eq!(taken.from_version, "0.1.1");
+        assert!(take_pending_release_notes(&pending).is_none());
+        assert_eq!(load_last_release_notes(&last).unwrap().title, "v0.1.2 Bug Fixes");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::path::Path;
 use g_code_core::config::load_dotenv_file;
 use g_code_core::updater::{
     DEFAULT_RELEASE_REPO, UpdateCheckResult, check_for_update, download_and_verify_release,
+    save_release_notes_after_update,
 };
 use g_code_core::{
     AppConfig, AppPaths, AuthStore, CompletionRequest, HttpPool, Message, PermissionMode,
@@ -20,6 +21,7 @@ use g_code_tui::TuiLaunchOptions;
 enum CliAction {
     Help,
     Version,
+    InvalidArg(String),
     Doctor,
     Update,
     Install,
@@ -95,7 +97,12 @@ fn parse_args(args: &[String]) -> CliAction {
                     open_sessions = true;
                 }
             }
-            arg => positionals.push(arg.to_string()),
+            arg => {
+                if positionals.is_empty() && arg.starts_with('-') {
+                    return CliAction::InvalidArg(arg.to_string());
+                }
+                positionals.push(arg.to_string());
+            }
         }
         i += 1;
     }
@@ -137,6 +144,10 @@ async fn main() {
         CliAction::Version => {
             println!("g-code v{}", g_code_tui::version());
             return;
+        }
+        CliAction::InvalidArg(flag) => {
+            eprintln!("Unknown option '{flag}'. Run `g-code --help` for usage.");
+            std::process::exit(2);
         }
         CliAction::Uninstall => {
             let paths = AppPaths::detect();
@@ -265,6 +276,7 @@ async fn main() {
         }
         CliAction::Help
         | CliAction::Version
+        | CliAction::InvalidArg(_)
         | CliAction::Install
         | CliAction::Uninstall
         | CliAction::Update => {}
@@ -391,12 +403,17 @@ fn print_help() {
     println!("TUI Slash Commands:");
     println!("  /ask /auto /yolo  Switch tool permission policy at any time");
     println!("  /new, /clear   Start a new chat (resets to global default model)");
+    println!("  /compact       Summarize older context turns (/compact [focus])");
     println!("  /model         Open searchable Provider + Model switcher (Ctrl+M)");
+    println!("  /mcp           Inspect rmcp MCP servers, workspace trust, and tools");
+    println!("  /skills        Browse & invoke local/global SKILL.md skills");
+    println!("  /image <path>  Attach an image file (or paste via Ctrl+V / drag-drop)");
     println!("  /sessions      Resume or delete saved chats (Ctrl+S)");
     println!("  /services      Inspect, restart, or stop background services");
     println!("  /setup         Configure providers, test keys, or set default model");
     println!("  /secret        Toggle Secret Mode (or /normal / Ctrl+P to exit)");
     println!("  /thinking      Expand or minimize thinking blocks (Ctrl+T)");
+    println!("  /whatsnew      Show What's New release notes for this version");
     println!("  /update        Check for a newer release, install it, and restart");
     println!("  /help          Open Options & Shortcuts dialog (Ctrl+H / F1)");
     println!("  /exit, /quit   Exit g-code (Ctrl+C)\n");
@@ -440,6 +457,12 @@ async fn run_cli_update(paths: &AppPaths) -> i32 {
             let _ = std::fs::remove_file(&tmp_path);
             match install_res {
                 Ok(dest) => {
+                    let _ = save_release_notes_after_update(
+                        &paths.pending_release_notes_file(),
+                        &paths.last_release_notes_file(),
+                        current,
+                        &release,
+                    );
                     println!(
                         "Updated g-code to {} at {}.",
                         release.tag_name,
@@ -514,6 +537,10 @@ mod tests {
                 target: "nvidia".into(),
                 prompt: "hello rust".into(),
             }
+        );
+        assert_eq!(
+            parse_args(&["--unknown-flag".into()]),
+            CliAction::InvalidArg("--unknown-flag".into())
         );
     }
 }

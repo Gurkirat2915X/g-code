@@ -2,24 +2,45 @@
 
 pub mod agent;
 pub mod anthropic;
+pub mod compact;
 pub mod config;
 pub mod installer;
+pub mod mcp;
+pub mod media;
 pub mod model;
 pub mod openai_compat;
 pub mod paths;
 pub mod policy;
 pub mod provider;
 pub mod services;
+pub mod skills;
 pub mod sse;
 pub mod storage;
 pub mod tools;
+pub mod toolset;
 pub mod updater;
 pub mod workspace;
 
 pub use agent::{AgentConfig, AgentUiEvent, ApprovalDecision, ApprovalRequest, run_agent_loop};
 pub use anthropic::AnthropicProvider;
+pub use compact::{
+    AUTO_COMPACT_THRESHOLD_PCT, COMPACT_KEEP_RECENT_MESSAGES, CompactionOutcome,
+    DEFAULT_CONTEXT_WINDOW, MAX_AUTO_COMPACT_RETRIES, MICRO_COMPACT_KEEP_RECENT_MESSAGES,
+    build_compacted_seed_message, compact_messages_with_provider, compact_wire_history,
+    estimate_history_tokens, should_auto_compact,
+};
 pub use config::{
-    ApiKeySource, AppConfig, AuthStore, ProviderKind, ProviderProfile, ProviderQuirks,
+    ApiKeySource, AppConfig, AuthStore, McpConfig, McpServerConfig, McpTrustStore, ProviderKind,
+    ProviderProfile, ProviderQuirks, expand_env_vars, load_workspace_mcp_servers,
+};
+pub use mcp::{McpManager, McpServerSnapshot, McpServerSource, McpServerStatus, McpToolInfo};
+pub use media::{
+    EncodedImage, encode_image_file, encode_rgba_clipboard, is_image_extension,
+    unquote_dragged_path,
+};
+pub use updater::{
+    PendingReleaseNotes, load_last_release_notes, save_release_notes_after_update,
+    take_pending_release_notes,
 };
 pub use model::{
     AgentEvent, CompletionRequest, ContentBlock, Message, ModelInfo, ProviderEvent, Role,
@@ -33,16 +54,21 @@ pub use services::{
     ServiceLogsResult, ServiceManager, ServiceSnapshot, ServiceStartOutcome, ServiceStatus,
     spawn_shell_wrapped,
 };
+pub use skills::{SkillCatalog, SkillEntry, SkillScope};
 pub use storage::{
     LoadedSession, RestoredTurn, SessionMeta, SessionRecord, SessionStore, SessionSummary,
     format_relative_age,
 };
 pub use tools::{
-    ToolExecutionOutput, build_unified_diff, execute_tool, execute_tool_with_services,
-    execute_tool_with_stream, preview_tool_diff, resolve_workspace_path, summarize_tool_target,
-    tool_definitions,
+    ToolExecutionOutput, build_unified_diff, execute_tool, execute_tool_with_context,
+    execute_tool_with_services, execute_tool_with_stream, preview_tool_diff,
+    resolve_workspace_path, summarize_tool_target, tool_definitions,
 };
-pub use workspace::{WorkspaceSummary, build_agent_system_prompt, inspect_workspace};
+pub use toolset::{DeferredTool, TOOL_SEARCH_NAME, ToolRegistry, tool_search_definition};
+pub use workspace::{
+    WorkspaceSummary, build_agent_system_prompt, build_agent_system_prompt_with_extras,
+    inspect_workspace, load_global_instructions, load_workspace_instructions,
+};
 
 /// Instantiates the right wire-protocol [`LlmProvider`] for `profile.kind`.
 pub fn build_provider(

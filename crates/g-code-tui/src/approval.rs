@@ -15,18 +15,19 @@ use crate::widgets::{self, Theme};
 pub fn render_diff_lines(diff: &str, theme: &Theme) -> Vec<Line<'static>> {
     diff.lines()
         .map(|raw| {
-            let color = if raw.starts_with("+++") || raw.starts_with("---") {
+            let clean = widgets::sanitize_terminal_text(raw);
+            let color = if clean.starts_with("+++") || clean.starts_with("---") {
                 theme.muted
-            } else if raw.starts_with("@@") {
+            } else if clean.starts_with("@@") {
                 theme.accent_soft
-            } else if raw.starts_with('+') {
+            } else if clean.starts_with('+') {
                 theme.success
-            } else if raw.starts_with('-') {
+            } else if clean.starts_with('-') {
                 theme.error
             } else {
                 theme.text_dim
             };
-            Line::from(Span::styled(raw.to_string(), Style::default().fg(color)))
+            Line::from(Span::styled(clean, Style::default().fg(color)))
         })
         .collect()
 }
@@ -77,6 +78,7 @@ pub fn render_approval_modal(
     frame.render_widget(Paragraph::new(header), sections[0]);
 
     let max_body_lines = sections[1].height as usize;
+    let body_width = sections[1].width as usize;
     let mut body_lines: Vec<Line<'static>> = match &pending.preview.detail {
         Some(detail) if pending.preview.tool_name == "run_command" => {
             let mut v = vec![Line::from(Span::styled(
@@ -84,14 +86,31 @@ pub fn render_approval_modal(
                 Style::default().fg(theme.muted),
             ))];
             for line in detail.lines() {
+                let clean = widgets::sanitize_terminal_text(line);
+                let clipped = widgets::truncate_preview_line(&format!("  $ {clean}"), body_width);
                 v.push(Line::from(Span::styled(
-                    format!("  $ {line}"),
+                    clipped,
                     Style::default().fg(theme.accent_soft),
                 )));
             }
             v
         }
-        Some(detail) => render_diff_lines(detail, theme),
+        Some(detail) => render_diff_lines(detail, theme)
+            .into_iter()
+            .map(|line| {
+                Line::from(
+                    line.spans
+                        .into_iter()
+                        .map(|span| {
+                            Span::styled(
+                                widgets::truncate_preview_line(span.content.as_ref(), body_width),
+                                span.style,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect(),
         None => vec![Line::from(Span::styled(
             "(no additional preview)",
             Style::default().fg(theme.muted),

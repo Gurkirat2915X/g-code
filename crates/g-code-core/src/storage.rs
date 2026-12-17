@@ -44,6 +44,12 @@ pub enum SessionRecord {
         profile: String,
         model: String,
     },
+    Compacted {
+        timestamp: u64,
+        summary: String,
+        #[serde(default)]
+        kept_from_turn_idx: usize,
+    },
 }
 
 /// Compact summary shown in the Session Picker list.
@@ -75,43 +81,52 @@ pub struct LoadedSession {
     pub current_profile: String,
     pub current_model: String,
     pub turns: Vec<RestoredTurn>,
+    pub compacted: Option<(String, usize)>,
 }
 
 impl LoadedSession {
     /// Converts stored turns back into canonical [`Message`] history for the LLM.
     pub fn to_messages(&self) -> Vec<Message> {
-        self.turns
-            .iter()
-            .filter_map(|t| {
-                if !t.blocks.is_empty() {
-                    return Some(Message {
-                        role: t.role.clone(),
-                        content: t.blocks.clone(),
-                    });
-                }
-                match t.role {
-                    Role::User => Some(Message::user(t.content.clone())),
-                    Role::Assistant => {
-                        let mut content = Vec::new();
-                        if !t.thinking.is_empty() {
-                            content.push(ContentBlock::Thinking {
-                                thinking: t.thinking.clone(),
-                            });
-                        }
-                        if !t.content.is_empty() {
-                            content.push(ContentBlock::Text {
-                                text: t.content.clone(),
-                            });
-                        }
-                        (!content.is_empty()).then_some(Message {
+        let (mut msgs, start_idx) = match &self.compacted {
+            Some((summary, idx)) => (
+                vec![crate::compact::build_compacted_seed_message(summary)],
+                (*idx).min(self.turns.len()),
+            ),
+            None => (Vec::new(), 0),
+        };
+        for t in &self.turns[start_idx..] {
+            if !t.blocks.is_empty() {
+                msgs.push(Message {
+                    role: t.role.clone(),
+                    content: t.blocks.clone(),
+                });
+                continue;
+            }
+            match t.role {
+                Role::User => msgs.push(Message::user(t.content.clone())),
+                Role::Assistant => {
+                    let mut content = Vec::new();
+                    if !t.thinking.is_empty() {
+                        content.push(ContentBlock::Thinking {
+                            thinking: t.thinking.clone(),
+                        });
+                    }
+                    if !t.content.is_empty() {
+                        content.push(ContentBlock::Text {
+                            text: t.content.clone(),
+                        });
+                    }
+                    if !content.is_empty() {
+                        msgs.push(Message {
                             role: Role::Assistant,
                             content,
-                        })
+                        });
                     }
-                    Role::System | Role::Tool => None,
                 }
-            })
-            .collect()
+                Role::System | Role::Tool => {}
+            }
+        }
+        msgs
     }
 }
 
@@ -173,6 +188,25 @@ impl SessionStore {
                 thinking: thinking.to_string(),
                 content: content.to_string(),
                 blocks: Vec::new(),
+            },
+        )?;
+        Ok(now)
+    }
+
+    /// Appends a compaction checkpoint so resuming uses the summary seed plus `kept_from_turn_idx..`.
+    pub fn append_compacted(
+        &self,
+        session_id: &str,
+        summary: &str,
+        kept_from_turn_idx: usize,
+    ) -> io::Result<u64> {
+        let now = unix_now_secs();
+        self.append_record(
+            session_id,
+            &SessionRecord::Compacted {
+                timestamp: now,
+                summary: summary.to_string(),
+                kept_from_turn_idx,
             },
         )?;
         Ok(now)
@@ -242,6 +276,7 @@ impl SessionStore {
         let mut current_profile = String::new();
         let mut current_model = String::new();
         let mut turns = Vec::new();
+        let mut compacted: Option<(String, usize)> = None;
 
         for line_res in reader.lines() {
             let line = line_res?;
@@ -287,6 +322,16 @@ impl SessionStore {
                     current_profile = profile;
                     current_model = model;
                 }
+                SessionRecord::Compacted {
+                    timestamp,
+                    summary,
+                    kept_from_turn_idx,
+                } => {
+                    if let Some(m) = &mut meta {
+                        m.updated_at = m.updated_at.max(timestamp);
+                    }
+                    compacted = Some((summary, kept_from_turn_idx));
+                }
             }
         }
 
@@ -302,6 +347,7 @@ impl SessionStore {
             current_profile,
             current_model,
             turns,
+            compacted,
         })
     }
 
@@ -392,6 +438,9 @@ enum LightSessionLine {
         profile: String,
         model: String,
     },
+    Compacted {
+        timestamp: u64,
+    },
 }
 
 fn load_session_summary(path: &Path) -> io::Result<SessionSummary> {
@@ -433,6 +482,11 @@ fn load_session_summary(path: &Path) -> io::Result<SessionSummary> {
                 }
                 current_profile = profile;
                 current_model = model;
+            }
+            LightSessionLine::Compacted { timestamp } => {
+                if let Some(m) = &mut meta {
+                    m.updated_at = m.updated_at.max(timestamp);
+                }
             }
         }
     }
@@ -614,6 +668,39 @@ mod tests {
         let latest = store.latest_session().unwrap().unwrap();
         assert_eq!(latest.id, newer.id);
         assert_eq!(latest.cwd, "/other-proj");
+
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn restores_compacted_seed_plus_retained_tail_without_losing_disk_turns() {
+        let store = temp_store("compacted");
+        let meta = store
+            .create_session("Compacted chat", "/work", "nvidia", "m1")
+            .unwrap();
+        store.append_turn(&meta.id, Role::User, "", "u0").unwrap();
+        store.append_turn(&meta.id, Role::Assistant, "", "a0").unwrap();
+        store.append_turn(&meta.id, Role::User, "", "u1").unwrap();
+        store.append_turn(&meta.id, Role::Assistant, "", "a1").unwrap();
+        store
+            .append_compacted(&meta.id, "Summary of turn 0", 2)
+            .unwrap();
+
+        let loaded = store.load_session(&meta.id).unwrap();
+        assert_eq!(loaded.turns.len(), 4);
+        let msgs = loaded.to_messages();
+        assert_eq!(msgs.len(), 3);
+        assert!(msgs[0].text().contains("Summary of turn 0"));
+        assert_eq!(msgs[1].text(), "u1");
+        assert_eq!(msgs[2].text(), "a1");
+
+        let summary = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == meta.id)
+            .unwrap();
+        assert_eq!(summary.turn_count, 4);
 
         let _ = fs::remove_dir_all(store.dir());
     }

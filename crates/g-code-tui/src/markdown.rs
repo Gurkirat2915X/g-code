@@ -303,10 +303,11 @@ impl MdRenderer {
     fn push_text(&mut self, text: &str) {
         if self.in_code_block {
             let mut parts = text.split('\n').enumerate().peekable();
-            while let Some((idx, code_line)) = parts.next() {
+            while let Some((idx, raw_line)) = parts.next() {
                 if idx > 0 {
                     self.flush_line();
                 }
+                let code_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
                 if code_line.is_empty() && parts.peek().is_none() && text.ends_with('\n') {
                     // Skip trailing newline span created at fence end.
                     continue;
@@ -328,10 +329,11 @@ impl MdRenderer {
         }
 
         let style = self.current_style();
-        for (idx, chunk) in text.split('\n').enumerate() {
+        for (idx, raw_chunk) in text.split('\n').enumerate() {
             if idx > 0 {
                 self.flush_line();
             }
+            let chunk = raw_chunk.strip_suffix('\r').unwrap_or(raw_chunk);
             if !chunk.is_empty() {
                 self.push_span(Span::styled(chunk.to_string(), style));
             }

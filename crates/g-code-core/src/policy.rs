@@ -102,7 +102,26 @@ impl PolicyEngine {
 
     /// Evaluates policy for `tool_name(args)` rooted at `cwd`.
     pub fn evaluate(&self, cwd: &Path, tool_name: &str, args: &Value) -> PolicyDecision {
+        self.evaluate_with_hint(cwd, tool_name, args, None)
+    }
+
+    /// Evaluates policy for `tool_name(args)` with optional external `read_only_hint` (for MCP tools).
+    pub fn evaluate_with_hint(
+        &self,
+        cwd: &Path,
+        tool_name: &str,
+        args: &Value,
+        read_only_hint: Option<bool>,
+    ) -> PolicyDecision {
         if self.mode == PermissionMode::Yolo {
+            return PolicyDecision::Allow;
+        }
+
+        if matches!(tool_name, "tool_search" | "load_skill") {
+            return PolicyDecision::Allow;
+        }
+
+        if tool_name.starts_with("mcp__") && read_only_hint == Some(true) {
             return PolicyDecision::Allow;
         }
 
@@ -226,7 +245,13 @@ impl PolicyEngine {
                 }
             }
             other => {
-                if let Some(rp) = path_info.as_ref().filter(|p| !p.inside_workspace) {
+                if other.starts_with("mcp__") {
+                    let pretty = other
+                        .strip_prefix("mcp__")
+                        .map(|s| s.replacen("__", " -> ", 1))
+                        .unwrap_or_else(|| other.to_string());
+                    format!("Run MCP tool: {pretty}")
+                } else if let Some(rp) = path_info.as_ref().filter(|p| !p.inside_workspace) {
                     format!("{other} OUTSIDE workspace: {}", rp.display)
                 } else {
                     format!("Execute tool: {other}")

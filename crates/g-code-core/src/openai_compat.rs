@@ -192,7 +192,42 @@ impl LlmProvider for OpenAiCompatProvider {
 fn translate_message(msg: &Message, out: &mut Vec<Value>) {
     match msg.role {
         Role::System => out.push(json!({ "role": "system", "content": msg.text() })),
-        Role::User => out.push(json!({ "role": "user", "content": msg.text() })),
+        Role::User => {
+            let has_images = msg
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image { .. }));
+            if !has_images {
+                out.push(json!({ "role": "user", "content": msg.text() }));
+                return;
+            }
+            let mut parts = Vec::new();
+            for block in &msg.content {
+                match block {
+                    ContentBlock::Text { text } if !text.is_empty() => {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                    ContentBlock::Image {
+                        media_type,
+                        data_base64,
+                        ..
+                    } => {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{media_type};base64,{data_base64}"),
+                            }
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            if parts.is_empty() {
+                out.push(json!({ "role": "user", "content": msg.text() }));
+            } else {
+                out.push(json!({ "role": "user", "content": parts }));
+            }
+        }
         Role::Assistant => {
             let text = msg.text();
             let tool_calls: Vec<Value> = msg
@@ -230,19 +265,44 @@ fn translate_message(msg: &Message, out: &mut Vec<Value>) {
             out.push(Value::Object(obj));
         }
         Role::Tool => {
+            let mut attached_images = Vec::new();
             for block in &msg.content {
-                if let ContentBlock::ToolResult {
-                    tool_call_id,
-                    content,
-                    ..
-                } = block
-                {
-                    out.push(json!({
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": content,
+                match block {
+                    ContentBlock::ToolResult {
+                        tool_call_id,
+                        content,
+                        ..
+                    } => {
+                        out.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": content,
+                        }));
+                    }
+                    ContentBlock::Image {
+                        media_type,
+                        data_base64,
+                        label,
+                    } => {
+                        attached_images.push((media_type, data_base64, label));
+                    }
+                    _ => {}
+                }
+            }
+            if !attached_images.is_empty() {
+                let mut parts = vec![json!({
+                    "type": "text",
+                    "text": "Attached image(s) from the tool result above:"
+                })];
+                for (media_type, data_base64, _label) in attached_images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{media_type};base64,{data_base64}"),
+                        }
                     }));
                 }
+                out.push(json!({ "role": "user", "content": parts }));
             }
         }
     }

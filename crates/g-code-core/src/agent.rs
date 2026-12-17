@@ -7,15 +7,22 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::compact::{
+    COMPACT_KEEP_RECENT_MESSAGES, DEFAULT_CONTEXT_WINDOW, MAX_AUTO_COMPACT_RETRIES,
+    MICRO_COMPACT_KEEP_RECENT_MESSAGES, compact_messages_with_provider, compact_wire_history,
+    estimate_history_tokens, should_auto_compact,
+};
+use crate::mcp::McpManager;
 use crate::model::{
     CompletionRequest, ContentBlock, Message, ProviderEvent, StopReason, TokenUsage,
 };
 use crate::policy::{ApprovalPreview, PolicyDecision, PolicyEngine};
-use crate::provider::{LlmProvider, StreamAccumulator};
+use crate::provider::{LlmProvider, ProviderError, StreamAccumulator};
 use crate::services::ServiceManager;
 use crate::tools::{
-    ToolExecutionOutput, execute_tool_with_services, summarize_tool_target, tool_definitions,
+    ToolExecutionOutput, execute_tool_with_context, summarize_tool_target, tool_definitions,
 };
+use crate::toolset::{DeferredTool, TOOL_SEARCH_NAME, ToolRegistry};
 
 /// Runtime settings for one autonomous [`run_agent_loop`] invocation.
 #[derive(Debug, Clone)]
@@ -25,6 +32,11 @@ pub struct AgentConfig {
     pub max_steps: usize,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    pub context_window: u64,
+    pub auto_compact: bool,
+    pub global_skills_dir: Option<PathBuf>,
+    pub deferred_tools: Vec<DeferredTool>,
+    pub mcp_manager: Option<Arc<McpManager>>,
 }
 
 impl AgentConfig {
@@ -35,6 +47,11 @@ impl AgentConfig {
             max_steps: 24,
             max_tokens: Some(8192),
             temperature: None,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            auto_compact: true,
+            global_skills_dir: None,
+            deferred_tools: Vec::new(),
+            mcp_manager: None,
         }
     }
 }
@@ -88,6 +105,13 @@ pub enum AgentUiEvent {
         is_error: bool,
     },
     MessageProduced(Message),
+    ContextCompacted {
+        summary: String,
+        compacted_messages: Vec<Message>,
+        dropped_count: usize,
+        kept_count: usize,
+    },
+    StatusNotice(String),
     Completed {
         stop_reason: StopReason,
         steps: usize,
@@ -109,7 +133,11 @@ pub async fn run_agent_loop(
     tx: mpsc::UnboundedSender<AgentUiEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let tools = tool_definitions();
+    let mut registry = ToolRegistry::new(tool_definitions());
+    registry.extend_deferred(config.deferred_tools.clone());
+
+    let mut last_input_tokens: u64 = 0;
+    let mut auto_compact_retries: usize = 0;
 
     for step in 0..config.max_steps {
         if *cancel_rx.borrow() {
@@ -117,9 +145,49 @@ pub async fn run_agent_loop(
             return;
         }
 
-        let mut req = CompletionRequest::new(config.model.clone(), history.clone())
+        if config.auto_compact
+            && auto_compact_retries < MAX_AUTO_COMPACT_RETRIES
+            && should_auto_compact(
+                &config.system_prompt,
+                &history,
+                last_input_tokens,
+                config.context_window,
+            )
+        {
+            let _ = tx.send(AgentUiEvent::StatusNotice(
+                "Context reached 75% — compacting earlier turns…".into(),
+            ));
+            if let Ok(outcome) = compact_messages_with_provider(
+                provider.as_ref(),
+                &config.model,
+                Some(&config.system_prompt),
+                &history,
+                None,
+                COMPACT_KEEP_RECENT_MESSAGES,
+                &cancel_rx,
+            )
+            .await
+            {
+                let kept_count = outcome.compacted_messages.len().saturating_sub(1);
+                history = outcome.compacted_messages.clone();
+                last_input_tokens = estimate_history_tokens(&config.system_prompt, &history);
+                auto_compact_retries += 1;
+                let _ = tx.send(AgentUiEvent::ContextCompacted {
+                    summary: outcome.summary,
+                    compacted_messages: outcome.compacted_messages,
+                    dropped_count: outcome.dropped_count,
+                    kept_count,
+                });
+            } else {
+                auto_compact_retries += 1;
+            }
+        }
+
+        let wire_history = compact_wire_history(&history, MICRO_COMPACT_KEEP_RECENT_MESSAGES);
+        let tools = registry.active_tool_definitions();
+        let mut req = CompletionRequest::new(config.model.clone(), wire_history)
             .with_system(config.system_prompt.clone())
-            .with_tools(tools.clone());
+            .with_tools(tools);
         if let Some(max_tokens) = config.max_tokens {
             req = req.with_max_tokens(max_tokens);
         }
@@ -138,6 +206,39 @@ pub async fn run_agent_loop(
         let mut stream = match stream_res {
             Ok(s) => s,
             Err(err) => {
+                if is_context_overflow_error(&err)
+                    && config.auto_compact
+                    && auto_compact_retries < MAX_AUTO_COMPACT_RETRIES
+                    && history.len() > COMPACT_KEEP_RECENT_MESSAGES
+                {
+                    let _ = tx.send(AgentUiEvent::StatusNotice(
+                        "Context window limit hit — compacting history and retrying…".into(),
+                    ));
+                    auto_compact_retries += 1;
+                    if let Ok(outcome) = compact_messages_with_provider(
+                        provider.as_ref(),
+                        &config.model,
+                        Some(&config.system_prompt),
+                        &history,
+                        None,
+                        COMPACT_KEEP_RECENT_MESSAGES,
+                        &cancel_rx,
+                    )
+                    .await
+                    {
+                        let kept_count = outcome.compacted_messages.len().saturating_sub(1);
+                        history = outcome.compacted_messages.clone();
+                        last_input_tokens =
+                            estimate_history_tokens(&config.system_prompt, &history);
+                        let _ = tx.send(AgentUiEvent::ContextCompacted {
+                            summary: outcome.summary,
+                            compacted_messages: outcome.compacted_messages,
+                            dropped_count: outcome.dropped_count,
+                            kept_count,
+                        });
+                        continue;
+                    }
+                }
                 let _ = tx.send(AgentUiEvent::Failed(err.to_string()));
                 return;
             }
@@ -170,6 +271,7 @@ pub async fn run_agent_loop(
                             let _ = tx.send(AgentUiEvent::TextDelta(delta));
                         }
                         ProviderEvent::Usage(usage) => {
+                            last_input_tokens = last_input_tokens.max(usage.input_tokens);
                             let _ = tx.send(AgentUiEvent::Usage(usage));
                         }
                         ProviderEvent::Done(reason) => {
@@ -235,9 +337,46 @@ pub async fn run_agent_loop(
                 target: summarize_tool_target(name, arguments),
             });
 
+            if name == TOOL_SEARCH_NAME {
+                let query = arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*");
+                let max_results = arguments
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8) as usize;
+                let (report, activated) = registry.search_and_activate(query, max_results);
+                let summary = if activated.is_empty() {
+                    format!("tool_search `{query}` (no new tools)")
+                } else {
+                    format!(
+                        "tool_search `{query}` -> activated {} tool(s)",
+                        activated.len()
+                    )
+                };
+                let _ = tx.send(AgentUiEvent::ToolFinished {
+                    id: call_id.clone(),
+                    name: name.clone(),
+                    summary,
+                    output: report.clone(),
+                    diff: None,
+                    is_error: false,
+                });
+                let tool_msg = Message::tool_result(call_id.clone(), report, false);
+                history.push(tool_msg.clone());
+                let _ = tx.send(AgentUiEvent::MessageProduced(tool_msg));
+                continue;
+            }
+
             let decision = {
                 let guard = policy.lock().expect("policy mutex poisoned");
-                guard.evaluate(&cwd, name, arguments)
+                guard.evaluate_with_hint(
+                    &cwd,
+                    name,
+                    arguments,
+                    registry.read_only_hint(name),
+                )
             };
 
             let outcome = match decision {
@@ -248,6 +387,8 @@ pub async fn run_agent_loop(
                         name,
                         arguments,
                         &services,
+                        config.global_skills_dir.as_deref(),
+                        config.mcp_manager.as_deref(),
                         &tx,
                         &mut cancel_rx,
                     )
@@ -258,6 +399,7 @@ pub async fn run_agent_loop(
                     output: format!("Denied by policy: {reason}"),
                     is_error: true,
                     diff: None,
+                    image: None,
                 }),
                 PolicyDecision::AskUser(preview) => {
                     let session_key = preview.session_key.clone();
@@ -309,6 +451,8 @@ pub async fn run_agent_loop(
                                 name,
                                 arguments,
                                 &services,
+                                config.global_skills_dir.as_deref(),
+                                config.mcp_manager.as_deref(),
                                 &tx,
                                 &mut cancel_rx,
                             )
@@ -339,7 +483,14 @@ pub async fn run_agent_loop(
                 is_error: result.is_error,
             });
 
-            let tool_msg = Message::tool_result(call_id.clone(), result.output, result.is_error);
+            let mut tool_msg = Message::tool_result(call_id.clone(), result.output, result.is_error);
+            if let Some(img) = result.image {
+                tool_msg.content.push(ContentBlock::Image {
+                    media_type: img.media_type,
+                    data_base64: img.data_base64,
+                    label: Some(img.label),
+                });
+            }
             history.push(tool_msg.clone());
             let _ = tx.send(AgentUiEvent::MessageProduced(tool_msg));
         }
@@ -351,12 +502,29 @@ pub async fn run_agent_loop(
     )));
 }
 
+fn is_context_overflow_error(err: &ProviderError) -> bool {
+    let ProviderError::HttpStatus { status, body } = err else {
+        return false;
+    };
+    if !matches!(status, 400 | 413) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("context length")
+        || lower.contains("context_length")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+}
+
 async fn run_cancellable_tool(
     cwd: &PathBuf,
     call_id: &str,
     name: &str,
     arguments: &Value,
     services: &ServiceManager,
+    global_skills_dir: Option<&std::path::Path>,
+    mcp_manager: Option<&McpManager>,
     ui_tx: &mpsc::UnboundedSender<AgentUiEvent>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<ToolExecutionOutput> {
@@ -373,16 +541,25 @@ async fn run_cancellable_tool(
     });
 
     let result = {
-        let mut exec_fut = Box::pin(execute_tool_with_services(
-            cwd,
-            name,
-            arguments,
-            Some(stream_tx),
-            Some(services),
-        ));
-        tokio::select! {
-            out = &mut exec_fut => Some(out),
-            _ = wait_for_cancel(cancel_rx) => None,
+        if let Some(mcp) = mcp_manager.filter(|_| name.starts_with("mcp__")) {
+            let mut mcp_fut = Box::pin(mcp.call_tool(name, arguments.clone()));
+            tokio::select! {
+                out = &mut mcp_fut => Some(out),
+                _ = wait_for_cancel(cancel_rx) => None,
+            }
+        } else {
+            let mut exec_fut = Box::pin(execute_tool_with_context(
+                cwd,
+                name,
+                arguments,
+                Some(stream_tx),
+                Some(services),
+                global_skills_dir,
+            ));
+            tokio::select! {
+                out = &mut exec_fut => Some(out),
+                _ = wait_for_cancel(cancel_rx) => None,
+            }
         }
     };
     let _ = forwarder.await;
@@ -704,6 +881,142 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(cwd.join("auto.txt")).unwrap(), "yes");
 
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn tool_search_activates_deferred_tool_without_prompt() {
+        let cwd = std::env::temp_dir().join("g_code_agent_tool_search");
+        let _ = fs::create_dir_all(&cwd);
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![
+            vec![
+                ProviderEvent::ToolCallStart {
+                    index: 0,
+                    id: "ts1".into(),
+                    name: TOOL_SEARCH_NAME.into(),
+                },
+                ProviderEvent::ToolCallArgsDelta {
+                    index: 0,
+                    delta: json!({"query": "github"}).to_string(),
+                },
+                ProviderEvent::Done(StopReason::ToolUse),
+            ],
+            vec![
+                ProviderEvent::TextDelta("Activated.".into()),
+                ProviderEvent::Done(StopReason::EndTurn),
+            ],
+        ]));
+
+        let mut cfg = AgentConfig::new("mock-model", "sys");
+        cfg.deferred_tools.push(DeferredTool {
+            definition: crate::model::ToolDefinition {
+                name: "mcp__github__list_issues".into(),
+                description: "List GitHub issues".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+            source_label: "mcp:github".into(),
+            keywords: vec!["github".into(), "issues".into()],
+            read_only_hint: true,
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let policy = Arc::new(Mutex::new(PolicyEngine::new(PermissionMode::Ask)));
+        let services = Arc::new(ServiceManager::new());
+
+        run_agent_loop(
+            provider,
+            cwd.clone(),
+            cfg,
+            vec![Message::user("Find github tools")],
+            policy,
+            services,
+            tx,
+            cancel_rx,
+        )
+        .await;
+
+        let mut output = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentUiEvent::ApprovalNeeded(_) => panic!("tool_search must auto-allow"),
+                AgentUiEvent::ToolFinished {
+                    name,
+                    output: out,
+                    is_error,
+                    ..
+                } if name == TOOL_SEARCH_NAME => {
+                    assert!(!is_error);
+                    output = out;
+                }
+                _ => {}
+            }
+        }
+        assert!(output.contains("mcp__github__list_issues"));
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn auto_compact_triggers_at_75_percent_usage_during_loop() {
+        let cwd = std::env::temp_dir().join("g_code_agent_compact");
+        let _ = fs::create_dir_all(&cwd);
+
+        // Turn 1: emits high Usage (>75% of 1000 = 750) + tool call so loop advances to step 1.
+        // Step 1 pre-flight calls summarizer -> Provider consumes turn 2 for summary -> then step 1 consumes turn 3!
+        let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![
+            vec![
+                ProviderEvent::Usage(TokenUsage {
+                    input_tokens: 800,
+                    output_tokens: 20,
+                    ..Default::default()
+                }),
+                ProviderEvent::ToolCallStart {
+                    index: 0,
+                    id: "lf1".into(),
+                    name: "list_files".into(),
+                },
+                ProviderEvent::ToolCallArgsDelta {
+                    index: 0,
+                    delta: "{}".into(),
+                },
+                ProviderEvent::Done(StopReason::ToolUse),
+            ],
+            vec![
+                ProviderEvent::TextDelta("### 1. Goal\nCompacted summary.".into()),
+                ProviderEvent::Done(StopReason::EndTurn),
+            ],
+            vec![
+                ProviderEvent::TextDelta("All clear after compact.".into()),
+                ProviderEvent::Done(StopReason::EndTurn),
+            ],
+        ]));
+
+        let mut cfg = AgentConfig::new("mock-model", "sys");
+        cfg.context_window = 1000;
+
+        let mut history = Vec::new();
+        for i in 0..8 {
+            history.push(Message::user(format!("user turn {i}")));
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let policy = Arc::new(Mutex::new(PolicyEngine::new(PermissionMode::Ask)));
+        let services = Arc::new(ServiceManager::new());
+
+        run_agent_loop(provider, cwd.clone(), cfg, history, policy, services, tx, cancel_rx).await;
+
+        let mut compacted_summary = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentUiEvent::ContextCompacted { summary, .. } = ev {
+                compacted_summary = Some(summary);
+            }
+        }
+        assert_eq!(
+            compacted_summary.as_deref(),
+            Some("### 1. Goal\nCompacted summary.")
+        );
         let _ = fs::remove_dir_all(&cwd);
     }
 }

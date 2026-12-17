@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::Instant;
 
-use g_code_core::{AppConfig, AppPaths, AuthStore, HttpPool, list_provider_models};
+use g_code_core::{
+    AppConfig, AppPaths, AuthStore, HttpPool, McpManager, McpServerStatus, McpTrustStore,
+    list_provider_models,
+};
 
 /// Runs diagnostics on installation paths, API keys, and live provider connectivity.
 pub async fn run_doctor(
@@ -93,6 +96,32 @@ pub async fn run_doctor(
             }
         }
     }
+
+    let mcp_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let trust = McpTrustStore::load(&paths.trusted_mcp_file());
+    let mcp = McpManager::new();
+    mcp.configure_and_connect(&mcp_cwd, config, dotenv, &trust)
+        .await;
+    let mcp_snaps = mcp.snapshots().await;
+    println!("\nMCP Servers ({} configured):", mcp_snaps.len());
+    if mcp_snaps.is_empty() {
+        println!("  · none configured (use [mcp.servers] in config.toml or .mcp.json)");
+    } else {
+        for srv in &mcp_snaps {
+            let icon = match &srv.status {
+                McpServerStatus::Connected { .. } => "✓",
+                McpServerStatus::NeedsTrust | McpServerStatus::Disabled => "·",
+                _ => "✗",
+            };
+            println!(
+                "  {icon} {:<14} [{}] ({})",
+                srv.name,
+                srv.status.label(),
+                srv.source.label()
+            );
+        }
+    }
+    mcp.shutdown_all().await;
 
     println!();
     if working_providers > 0 {

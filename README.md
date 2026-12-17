@@ -6,13 +6,15 @@ A fast, lightweight autonomous AI coding agent & terminal workspace written in *
 
 ---
 
-## Highlights (`v0.2.0`)
+## Highlights (`v0.3.0`)
 
-- **Autonomous Agent Loop & Built-in Coding Tools:** Multi-step execution loop (`read_file` with continuation hints, `list_files`, `.gitignore`-aware `grep` with glob/`files_only`/`context_lines`, CRLF-safe multi-hunk `edit_file`, `write_file`, and live-streamed `run_command`) with collapsible tool cards and colored diffs.
-- **3-Tier Permission Policy (`Ask` / `Auto` / `Yolo`):** Default **`Ask`** auto-allows workspace reads and prompts with `[Allow Y] · [Always A] · [Deny N]` (prefix-scoped for commands like `cmd:cargo test`); **`Auto`** (`/auto` / `--auto`) auto-allows workspace edits while gating shell commands; **`Yolo`** (`/yolo` / `--yolo`) auto-approves all workspace tools & commands.
-- **Multi-Provider Support (OpenAI-Compat + Anthropic Claude):** Native **`AnthropicProvider`** (`/v1/messages`, `/v1/models`) alongside **NVIDIA NIM**, **OpenRouter**, **OpenAI**, and custom endpoints via `/setup` and `Ctrl+M`.
-- **Fast Native TUI & Markdown:** Pure-Rust `ratatui` + `crossterm` UI with fixed-height scrollable command palette (`↑↓` / wheel), 200k context ring + `Ctrl+U` breakdown modal, top-right version indicator, GitHub release self-updater (`/update`), and **Secret Mode** (`Ctrl+P` / `/secret`).
-- **Chat-Scoped Sessions (`Ctrl+S` / `/sessions`):** Crash-safe append-only JSONL history preserving messages, tool calls, tool results, and linked model per chat across `-c` / `-r` resumes.
+- **Official `rmcp` MCP Integration (`/mcp`):** Connect global `[mcp.servers]` (`config.toml`) and project `.mcp.json` / `.g-code/mcp.json` servers over **stdio** or **Streamable HTTP** with `${VAR}` env expansion, workspace trust verification before spawning repo stdio commands, `mcp__*` permission gating (`readOnlyHint` aware), and `g-code doctor` diagnostics.
+- **Dynamic Toolset (`tool_search`) & Context Compaction (`/compact`):** MCP tools register as deferred schemas activated on demand via `tool_search` (preserving prompt-cache prefixes). Context auto-compacts at **75%** (`150k/200k`) using structured 6-section summarization plus non-destructive wire micro-compaction, `G-CODE.md` / `AGENTS.md` instructions, and `SessionRecord::Compacted` JSONL checkpoints.
+- **Local & Global Agent Skills (`/skills` & `/<skill>`):** Progressive-disclosure `SKILL.md` discovery across `.g-code/skills`, `.agents/skills`, and `.claude/skills` (project overrides global), browser modal (`/skills`), direct `/<skill>` invocation, and auto-allowed `load_skill`.
+- **Multimodal Vision & Clipboard/Drag Paste:** Attach screenshots or diagrams via `Ctrl+V` / `Alt+V` (OS clipboard via `arboard`), drag-and-drop file path paste, `/image <path>`, or agent `read_file` on PNG/JPEG/WebP/GIF images (auto-scaled to `<= 1568px` PNG/original bytes across Anthropic and OpenAI-compatible VL endpoints).
+- **O(viewport) Virtualization & 40-Entry History Paging:** Virtualized chat rendering + paged loading (`"↑ Load earlier messages"`) keep long resumed transcripts responsive.
+- **Post-Update Release Notes Screen (`/whatsnew`):** Self-updates (`g-code update` / `/update`) save the GitHub release notes and open a scrollable **"What's New"** Markdown modal automatically after restart.
+- **Autonomous Agent Loop, Services & 3-Tier Policy (`Ask` / `Auto` / `Yolo`):** Built-in `read_file`, `list_files`, `grep`, CRLF-safe `edit_file`, `write_file`, `run_command`, persistent background `service` manager (`/services`), multi-provider (`Anthropic` + `OpenAI-compat`), Secret Mode (`Ctrl+P`), and chat-scoped JSONL sessions (`Ctrl+S`).
 
 ---
 
@@ -22,12 +24,15 @@ Every prompt runs inside a workspace-aware coding loop (`cwd`, OS/shell, Git bra
 
 | Tool | Capabilities | `Ask` (default) | `Auto` (`--auto`) | `Yolo` (`--yolo`) |
 | :--- | :--- | :---: | :---: | :---: |
-| `read_file` | 1-based line slices + `start_line` continuation hint | Auto (workspace) | Auto | Auto |
+| `read_file` | 1-based line slices, continuation hint, OR PNG/JPEG/WebP/GIF vision image | Auto (workspace) | Auto | Auto |
 | `list_files` | Bounded depth walk, glob `pattern`, `.gitignore` aware | Auto (workspace) | Auto | Auto |
 | `grep` | `file_pattern`, `files_only`, `context_lines`, `.gitignore` | Auto (workspace) | Auto | Auto |
 | `write_file` | Create/overwrite UTF-8 files + parent dir creation + diff | Prompt `[Y/A/N]` | Auto (workspace) | Auto |
 | `edit_file` | CRLF-safe exact & multi-hunk `edits` + unified diff | Prompt `[Y/A/N]` | Auto (workspace) | Auto |
 | `run_command` | Timeout + head/tail cap + live streamed output + prefix scope | Prompt `[Y/A/N]` | Prompt `[Y/A/N]` | Auto |
+| `service` | Persistent background services (`start`/`logs`/`restart`/`stop`/`list`) | Logs/list auto | Logs/list auto | Auto |
+| `load_skill` / `tool_search` | Read verified `SKILL.md` & activate deferred MCP tools | Auto | Auto | Auto |
+| `mcp__*` | External `rmcp` MCP tools (stdio / Streamable HTTP) | `readOnlyHint` auto | `readOnlyHint` auto | Auto |
 
 ---
 
@@ -111,13 +116,19 @@ g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the ter
 | :--- | :--- | :--- |
 | Options & commands dialog | `Ctrl+H` / `F1` | `/help` |
 | Switch provider & model (this chat) | `Ctrl+M` | `/model [profile[:model]]` |
+| Manage MCP servers & workspace trust | — | `/mcp` |
+| Browse or run local & global skills | — | `/skills`, `/<skill-name>` |
+| Inspect, restart, or stop services | — | `/services` |
 | Resume or manage saved chats | `Ctrl+S` | `/sessions` |
 | Configure providers, keys & default | — | `/setup` |
+| Attach image / paste screenshot | `Ctrl+V` / `Alt+V` | `/image <path>` |
+| Compact older conversation turns | — | `/compact [focus]` |
 | Token & 200k context breakdown | `Ctrl+U` | `/usage` |
 | Switch tool permission tier | Click header pill | `/ask`, `/auto`, `/yolo` |
 | Expand / minimize thinking blocks | `Ctrl+T` | `/thinking` |
 | Start a new chat (resets to default) | `Ctrl+L` | `/new`, `/clear` |
 | Toggle Secret Mode / return normal | `Ctrl+P` | `/secret`, `/normal` |
+| View What's New release notes | — | `/whatsnew`, `/release` |
 | Check & install GitHub release | — | `/update` |
 | Exit `g-code` (or cancel stream) | `Ctrl+C` | `/exit`, `/quit` |
 

@@ -219,6 +219,182 @@ impl ProviderProfile {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Configuration for one Model Context Protocol (MCP) server (stdio or streamable HTTP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    /// Executable command for child stdio transport.
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<String>,
+    /// Streamable HTTP endpoint URL (e.g. `https://example.com/mcp`).
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    /// Allows temporarily disabling a server without removing its config.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// When `true`, tools from this server run without interactive Ask/Auto prompts.
+    pub auto_allow: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+            auto_allow: false,
+        }
+    }
+}
+
+impl McpServerConfig {
+    /// Returns `true` when configured as a local child process transport.
+    pub fn is_stdio(&self) -> bool {
+        self.command
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+    }
+
+    /// Returns `true` when configured as an HTTP transport without a local child command.
+    pub fn is_http(&self) -> bool {
+        !self.is_stdio() && self.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+    }
+
+    /// Stable fingerprint used by workspace trust verification for project `.mcp.json` files.
+    pub fn trust_fingerprint(&self) -> String {
+        format!(
+            "cmd={}|args={:?}|cwd={}|url={}",
+            self.command.as_deref().unwrap_or(""),
+            self.args,
+            self.cwd.as_deref().unwrap_or(""),
+            self.url.as_deref().unwrap_or("")
+        )
+    }
+}
+
+/// Top-level `[mcp]` configuration block in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// Expands `${VAR}` and `${VAR:-default}` placeholders using `.env` values and process env.
+pub fn expand_env_vars(raw: &str, dotenv: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let expr = &after[..end];
+        let (var_name, fallback) = match expr.split_once(":-") {
+            Some((k, def)) => (k.trim(), Some(def)),
+            None => (expr.trim(), None),
+        };
+        let resolved = std::env::var(var_name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| dotenv.get(var_name).filter(|v| !v.is_empty()).cloned())
+            .or_else(|| fallback.map(ToOwned::to_owned))
+            .unwrap_or_default();
+        out.push_str(&resolved);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Loads workspace-scoped MCP servers from `<cwd>/.mcp.json` and `<cwd>/.g-code/mcp.json`.
+pub fn load_workspace_mcp_servers(cwd: &Path) -> BTreeMap<String, McpServerConfig> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct McpJsonFile {
+        #[serde(default)]
+        mcp_servers: BTreeMap<String, McpServerConfig>,
+        #[serde(default)]
+        servers: BTreeMap<String, McpServerConfig>,
+    }
+
+    let mut out = BTreeMap::new();
+    for path in [cwd.join(".mcp.json"), cwd.join(".g-code").join("mcp.json")] {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<McpJsonFile>(&raw) else {
+            continue;
+        };
+        for (k, v) in parsed.mcp_servers {
+            out.insert(k, v);
+        }
+        for (k, v) in parsed.servers {
+            out.insert(k, v);
+        }
+    }
+    out
+}
+
+/// Persisted trust decisions for project `.mcp.json` stdio commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTrustStore {
+    #[serde(default)]
+    pub trusted: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl McpTrustStore {
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        fs::write(path, body)
+    }
+
+    pub fn is_trusted(&self, cwd: &Path, server_name: &str, cfg: &McpServerConfig) -> bool {
+        let key = workspace_trust_key(cwd);
+        self.trusted
+            .get(&key)
+            .and_then(|map| map.get(server_name))
+            .is_some_and(|fp| fp == &cfg.trust_fingerprint())
+    }
+
+    pub fn trust_workspace_servers(
+        &mut self,
+        cwd: &Path,
+        servers: &BTreeMap<String, McpServerConfig>,
+    ) {
+        let key = workspace_trust_key(cwd);
+        let entry = self.trusted.entry(key).or_default();
+        for (name, cfg) in servers {
+            entry.insert(name.clone(), cfg.trust_fingerprint());
+        }
+    }
+}
+
+fn workspace_trust_key(cwd: &Path) -> String {
+    cwd.to_string_lossy().to_ascii_lowercase()
+}
+
 /// Top-level configuration loaded from `config.toml` with built-in provider defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -226,6 +402,7 @@ pub struct AppConfig {
     pub default_profile: String,
     pub max_steps: usize,
     pub profiles: BTreeMap<String, ProviderProfile>,
+    pub mcp: McpConfig,
 }
 
 impl Default for AppConfig {
@@ -285,6 +462,7 @@ impl Default for AppConfig {
             default_profile: "nvidia".into(),
             max_steps: 25,
             profiles,
+            mcp: McpConfig::default(),
         }
     }
 }
@@ -359,6 +537,8 @@ impl AppConfig {
             max_steps: Option<usize>,
             #[serde(default)]
             profiles: BTreeMap<String, ProviderProfile>,
+            #[serde(default)]
+            mcp: McpConfig,
         }
 
         let parsed: PartialConfig = toml::from_str(input)?;
@@ -373,6 +553,7 @@ impl AppConfig {
         for (name, profile) in parsed.profiles {
             config.profiles.insert(name, profile);
         }
+        config.mcp = parsed.mcp;
 
         Ok(config)
     }
@@ -571,6 +752,56 @@ EMPTY=
             .unwrap();
         assert_eq!(k2, "nvapi-from-dotenv");
         assert_eq!(s2, ApiKeySource::DotEnv);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_config_and_workspace_json_and_trust_store_work() {
+        let dir = std::env::temp_dir().join(format!("g_code_mcp_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let toml_cfg = r#"
+[mcp.servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+auto_allow = true
+
+[mcp.servers.github.headers]
+Authorization = "Bearer ${GITHUB_TEST_TOKEN:-fallback}"
+"#;
+        let parsed = AppConfig::from_toml_str(toml_cfg).unwrap();
+        let gh = &parsed.mcp.servers["github"];
+        assert!(gh.is_http());
+        assert!(gh.auto_allow);
+
+        let mut dotenv = BTreeMap::new();
+        assert_eq!(
+            expand_env_vars(&gh.headers["Authorization"], &dotenv),
+            "Bearer fallback"
+        );
+        dotenv.insert("GITHUB_TEST_TOKEN".into(), "tok123".into());
+        assert_eq!(
+            expand_env_vars(&gh.headers["Authorization"], &dotenv),
+            "Bearer tok123"
+        );
+
+        fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."]}}}"#,
+        )
+        .unwrap();
+        let ws = load_workspace_mcp_servers(&dir);
+        assert!(ws.contains_key("fs"));
+        assert!(ws["fs"].is_stdio());
+
+        let trust_path = dir.join("trusted_mcp.json");
+        let mut trust = McpTrustStore::default();
+        assert!(!trust.is_trusted(&dir, "fs", &ws["fs"]));
+        trust.trust_workspace_servers(&dir, &ws);
+        trust.save(&trust_path).unwrap();
+        let reloaded = McpTrustStore::load(&trust_path);
+        assert!(reloaded.is_trusted(&dir, "fs", &ws["fs"]));
 
         let _ = fs::remove_dir_all(&dir);
     }

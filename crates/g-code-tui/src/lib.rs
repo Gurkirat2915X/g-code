@@ -4,10 +4,13 @@ pub mod app;
 pub mod approval;
 pub mod help;
 pub mod markdown;
+pub mod mcp_ui;
 pub mod picker;
+pub mod release_notes_ui;
 pub mod services_ui;
 pub mod sessions;
 pub mod setup;
+pub mod skills_ui;
 pub mod splash;
 pub mod ui;
 pub mod usage;
@@ -37,11 +40,14 @@ use g_code_core::installer::{
 };
 use g_code_core::updater::{
     DEFAULT_RELEASE_REPO, ReleaseInfo, UpdateCheckResult, check_for_update,
-    download_and_verify_release,
+    download_and_verify_release, save_release_notes_after_update,
 };
 use g_code_core::{
-    AgentConfig, AgentUiEvent, AppConfig, AppPaths, AuthStore, HttpPool, ModelInfo, PermissionMode,
-    build_agent_system_prompt, build_provider, list_provider_models, run_agent_loop,
+    AgentConfig, AgentUiEvent, AppConfig, AppPaths, AuthStore, COMPACT_KEEP_RECENT_MESSAGES,
+    HttpPool, McpServerSnapshot, ModelInfo, PermissionMode, SkillCatalog, StopReason,
+    build_agent_system_prompt_with_extras, build_provider, compact_messages_with_provider,
+    encode_rgba_clipboard, is_image_extension, list_provider_models, load_global_instructions,
+    run_agent_loop, unquote_dragged_path,
 };
 
 pub use crate::app::TuiLaunchOptions;
@@ -75,6 +81,7 @@ impl Drop for TerminalGuard {
 struct ActiveAgent {
     rx: mpsc::UnboundedReceiver<AgentUiEvent>,
     cancel_tx: watch::Sender<bool>,
+    is_compaction: bool,
 }
 
 enum UpdateEvent {
@@ -163,7 +170,10 @@ pub async fn run_tui(
         let (key_test_tx, mut key_test_rx) =
             mpsc::unbounded_channel::<(String, Result<usize, String>)>();
         let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateEvent>();
+        let (mcp_tx, mut mcp_rx) = mpsc::unbounded_channel::<Vec<McpServerSnapshot>>();
         let mut deferred_update: Option<(ReleaseInfo, PathBuf)> = None;
+        let mut last_mcp_cwd = state.current_cwd.clone();
+        spawn_mcp_configure(&state, &mcp_tx);
 
         if !opts.disable_update_check {
             spawn_update_check(&http_pool, &update_tx, false);
@@ -192,49 +202,64 @@ pub async fn run_tui(
         let mut frame_flush = tokio::time::interval(Duration::from_millis(33));
         frame_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut burst_chars: usize = 0;
+        let mut last_char_at: Option<tokio::time::Instant> = None;
+
         loop {
             let is_loading = state.is_streaming
                 || (state.services_modal.open && state.services.running_count() > 0)
-                || matches!(
-                    state.picker.cache.get(state.picker.active_provider()),
-                    Some(CatalogEntry::Loading)
-                )
-                || state
-                    .setup
-                    .test_results
-                    .values()
-                    .any(|v| matches!(v, KeyTestStatus::Testing));
+                || (state.picker.open
+                    && matches!(
+                        state.picker.cache.get(state.picker.active_provider()),
+                        Some(CatalogEntry::Loading)
+                    ))
+                || (state.setup.open
+                    && state
+                        .setup
+                        .test_results
+                        .values()
+                        .any(|v| matches!(v, KeyTestStatus::Testing)));
 
             tokio::select! {
                 maybe_ev = term_rx.recv() => {
-                    let Some(ev) = maybe_ev else {
+                    let Some(first_ev) = maybe_ev else {
                         break;
                     };
-                    let (mut quit, mut redraw) = handle_terminal_event(
-                        ev,
-                        &mut state,
-                        &mut active_agent,
-                        &http_pool,
-                        &catalog_tx,
-                        &key_test_tx,
-                        &update_tx,
-                    ).await;
+                    let mut raw_batch = vec![first_ev];
+                    while let Ok(queued) = term_rx.try_recv() {
+                        raw_batch.push(queued);
+                    }
 
-                    while !quit {
-                        let Ok(queued) = term_rx.try_recv() else {
-                            break;
-                        };
+                    let mut quit = false;
+                    let mut redraw = false;
+                    let now = tokio::time::Instant::now();
+                    for idx in 0..raw_batch.len() {
+                        let ev = sanitize_burst_event(
+                            &raw_batch[idx],
+                            &raw_batch[idx + 1..],
+                            &mut burst_chars,
+                            &mut last_char_at,
+                            now,
+                        );
                         let (q, r) = handle_terminal_event(
-                            queued,
+                            ev,
                             &mut state,
                             &mut active_agent,
                             &http_pool,
                             &catalog_tx,
                             &key_test_tx,
                             &update_tx,
+                            &mcp_tx,
                         ).await;
                         quit |= q;
                         redraw |= r;
+                        if state.current_cwd != last_mcp_cwd {
+                            last_mcp_cwd = state.current_cwd.clone();
+                            spawn_mcp_configure(&state, &mcp_tx);
+                        }
+                        if quit {
+                            break;
+                        }
                     }
 
                     if quit {
@@ -253,12 +278,25 @@ pub async fn run_tui(
                             Err(err) => state.picker.set_error(&profile_name, err),
                         }
                         terminal.draw(|frame| ui::render(frame, &mut state))?;
+                        dirty_render = false;
+                        last_draw = tokio::time::Instant::now();
                     }
                 }
                 maybe_test = key_test_rx.recv() => {
                     if let Some((profile_name, res)) = maybe_test {
                         state.setup.set_test_result(&profile_name, res);
                         terminal.draw(|frame| ui::render(frame, &mut state))?;
+                        dirty_render = false;
+                        last_draw = tokio::time::Instant::now();
+                    }
+                }
+                maybe_mcp = mcp_rx.recv() => {
+                    if let Some(snaps) = maybe_mcp {
+                        state.mcp_modal.snapshots = snaps;
+                        state.mcp_modal.clamp();
+                        terminal.draw(|frame| ui::render(frame, &mut state))?;
+                        dirty_render = false;
+                        last_draw = tokio::time::Instant::now();
                     }
                 }
                 maybe_update = update_rx.recv() => {
@@ -275,6 +313,8 @@ pub async fn run_tui(
                                         version(),
                                     ));
                                     terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                    dirty_render = false;
+                                    last_draw = tokio::time::Instant::now();
                                 } else {
                                     state.status_notice = format!("Updating to {}...", release.tag_name);
                                     state.push_system_notice(format!(
@@ -283,6 +323,8 @@ pub async fn run_tui(
                                         version(),
                                     ));
                                     terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                    dirty_render = false;
+                                    last_draw = tokio::time::Instant::now();
                                     spawn_update_download(&http_pool, release, &update_tx);
                                 }
                             }
@@ -293,12 +335,16 @@ pub async fn run_tui(
                                         version()
                                     ));
                                     terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                    dirty_render = false;
+                                    last_draw = tokio::time::Instant::now();
                                 }
                             }
                             UpdateEvent::CheckFailed { err, manual } => {
                                 if manual {
                                     state.push_system_notice(format!("Update check failed: {err}"));
                                     terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                    dirty_render = false;
+                                    last_draw = tokio::time::Instant::now();
                                 }
                             }
                             UpdateEvent::Downloaded { release, tmp_path } => {
@@ -309,6 +355,8 @@ pub async fn run_tui(
                                     ));
                                     deferred_update = Some((release, tmp_path));
                                     terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                    dirty_render = false;
+                                    last_draw = tokio::time::Instant::now();
                                 } else if let Some(target) = apply_downloaded_update_and_prepare_restart(
                                     &mut state,
                                     &mut terminal,
@@ -325,6 +373,8 @@ pub async fn run_tui(
                                     "Auto-update to {tag} failed: {err}"
                                 ));
                                 terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                dirty_render = false;
+                                last_draw = tokio::time::Instant::now();
                             }
                         }
                     }
@@ -354,12 +404,15 @@ pub async fn run_tui(
                                     }
                                 }
                             }
+                            let is_compaction = active_agent.as_ref().is_some_and(|a| a.is_compaction);
                             for agent_ev in batch {
                                 if matches!(
                                     agent_ev,
                                     AgentUiEvent::ApprovalNeeded(_)
                                         | AgentUiEvent::ToolStarted { .. }
                                         | AgentUiEvent::ToolFinished { .. }
+                                        | AgentUiEvent::ContextCompacted { .. }
+                                        | AgentUiEvent::StatusNotice(_)
                                         | AgentUiEvent::Completed { .. }
                                         | AgentUiEvent::Cancelled { .. }
                                         | AgentUiEvent::Failed(_)
@@ -372,7 +425,37 @@ pub async fn run_tui(
                                         | AgentUiEvent::Cancelled { .. }
                                         | AgentUiEvent::Failed(_)
                                 );
-                                state.on_agent_event(agent_ev);
+                                if is_compaction {
+                                    match agent_ev {
+                                        AgentUiEvent::ContextCompacted { .. }
+                                        | AgentUiEvent::StatusNotice(_) => {
+                                            state.on_agent_event(agent_ev);
+                                        }
+                                        AgentUiEvent::Completed { .. } => {
+                                            state.is_streaming = false;
+                                            state.status_notice = if state.secret_mode {
+                                                "Secret Mode".into()
+                                            } else {
+                                                "Ready".into()
+                                            };
+                                        }
+                                        AgentUiEvent::Cancelled { .. } => {
+                                            state.is_streaming = false;
+                                            state.status_notice = "Ready".into();
+                                            state.push_system_notice("Compaction cancelled.");
+                                        }
+                                        AgentUiEvent::Failed(err) => {
+                                            state.is_streaming = false;
+                                            state.status_notice = "Ready".into();
+                                            state.push_system_notice(format!(
+                                                "Compaction failed: {err}"
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    state.on_agent_event(agent_ev);
+                                }
                                 if finished {
                                     active_agent = None;
                                 }
@@ -427,6 +510,7 @@ pub async fn run_tui(
             }
         }
         state.services.stop_all_sync();
+        state.mcp.shutdown_all().await;
     }
 
     if let Some((exe, tag, relaunch_args)) = relaunch_after_exit {
@@ -484,10 +568,18 @@ async fn recv_agent_event(active: &mut Option<ActiveAgent>) -> Option<AgentUiEve
 }
 
 fn cancel_active_agent(active: &mut Option<ActiveAgent>, state: &mut AppState) {
+    let mut was_compaction = false;
     if let Some(agent) = active.take() {
+        was_compaction = agent.is_compaction;
         let _ = agent.cancel_tx.send(true);
     }
-    state.cancel_stream();
+    if was_compaction {
+        state.is_streaming = false;
+        state.status_notice = "Ready".into();
+        state.push_system_notice("Compaction cancelled.");
+    } else {
+        state.cancel_stream();
+    }
 }
 
 async fn handle_terminal_event(
@@ -498,6 +590,7 @@ async fn handle_terminal_event(
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
+    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
 ) -> (bool, bool) {
     match event {
         Event::Key(key) => {
@@ -512,20 +605,40 @@ async fn handle_terminal_event(
                 catalog_tx,
                 key_test_tx,
                 update_tx,
+                mcp_tx,
             )
             .await;
             (quit, !quit)
         }
         Event::Mouse(mouse) => match mouse.kind {
             MouseEventKind::ScrollUp => {
-                if state.help.open {
+                if state.pending_approval.is_some() || state.usage_open {
+                    return (false, false);
+                }
+                if state.release_notes.open {
+                    state.release_notes.scroll_up(3);
+                } else if state.help.open {
                     state.help.move_up();
-                } else if state.setup.open && matches!(state.setup.mode, SetupMode::Browse) {
-                    state.setup.move_up();
+                } else if state.setup.open {
+                    if matches!(state.setup.mode, SetupMode::Browse) {
+                        state.setup.move_up();
+                    }
+                } else if state.services_modal.open {
+                    state.services_modal.move_up();
+                } else if state.skills_modal.open {
+                    state.skills_modal.move_up();
+                } else if state.mcp_modal.open {
+                    state.mcp_modal.move_up();
                 } else if state.sessions_picker.open {
                     state.sessions_picker.move_up();
                 } else if state.picker.open {
-                    state.picker.move_up();
+                    match state.picker.focus {
+                        PickerFocus::Providers => {
+                            let profile = state.picker.prev_provider().to_string();
+                            ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+                        }
+                        PickerFocus::Models => state.picker.move_up(),
+                    }
                 } else if !state.matching_commands().is_empty() {
                     state.move_command_up();
                 } else {
@@ -534,20 +647,58 @@ async fn handle_terminal_event(
                 (false, true)
             }
             MouseEventKind::ScrollDown => {
-                if state.help.open {
+                if state.pending_approval.is_some() || state.usage_open {
+                    return (false, false);
+                }
+                if state.release_notes.open {
+                    state.release_notes.scroll_down(3);
+                } else if state.help.open {
                     state.help.move_down();
-                } else if state.setup.open && matches!(state.setup.mode, SetupMode::Browse) {
-                    state.setup.move_down();
+                } else if state.setup.open {
+                    if matches!(state.setup.mode, SetupMode::Browse) {
+                        state.setup.move_down();
+                    }
+                } else if state.services_modal.open {
+                    let count = state.services.snapshots().len();
+                    state.services_modal.move_down(count);
+                } else if state.skills_modal.open {
+                    let count = state.skills.entries.len();
+                    state.skills_modal.move_down(count);
+                } else if state.mcp_modal.open {
+                    state.mcp_modal.move_down();
                 } else if state.sessions_picker.open {
                     state.sessions_picker.move_down();
                 } else if state.picker.open {
-                    state.picker.move_down();
+                    match state.picker.focus {
+                        PickerFocus::Providers => {
+                            let profile = state.picker.next_provider().to_string();
+                            ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+                        }
+                        PickerFocus::Models => state.picker.move_down(),
+                    }
                 } else if !state.matching_commands().is_empty() {
                     state.move_command_down();
                 } else {
                     state.scroll_down(3);
                 }
                 (false, true)
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let any_modal = state.pending_approval.is_some()
+                    || state.release_notes.open
+                    || state.help.open
+                    || state.setup.open
+                    || state.services_modal.open
+                    || state.skills_modal.open
+                    || state.mcp_modal.open
+                    || state.sessions_picker.open
+                    || state.picker.open
+                    || state.usage_open;
+                if !any_modal && state.drag_composer_selection(mouse.column, mouse.row) {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 match state.handle_left_click(mouse.column, mouse.row) {
@@ -571,6 +722,11 @@ async fn handle_terminal_event(
                                 ensure_catalog_loaded(
                                     &profile, state, http_pool, catalog_tx, false,
                                 );
+                                (false, true)
+                            }
+                            SubmitOutcome::OpenMcp => {
+                                let snaps = state.mcp.snapshots().await;
+                                state.mcp_modal.open_with(snaps);
                                 (false, true)
                             }
                             SubmitOutcome::CheckForUpdates => {
@@ -615,6 +771,14 @@ async fn handle_terminal_event(
                         perform_service_modal_action(action, state).await;
                         (false, true)
                     }
+                    Some(ClickAction::SkillsAction(action)) => {
+                        perform_skills_modal_action(action, state);
+                        (false, true)
+                    }
+                    Some(ClickAction::McpAction(action)) => {
+                        perform_mcp_modal_action(action, state, mcp_tx).await;
+                        (false, true)
+                    }
                     None => (false, false),
                 }
             }
@@ -637,6 +801,7 @@ async fn handle_key_event(
     catalog_tx: &mpsc::UnboundedSender<(String, Result<Vec<ModelInfo>, String>)>,
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
+    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
 ) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
@@ -655,6 +820,18 @@ async fn handle_key_event(
             && state.resolve_pending_approval(action)
         {
             cancel_active_agent(active_agent, state);
+        }
+        return false;
+    }
+
+    if state.release_notes.open {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => state.release_notes.close(),
+            KeyCode::Up => state.release_notes.scroll_up(2),
+            KeyCode::Down => state.release_notes.scroll_down(2),
+            KeyCode::PageUp => state.release_notes.scroll_up(8),
+            KeyCode::PageDown => state.release_notes.scroll_down(8),
+            _ => {}
         }
         return false;
     }
@@ -686,6 +863,14 @@ async fn handle_key_event(
 
     if state.services_modal.open {
         return handle_services_key(key, ctrl, state).await;
+    }
+
+    if state.skills_modal.open {
+        return handle_skills_key(key, ctrl, state);
+    }
+
+    if state.mcp_modal.open {
+        return handle_mcp_key(key, ctrl, state, mcp_tx).await;
     }
 
     if state.sessions_picker.open {
@@ -747,6 +932,11 @@ async fn handle_key_event(
         }
         return false;
     }
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if (ctrl || alt) && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+        try_paste_from_clipboard(state).await;
+        return false;
+    }
 
     match key.code {
         KeyCode::Esc => {
@@ -755,17 +945,28 @@ async fn handle_key_event(
             }
         }
         KeyCode::Tab => state.autocomplete_command(),
-        KeyCode::Enter => match submit_and_start_agent(state, active_agent, http_pool).await {
-            SubmitOutcome::Quit => return true,
-            SubmitOutcome::OpenPicker(profile) => {
-                ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+        KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+            match submit_and_start_agent(state, active_agent, http_pool).await {
+                SubmitOutcome::Quit => return true,
+                SubmitOutcome::OpenPicker(profile) => {
+                    ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+                }
+                SubmitOutcome::OpenMcp => {
+                    let snaps = state.mcp.snapshots().await;
+                    state.mcp_modal.open_with(snaps);
+                }
+                SubmitOutcome::CheckForUpdates => {
+                    state.push_system_notice("Checking GitHub for newer releases...");
+                    spawn_update_check(http_pool, update_tx, true);
+                }
+                SubmitOutcome::Handled => {}
             }
-            SubmitOutcome::CheckForUpdates => {
-                state.push_system_notice("Checking GitHub for newer releases...");
-                spawn_update_check(http_pool, update_tx, true);
+        }
+        KeyCode::Enter => {
+            if state.composer.handle_key(KeyCode::Char(' '), KeyModifiers::NONE) {
+                state.clamp_command_selection();
             }
-            SubmitOutcome::Handled => {}
-        },
+        }
         KeyCode::PageUp => state.scroll_up(10),
         KeyCode::PageDown => state.scroll_down(10),
         KeyCode::Up => {
@@ -782,8 +983,15 @@ async fn handle_key_event(
                 state.scroll_down(2);
             }
         }
+        KeyCode::Backspace => {
+            if state.composer.text.is_empty() && !state.pending_images.is_empty() {
+                state.remove_pending_image(state.pending_images.len() - 1);
+            } else if state.composer.handle_key(KeyCode::Backspace, key.modifiers) {
+                state.clamp_command_selection();
+            }
+        }
         code => {
-            if state.composer.handle_edit_key(code, ctrl) {
+            if state.composer.handle_key(code, key.modifiers) {
                 state.clamp_command_selection();
             }
         }
@@ -928,6 +1136,11 @@ async fn execute_menu_command(
                     ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
                     false
                 }
+                SubmitOutcome::OpenMcp => {
+                    let snaps = state.mcp.snapshots().await;
+                    state.mcp_modal.open_with(snaps);
+                    false
+                }
                 SubmitOutcome::CheckForUpdates => {
                     state.push_system_notice("Checking GitHub for newer releases...");
                     spawn_update_check(http_pool, update_tx, true);
@@ -942,6 +1155,7 @@ async fn execute_menu_command(
 enum SubmitOutcome {
     Quit,
     OpenPicker(String),
+    OpenMcp,
     CheckForUpdates,
     Handled,
 }
@@ -954,8 +1168,67 @@ async fn submit_and_start_agent(
     match state.submit_input() {
         Some(SubmitAction::Quit) => SubmitOutcome::Quit,
         Some(SubmitAction::OpenModelPicker { profile }) => SubmitOutcome::OpenPicker(profile),
+        Some(SubmitAction::OpenMcp) => SubmitOutcome::OpenMcp,
         Some(SubmitAction::OpenSetup) => SubmitOutcome::Handled,
         Some(SubmitAction::CheckForUpdates) => SubmitOutcome::CheckForUpdates,
+        Some(SubmitAction::Compact {
+            profile_name,
+            profile,
+            api_key,
+            model,
+            cwd: _,
+            system_prompt,
+            history,
+            focus,
+        }) => {
+            let provider: Arc<dyn g_code_core::LlmProvider> =
+                Arc::from(build_provider(profile_name, http_pool, profile, api_key));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            state.is_streaming = true;
+            state.tick_count = 0;
+            state.status_notice = "Compacting context...".into();
+            tokio::spawn(async move {
+                match compact_messages_with_provider(
+                    provider.as_ref(),
+                    &model,
+                    Some(&system_prompt),
+                    &history,
+                    focus.as_deref(),
+                    COMPACT_KEEP_RECENT_MESSAGES,
+                    &cancel_rx,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        let kept_count = outcome.compacted_messages.len().saturating_sub(1);
+                        let _ = tx.send(AgentUiEvent::ContextCompacted {
+                            summary: outcome.summary,
+                            compacted_messages: outcome.compacted_messages,
+                            dropped_count: outcome.dropped_count,
+                            kept_count,
+                        });
+                        let _ = tx.send(AgentUiEvent::Completed {
+                            stop_reason: StopReason::EndTurn,
+                            steps: 1,
+                        });
+                    }
+                    Err(err) if *cancel_rx.borrow() => {
+                        let _ = err;
+                        let _ = tx.send(AgentUiEvent::Cancelled { steps: 0 });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AgentUiEvent::Failed(err));
+                    }
+                }
+            });
+            *active_agent = Some(ActiveAgent {
+                rx,
+                cancel_tx,
+                is_compaction: true,
+            });
+            SubmitOutcome::Handled
+        }
         Some(SubmitAction::StartAgent {
             profile_name,
             profile,
@@ -971,19 +1244,40 @@ async fn submit_and_start_agent(
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let policy = Arc::clone(&state.policy);
             let services = Arc::clone(&state.services);
+            let mcp = Arc::clone(&state.mcp);
+            let config_dir = state.paths.config_dir.clone();
+            let skills_dir = state.paths.skills_dir();
             tokio::spawn(async move {
                 let cwd_for_prompt = cwd.clone();
-                let prompt =
-                    tokio::task::spawn_blocking(move || build_agent_system_prompt(&cwd_for_prompt))
-                        .await
-                        .unwrap_or(fallback_prompt);
-                let config = AgentConfig::new(model, prompt);
+                let cfg_for_prompt = config_dir.clone();
+                let skills_for_prompt = skills_dir.clone();
+                let prompt = tokio::task::spawn_blocking(move || {
+                    let global_md = load_global_instructions(&cfg_for_prompt);
+                    let skills =
+                        SkillCatalog::discover(&cwd_for_prompt, Some(&skills_for_prompt));
+                    build_agent_system_prompt_with_extras(
+                        &cwd_for_prompt,
+                        global_md.as_deref(),
+                        skills.format_system_prompt_xml().as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or(fallback_prompt);
+                let deferred_tools = mcp.deferred_tools().await;
+                let mut config = AgentConfig::new(model, prompt);
+                config.global_skills_dir = Some(skills_dir);
+                config.deferred_tools = deferred_tools;
+                config.mcp_manager = Some(mcp);
                 run_agent_loop(
                     provider, cwd, config, history, policy, services, tx, cancel_rx,
                 )
                 .await;
             });
-            *active_agent = Some(ActiveAgent { rx, cancel_tx });
+            *active_agent = Some(ActiveAgent {
+                rx,
+                cancel_tx,
+                is_compaction: false,
+            });
             SubmitOutcome::Handled
         }
         None => SubmitOutcome::Handled,
@@ -1067,7 +1361,7 @@ fn handle_picker_key(
         },
         code => match state.picker.focus {
             PickerFocus::Providers => {
-                if state.picker.provider_search.handle_edit_key(code, ctrl) {
+                if state.picker.provider_search.handle_key(code, key.modifiers) {
                     if let Some(first) = state.picker.filtered_providers().first().copied() {
                         let first = first.to_string();
                         state.picker.select_provider(&first);
@@ -1076,7 +1370,7 @@ fn handle_picker_key(
                 }
             }
             PickerFocus::Models => {
-                if state.picker.search.handle_edit_key(code, ctrl) {
+                if state.picker.search.handle_key(code, key.modifiers) {
                     state.picker.selected_idx = 0;
                 }
             }
@@ -1111,13 +1405,148 @@ fn handle_sessions_key(key: KeyEvent, ctrl: bool, state: &mut AppState) -> bool 
                 state.resume_session(&id);
             }
         }
+        KeyCode::Backspace => {
+            if state.composer.text.is_empty() && !state.pending_images.is_empty() {
+                state.remove_pending_image(state.pending_images.len() - 1);
+            } else if state.composer.handle_key(KeyCode::Backspace, key.modifiers) {
+                state.clamp_command_selection();
+            }
+        }
         code => {
-            if state.sessions_picker.search.handle_edit_key(code, ctrl) {
+            if state.sessions_picker.search.handle_key(code, key.modifiers) {
                 state.sessions_picker.selected_idx = 0;
             }
         }
     }
     false
+}
+
+fn spawn_mcp_configure(
+    state: &AppState,
+    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+) {
+    let mcp = Arc::clone(&state.mcp);
+    let cwd = PathBuf::from(&state.current_cwd);
+    let config = state.config.clone();
+    let dotenv = state.dotenv.clone();
+    let trust = state.mcp_trust.clone();
+    let tx = mcp_tx.clone();
+    tokio::spawn(async move {
+        mcp.configure_and_connect(&cwd, &config, &dotenv, &trust)
+            .await;
+        let _ = tx.send(mcp.snapshots().await);
+    });
+}
+
+async fn handle_mcp_key(
+    key: KeyEvent,
+    ctrl: bool,
+    state: &mut AppState,
+    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+) -> bool {
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        state.mcp_modal.close();
+        return false;
+    }
+    match key.code {
+        KeyCode::Esc => state.mcp_modal.close(),
+        KeyCode::Up => state.mcp_modal.move_up(),
+        KeyCode::Down => state.mcp_modal.move_down(),
+        KeyCode::Char('t') | KeyCode::Char('T') => {
+            perform_mcp_modal_action("mcp:trust", state, mcp_tx).await;
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            perform_mcp_modal_action("mcp:reconnect", state, mcp_tx).await;
+        }
+        KeyCode::Char('a') | KeyCode::Char('A') => {
+            perform_mcp_modal_action("mcp:reload", state, mcp_tx).await;
+        }
+        _ => {}
+    }
+    false
+}
+
+async fn perform_mcp_modal_action(
+    action: &str,
+    state: &mut AppState,
+    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+) {
+    let cwd = PathBuf::from(&state.current_cwd);
+    match action {
+        "mcp:trust" => {
+            let mcp = Arc::clone(&state.mcp);
+            let dotenv = state.dotenv.clone();
+            let trust_path = state.paths.trusted_mcp_file();
+            let ws = g_code_core::load_workspace_mcp_servers(&cwd);
+            state.mcp_trust.trust_workspace_servers(&cwd, &ws);
+            let mut trust_clone = state.mcp_trust.clone();
+            let tx = mcp_tx.clone();
+            state.mcp_modal.status_line = "Trusting & connecting workspace servers...".into();
+            tokio::spawn(async move {
+                let _ = mcp
+                    .trust_and_connect_workspace(&cwd, &dotenv, &mut trust_clone, &trust_path)
+                    .await;
+                let _ = tx.send(mcp.snapshots().await);
+            });
+        }
+        "mcp:reconnect" => {
+            if let Some(name) = state.mcp_modal.selected_server_name().map(str::to_string) {
+                let mcp = Arc::clone(&state.mcp);
+                let dotenv = state.dotenv.clone();
+                let trust = state.mcp_trust.clone();
+                let tx = mcp_tx.clone();
+                state.mcp_modal.status_line = format!("Reconnecting `{name}`...");
+                tokio::spawn(async move {
+                    let _ = mcp.reconnect_server(&name, &cwd, &dotenv, &trust).await;
+                    let _ = tx.send(mcp.snapshots().await);
+                });
+            }
+        }
+        "mcp:reload" => {
+            state.mcp_modal.status_line = "Reloading MCP servers...".into();
+            spawn_mcp_configure(state, mcp_tx);
+        }
+        "mcp:close" => state.mcp_modal.close(),
+        _ => {}
+    }
+}
+
+fn handle_skills_key(key: KeyEvent, ctrl: bool, state: &mut AppState) -> bool {
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        state.skills_modal.close();
+        return false;
+    }
+    match key.code {
+        KeyCode::Esc => state.skills_modal.close(),
+        KeyCode::Up => state.skills_modal.move_up(),
+        KeyCode::Down => {
+            let count = state.skills.entries.len();
+            state.skills_modal.move_down(count);
+        }
+        KeyCode::Enter => perform_skills_modal_action("skills:use", state),
+        KeyCode::Char('r') | KeyCode::Char('R') => perform_skills_modal_action("skills:refresh", state),
+        _ => {}
+    }
+    false
+}
+
+fn perform_skills_modal_action(action: &str, state: &mut AppState) {
+    match action {
+        "skills:use" => {
+            if let Some(name) = state.skills_modal.selected_name(&state.skills).map(str::to_string) {
+                state.composer.set(format!("/{name} "));
+                state.skills_modal.close();
+            }
+        }
+        "skills:refresh" => {
+            state.refresh_workspace_context();
+            let count = state.skills.entries.len();
+            state.skills_modal.clamp(count);
+            state.skills_modal.status_line = format!("Refreshed ({count} skill(s))");
+        }
+        "skills:close" => state.skills_modal.close(),
+        _ => {}
+    }
 }
 
 async fn handle_services_key(key: KeyEvent, ctrl: bool, state: &mut AppState) -> bool {
@@ -1235,7 +1664,7 @@ fn handle_setup_key(
         }
         code => match &mut state.setup.mode {
             SetupMode::EditingKey { input, .. } => {
-                input.handle_edit_key(code, ctrl);
+                input.handle_key(code, key.modifiers);
             }
             SetupMode::AddingCustom {
                 field,
@@ -1250,7 +1679,7 @@ fn handle_setup_key(
                     crate::setup::CustomField::DefaultModel => default_model,
                     crate::setup::CustomField::ApiKey => api_key,
                 };
-                target.handle_edit_key(code, ctrl);
+                target.handle_key(code, key.modifiers);
             }
             SetupMode::Browse => {}
         },
@@ -1583,6 +2012,12 @@ fn apply_downloaded_update_and_prepare_restart(
 
     match res {
         Ok(exe) => {
+            let _ = save_release_notes_after_update(
+                &state.paths.pending_release_notes_file(),
+                &state.paths.last_release_notes_file(),
+                version(),
+                &release,
+            );
             let relaunch_args = build_relaunch_args(state);
             state.status_notice = format!("Installed {} — restarting...", release.tag_name);
             state.push_system_notice(format!(
@@ -1606,12 +2041,133 @@ fn apply_downloaded_update_and_prepare_restart(
     }
 }
 
+fn sanitize_burst_event(
+    event: &Event,
+    remaining: &[Event],
+    burst_chars: &mut usize,
+    last_char_at: &mut Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Event {
+    match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if let KeyCode::Char(_) = key.code {
+                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if last_char_at
+                        .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_millis(25))
+                    {
+                        *burst_chars = burst_chars.saturating_add(1);
+                    } else {
+                        *burst_chars = 1;
+                    }
+                    *last_char_at = Some(now);
+                }
+            } else if key.code == KeyCode::Enter {
+                let has_more_paste_keys = remaining.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        Event::Key(k)
+                            if k.kind != KeyEventKind::Release
+                                && matches!(k.code, KeyCode::Char(_) | KeyCode::Enter)
+                    ) || matches!(ev, Event::Paste(_))
+                });
+                let rapid_burst = *burst_chars >= 2
+                    && last_char_at
+                        .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_millis(10));
+                let modified = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+                if has_more_paste_keys || rapid_burst || modified {
+                    *last_char_at = Some(now);
+                    return Event::Key(KeyEvent::new_with_kind(
+                        KeyCode::Char(' '),
+                        KeyModifiers::NONE,
+                        KeyEventKind::Press,
+                    ));
+                }
+                *burst_chars = 0;
+            }
+            event.clone()
+        }
+        _ => event.clone(),
+    }
+}
+
+async fn try_paste_from_clipboard(state: &mut AppState) {
+    let idx = state.pending_images.len() + 1;
+    enum ClipPayload {
+        Image(Result<g_code_core::EncodedImage, String>),
+        Text(String),
+        Empty,
+    }
+    let payload = tokio::task::spawn_blocking(move || {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return ClipPayload::Empty;
+        };
+        if let Ok(img) = cb.get_image() {
+            let res = encode_rgba_clipboard(
+                img.width,
+                img.height,
+                img.bytes.as_ref(),
+                &format!("clipboard-{idx}.png"),
+            );
+            return ClipPayload::Image(res);
+        }
+        if let Ok(text) = cb.get_text() {
+            return ClipPayload::Text(text);
+        }
+        ClipPayload::Empty
+    })
+    .await
+    .unwrap_or(ClipPayload::Empty);
+
+    match payload {
+        ClipPayload::Image(Ok(encoded)) => match state.attach_image(encoded) {
+            Ok(msg) => state.push_system_notice(msg),
+            Err(err) => state.push_system_notice(err),
+        },
+        ClipPayload::Image(Err(err)) => {
+            state.push_system_notice(format!("Clipboard image error: {err}"));
+        }
+        ClipPayload::Text(text) => {
+            let _ = handle_paste_text(&text, state);
+        }
+        ClipPayload::Empty => {}
+    }
+}
+
 fn handle_paste_text(raw: &str, state: &mut AppState) -> bool {
+    if !state.setup.open
+        && !state.picker.open
+        && !state.sessions_picker.open
+        && !state.help.open
+        && !state.usage_open
+        && !state.release_notes.open
+    {
+        let unquoted = unquote_dragged_path(raw);
+        if !unquoted.is_empty() && !unquoted.contains('\n') && !unquoted.contains('\r') {
+            let candidate = std::path::Path::new(unquoted);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                std::path::Path::new(&state.current_cwd).join(candidate)
+            };
+            if full.is_file() && is_image_extension(&full) {
+                match state.attach_image_from_path(unquoted) {
+                    Ok(msg) => state.push_system_notice(msg),
+                    Err(err) => state.push_system_notice(format!("Image attach error: {err}")),
+                }
+                return true;
+            }
+        }
+    }
+
     let clean: String = raw
         .chars()
-        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
         .collect();
-    if clean.is_empty() || state.help.open || state.usage_open {
+    if clean.is_empty() || state.help.open || state.usage_open || state.release_notes.open {
         return false;
     }
 
@@ -1886,12 +2442,46 @@ mod tests {
             false,
             &TuiLaunchOptions::default(),
         );
-        assert!(handle_paste_text("Hello 🚀\nRust!", &mut state));
+        assert!(handle_paste_text("Hello 🚀\nRust!\x08", &mut state));
         assert_eq!(state.composer.text, "Hello 🚀 Rust!");
 
         state.open_model_picker("nvidia", "");
         assert!(handle_paste_text("✨", &mut state));
         assert_eq!(state.picker.search.text, "✨");
+    }
+
+    #[test]
+    fn paste_burst_and_shift_enter_do_not_submit_prompt() {
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let trailing = [Event::Key(KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::NONE,
+        ))];
+        let mut burst = 0;
+        let mut last = None;
+        let now = tokio::time::Instant::now();
+
+        // Enter followed by queued pasted chars converts to space instead of submitting.
+        let sanitized = sanitize_burst_event(&enter, &trailing, &mut burst, &mut last, now);
+        assert_eq!(
+            sanitized,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            ))
+        );
+
+        // Shift+Enter also becomes space, whereas an isolated normal Enter passes through.
+        let shift_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_ne!(
+            sanitize_burst_event(&shift_enter, &[], &mut 0, &mut None, now),
+            shift_enter
+        );
+        assert_eq!(
+            sanitize_burst_event(&enter, &[], &mut 0, &mut None, now),
+            enter
+        );
     }
 
     #[test]

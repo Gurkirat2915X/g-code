@@ -38,9 +38,29 @@ const CHAT_SHORTCUTS: &[ShortcutEntry] = &[
         command: None,
     },
     ShortcutEntry {
+        keys: "Ctrl+A · Shift+←→",
+        desc: "Select all or highlight prompt text",
+        command: None,
+    },
+    ShortcutEntry {
+        keys: "Ctrl+V  /image",
+        desc: "Paste clipboard image/text or attach /image <path>",
+        command: None,
+    },
+    ShortcutEntry {
         keys: "Ctrl+M  /model",
         desc: "Open provider + model picker",
         command: Some("/model"),
+    },
+    ShortcutEntry {
+        keys: "/mcp",
+        desc: "Manage rmcp MCP servers, workspace trust & tools",
+        command: Some("/mcp"),
+    },
+    ShortcutEntry {
+        keys: "/skills",
+        desc: "Browse & invoke local/global SKILL.md skills",
+        command: Some("/skills"),
     },
     ShortcutEntry {
         keys: "Ctrl+S  /sessions",
@@ -83,6 +103,11 @@ const CHAT_SHORTCUTS: &[ShortcutEntry] = &[
         command: Some("/new"),
     },
     ShortcutEntry {
+        keys: "/compact",
+        desc: "Summarize older turns (/compact [focus])",
+        command: None,
+    },
+    ShortcutEntry {
         keys: "PgUp / PgDn / Wheel",
         desc: "Scroll chat transcript",
         command: None,
@@ -91,6 +116,11 @@ const CHAT_SHORTCUTS: &[ShortcutEntry] = &[
         keys: "Ctrl+H  F1  /help",
         desc: "Toggle this options dialog",
         command: None,
+    },
+    ShortcutEntry {
+        keys: "/whatsnew",
+        desc: "Show What's New release notes for this version",
+        command: Some("/whatsnew"),
     },
     ShortcutEntry {
         keys: "/update",

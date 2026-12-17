@@ -92,6 +92,22 @@ impl AppPaths {
         self.data_dir.join("sessions")
     }
 
+    pub fn skills_dir(&self) -> PathBuf {
+        self.config_dir.join("skills")
+    }
+
+    pub fn trusted_mcp_file(&self) -> PathBuf {
+        self.data_dir.join("trusted_mcp.json")
+    }
+
+    pub fn pending_release_notes_file(&self) -> PathBuf {
+        self.data_dir.join("pending_release_notes.json")
+    }
+
+    pub fn last_release_notes_file(&self) -> PathBuf {
+        self.data_dir.join("last_release_notes.json")
+    }
+
     /// Default path to OpenCode's auth file for optional key import.
     pub fn opencode_auth_file() -> Option<PathBuf> {
         let home = std::env::var("USERPROFILE")

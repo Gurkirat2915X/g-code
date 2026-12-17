@@ -159,6 +159,25 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
                 }
             }
             Role::Tool => {
+                let extra_images: Vec<Value> = msg
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Image {
+                            media_type,
+                            data_base64,
+                            ..
+                        } => Some(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data_base64,
+                            }
+                        })),
+                        _ => None,
+                    })
+                    .collect();
                 let mut blocks = Vec::new();
                 for block in &msg.content {
                     if let ContentBlock::ToolResult {
@@ -167,10 +186,17 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
                         is_error,
                     } = block
                     {
+                        let tool_content = if extra_images.is_empty() {
+                            Value::String(content.clone())
+                        } else {
+                            let mut arr = vec![json!({ "type": "text", "text": content })];
+                            arr.extend(extra_images.clone());
+                            Value::Array(arr)
+                        };
                         blocks.push(json!({
                             "type": "tool_result",
                             "tool_use_id": tool_call_id,
-                            "content": content,
+                            "content": tool_content,
                             "is_error": is_error,
                         }));
                     }
@@ -201,7 +227,8 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
                         // Unsigned client-stored thinking blocks cannot be replayed verbatim.
                         ContentBlock::Thinking { .. }
                         | ContentBlock::Text { .. }
-                        | ContentBlock::ToolResult { .. } => {}
+                        | ContentBlock::ToolResult { .. }
+                        | ContentBlock::Image { .. } => {}
                     }
                 }
                 if !blocks.is_empty() {
@@ -248,6 +275,20 @@ fn build_user_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
         match b {
             ContentBlock::Text { text } if !text.is_empty() => {
                 out.push(json!({ "type": "text", "text": text }));
+            }
+            ContentBlock::Image {
+                media_type,
+                data_base64,
+                ..
+            } => {
+                out.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": data_base64,
+                    }
+                }));
             }
             ContentBlock::ToolResult {
                 tool_call_id,

@@ -44,9 +44,17 @@ pub fn estimate_tokens(text: &str) -> u64 {
 
 /// Computes live context token composition from `state`.
 pub fn compute_context_breakdown(state: &AppState, system_prompt: &str) -> ContextBreakdown {
+    let image_count: u64 = state
+        .history
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter(|b| matches!(b, g_code_core::ContentBlock::Image { .. }))
+        .count() as u64;
+    let draft_images: u64 = state.pending_images.len() as u64;
     let mut bd = ContextBreakdown {
         system_tokens: estimate_tokens(system_prompt),
-        draft_tokens: estimate_tokens(&state.composer.text),
+        draft_tokens: estimate_tokens(&state.composer.text) + draft_images * 1600,
+        user_tokens: image_count * 1600,
         ..Default::default()
     };
     for entry in &state.entries {
@@ -73,6 +81,21 @@ pub(crate) fn compute_context_breakdown_cached(
         state.usage_cache.system_len = sys_len;
         state.usage_cache.system_tokens = estimate_tokens(system_prompt);
     }
+    compute_cached_with_sys(state)
+}
+
+pub(crate) fn compute_state_breakdown_cached(state: &mut AppState) -> ContextBreakdown {
+    let sys_ptr = state.cached_system_prompt.as_ptr() as usize;
+    let sys_len = state.cached_system_prompt.len();
+    if state.usage_cache.system_ptr != sys_ptr || state.usage_cache.system_len != sys_len {
+        state.usage_cache.system_ptr = sys_ptr;
+        state.usage_cache.system_len = sys_len;
+        state.usage_cache.system_tokens = estimate_tokens(&state.cached_system_prompt);
+    }
+    compute_cached_with_sys(state)
+}
+
+fn compute_cached_with_sys(state: &mut AppState) -> ContextBreakdown {
 
     let prefix_end = state.entries.len().saturating_sub(1);
     if prefix_end < state.usage_cache.prefix_count {
@@ -91,12 +114,19 @@ pub(crate) fn compute_context_breakdown_cached(
         state.usage_cache.prefix_count += 1;
     }
 
+    let draft_images: u64 = state.pending_images.len() as u64;
+    let hist_images: u64 = state
+        .history
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter(|b| matches!(b, g_code_core::ContentBlock::Image { .. }))
+        .count() as u64;
     let mut bd = ContextBreakdown {
         system_tokens: state.usage_cache.system_tokens,
-        user_tokens: state.usage_cache.prefix_user,
+        user_tokens: state.usage_cache.prefix_user + hist_images * 1600,
         thinking_tokens: state.usage_cache.prefix_thinking,
         reply_tokens: state.usage_cache.prefix_reply,
-        draft_tokens: estimate_tokens(&state.composer.text),
+        draft_tokens: estimate_tokens(&state.composer.text) + draft_images * 1600,
     };
     if let Some(last) = state.entries.last()
         && !state.entries.is_empty()
@@ -170,12 +200,11 @@ pub fn footer_context_badge(
     format_context_badge(current_context_tokens(state, system_prompt), theme)
 }
 
-pub(crate) fn footer_context_badge_cached(
+pub(crate) fn footer_context_badge_for_state(
     state: &mut AppState,
-    system_prompt: &str,
     theme: &Theme,
 ) -> (String, String, ratatui::style::Color) {
-    let bd = compute_context_breakdown_cached(state, system_prompt);
+    let bd = compute_state_breakdown_cached(state);
     let used = total_tokens_from_breakdown(state, &bd);
     format_context_badge(used, theme)
 }
@@ -208,6 +237,29 @@ pub fn render_usage_modal(
     system_prompt: &str,
     theme: &Theme,
 ) {
+    let bd = if system_prompt.is_empty() {
+        compute_state_breakdown_cached(state)
+    } else {
+        compute_context_breakdown_cached(state, system_prompt)
+    };
+    render_usage_modal_with_breakdown(frame, state, bd, theme);
+}
+
+pub(crate) fn render_usage_modal_for_state(
+    frame: &mut Frame,
+    state: &mut AppState,
+    theme: &Theme,
+) {
+    let bd = compute_state_breakdown_cached(state);
+    render_usage_modal_with_breakdown(frame, state, bd, theme);
+}
+
+fn render_usage_modal_with_breakdown(
+    frame: &mut Frame,
+    state: &mut AppState,
+    bd: ContextBreakdown,
+    theme: &Theme,
+) {
     let mut modal_box = None;
     let inner = widgets::render_modal_shell(
         frame,
@@ -230,7 +282,6 @@ pub fn render_usage_modal(
     ])
     .split(inner);
 
-    let bd = compute_context_breakdown_cached(state, system_prompt);
     let used = total_tokens_from_breakdown(state, &bd);
     let pct = ((used as f64) / (CONTEXT_WINDOW_LIMIT as f64) * 100.0).min(100.0);
     let remaining = CONTEXT_WINDOW_LIMIT.saturating_sub(used);
