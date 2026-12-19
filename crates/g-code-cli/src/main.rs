@@ -51,7 +51,7 @@ fn parse_args(args: &[String]) -> CliAction {
             open_sessions: false,
             resume_id: None,
             disable_update_check: false,
-            permission_mode: PermissionMode::Ask,
+            permission_mode: PermissionMode::Auto,
         };
     }
 
@@ -74,7 +74,7 @@ fn parse_args(args: &[String]) -> CliAction {
     let mut open_sessions = false;
     let mut resume_id: Option<String> = None;
     let mut disable_update_check = false;
-    let mut permission_mode = PermissionMode::Ask;
+    let mut permission_mode = PermissionMode::Auto;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -82,6 +82,7 @@ fn parse_args(args: &[String]) -> CliAction {
         match args[i].as_str() {
             "--secret" | "--incognito" | "--no-save" => secret_mode = true,
             "--no-update-check" => disable_update_check = true,
+            "--ask" => permission_mode = PermissionMode::Ask,
             "--auto" => permission_mode = PermissionMode::Auto,
             "--yolo" => permission_mode = PermissionMode::Yolo,
             "-c" | "--continue" => continue_latest = true,
@@ -112,7 +113,7 @@ fn parse_args(args: &[String]) -> CliAction {
         && !continue_latest
         && !open_sessions
         && resume_id.is_none()
-        && permission_mode == PermissionMode::Ask
+        && permission_mode == PermissionMode::Auto
     {
         return CliAction::OneShot {
             target: positionals[0].clone(),
@@ -397,7 +398,8 @@ fn print_help() {
     );
     println!("  -r, --resume [id]          Open Session Picker or resume a specific session ID");
     println!("      --secret               Secret Mode (stealth theme, no disk history)");
-    println!("      --auto                 Auto-approve workspace writes/edits (Ask on shell)");
+    println!("      --ask                  Prompt before workspace writes/edits and shell commands");
+    println!("      --auto                 Auto-approve workspace writes/edits (default; Ask on shell)");
     println!("      --yolo                 Auto-approve all workspace tools & shell commands");
     println!("      --no-update-check      Skip background GitHub release check on startup\n");
     println!("TUI Slash Commands:");
@@ -412,6 +414,7 @@ fn print_help() {
     println!("  /services      Inspect, restart, or stop background services");
     println!("  /setup         Configure providers, test keys, or set default model");
     println!("  /secret        Toggle Secret Mode (or /normal / Ctrl+P to exit)");
+    println!("  /sound         Toggle notification sounds (/sound [on|off|test|status])");
     println!("  /thinking      Expand or minimize thinking blocks (Ctrl+T)");
     println!("  /whatsnew      Show What's New release notes for this version");
     println!("  /update        Check for a newer release, install it, and restart");

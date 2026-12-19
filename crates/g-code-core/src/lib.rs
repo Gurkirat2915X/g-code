@@ -14,11 +14,13 @@ pub mod policy;
 pub mod provider;
 pub mod services;
 pub mod skills;
+pub mod sound;
 pub mod sse;
 pub mod storage;
 pub mod tools;
 pub mod toolset;
 pub mod updater;
+pub mod web;
 pub mod workspace;
 
 pub use agent::{AgentConfig, AgentUiEvent, ApprovalDecision, ApprovalRequest, run_agent_loop};
@@ -31,9 +33,13 @@ pub use compact::{
 };
 pub use config::{
     ApiKeySource, AppConfig, AuthStore, McpConfig, McpServerConfig, McpTrustStore, ProviderKind,
-    ProviderProfile, ProviderQuirks, expand_env_vars, load_workspace_mcp_servers,
+    ProviderProfile, ProviderQuirks, SoundSettings, WebSearchProvider, WebSearchSettings,
+    expand_env_vars, load_workspace_mcp_servers,
 };
-pub use mcp::{McpManager, McpServerSnapshot, McpServerSource, McpServerStatus, McpToolInfo};
+pub use mcp::{
+    McpManager, McpPreset, McpServerSnapshot, McpServerSource, McpServerStatus, McpToolInfo,
+    browser_mcp_presets, command_exists_on_path,
+};
 pub use media::{
     EncodedImage, encode_image_file, encode_rgba_clipboard, is_image_extension,
     unquote_dragged_path,
@@ -55,6 +61,7 @@ pub use services::{
     spawn_shell_wrapped,
 };
 pub use skills::{SkillCatalog, SkillEntry, SkillScope};
+pub use sound::{SoundEvent, play_sound_for_event, play_sound_force};
 pub use storage::{
     LoadedSession, RestoredTurn, SessionMeta, SessionRecord, SessionStore, SessionSummary,
     format_relative_age,
@@ -65,6 +72,11 @@ pub use tools::{
     resolve_workspace_path, summarize_tool_target, tool_definitions,
 };
 pub use toolset::{DeferredTool, TOOL_SEARCH_NAME, ToolRegistry, tool_search_definition};
+pub use web::{
+    WEB_SEARCH_BACKENDS, WebSearchConfig, WebSearchResult, exec_web_fetch, exec_web_search,
+    resolve_web_key_with_source, test_search_provider_key, url_host_label, validate_fetch_url,
+    web_tool_definitions,
+};
 pub use workspace::{
     WorkspaceSummary, build_agent_system_prompt, build_agent_system_prompt_with_extras,
     inspect_workspace, load_global_instructions, load_workspace_instructions,

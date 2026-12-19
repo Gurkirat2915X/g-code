@@ -81,9 +81,9 @@ pub struct ResolvedPath {
     pub inside_workspace: bool,
 }
 
-/// Returns canonical JSON schemas for all built-in Phase 8 coding tools.
+/// Returns canonical JSON schemas for all built-in coding, web, and skill tools.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    vec![
+    let mut defs = vec![
         ToolDefinition {
             name: "read_file".into(),
             description: "Read UTF-8 text lines (with 1-based line numbers) OR inspect local PNG/JPEG/WebP/GIF images directly for vision models.".into(),
@@ -241,7 +241,29 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["name"]
             }),
         },
-    ]
+    ];
+    defs.extend(crate::web::web_tool_definitions());
+    defs
+}
+
+fn normalize_rel_path<'a>(path: &'a Path, base: &Path) -> std::borrow::Cow<'a, str> {
+    let stripped = path.strip_prefix(base).unwrap_or(path);
+    match stripped.to_string_lossy() {
+        std::borrow::Cow::Borrowed(s) => {
+            if s.contains('\\') {
+                std::borrow::Cow::Owned(s.replace('\\', "/"))
+            } else {
+                std::borrow::Cow::Borrowed(s)
+            }
+        }
+        std::borrow::Cow::Owned(s) => {
+            if s.contains('\\') {
+                std::borrow::Cow::Owned(s.replace('\\', "/"))
+            } else {
+                std::borrow::Cow::Owned(s)
+            }
+        }
+    }
 }
 
 /// Resolves `raw_path` relative to `cwd` and determines whether it stays inside `cwd`.
@@ -308,6 +330,21 @@ pub fn summarize_tool_target(name: &str, args: &Value) -> String {
                 format!("{action} {svc}")
             }
         }
+        "web_fetch" => args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(|u| u.chars().take(48).collect())
+            .unwrap_or_default(),
+        "web_search" => args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(|q| format!("'{q}'"))
+            .unwrap_or_default(),
+        "load_skill" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         _ => extract_path_arg(args).unwrap_or_default().to_string(),
     }
 }
@@ -360,6 +397,16 @@ pub async fn execute_tool_with_services(
     execute_tool_with_context(cwd, name, args, output_tx, services, None).await
 }
 
+/// Optional runtime dependencies supplied to built-in tool handlers.
+#[derive(Debug, Clone, Default)]
+pub struct ToolRuntimeContext<'a> {
+    pub output_tx: Option<mpsc::UnboundedSender<String>>,
+    pub services: Option<&'a ServiceManager>,
+    pub global_skills_dir: Option<&'a Path>,
+    pub http_pool: Option<&'a crate::openai_compat::HttpPool>,
+    pub web_search: Option<&'a crate::web::WebSearchConfig>,
+}
+
 /// Executes a tool call with optional live stream deltas, [`ServiceManager`], and global skills directory.
 pub async fn execute_tool_with_context(
     cwd: &Path,
@@ -369,17 +416,63 @@ pub async fn execute_tool_with_context(
     services: Option<&ServiceManager>,
     global_skills_dir: Option<&Path>,
 ) -> ToolExecutionOutput {
+    execute_tool_with_runtime(
+        cwd,
+        name,
+        args,
+        ToolRuntimeContext {
+            output_tx,
+            services,
+            global_skills_dir,
+            http_pool: None,
+            web_search: None,
+        },
+    )
+    .await
+}
+
+/// Executes a built-in tool call with full optional runtime dependencies (`services`, `skills`, `http_pool`, `web_search`).
+pub async fn execute_tool_with_runtime(
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    ctx: ToolRuntimeContext<'_>,
+) -> ToolExecutionOutput {
     if name == "run_command" {
-        return exec_run_command(cwd, args, output_tx).await;
+        return exec_run_command(cwd, args, ctx.output_tx).await;
     }
     if name == "service" {
-        return exec_service_tool(cwd, args, services).await;
+        return exec_service_tool(cwd, args, ctx.services).await;
+    }
+    if name == "web_fetch" {
+        let owned_pool;
+        let pool = match ctx.http_pool {
+            Some(p) => p,
+            None => {
+                owned_pool = crate::openai_compat::HttpPool::new();
+                &owned_pool
+            }
+        };
+        return crate::web::exec_web_fetch(pool, args).await;
+    }
+    if name == "web_search" {
+        let owned_pool;
+        let pool = match ctx.http_pool {
+            Some(p) => p,
+            None => {
+                owned_pool = crate::openai_compat::HttpPool::new();
+                &owned_pool
+            }
+        };
+        let default_cfg = crate::web::WebSearchConfig::default();
+        let cfg = ctx.web_search.unwrap_or(&default_cfg);
+        return crate::web::exec_web_search(pool, cfg, args).await;
     }
 
     let cwd_owned = cwd.to_path_buf();
     let name_owned = name.to_string();
     let args_owned = args.clone();
-    let skills_dir_owned = global_skills_dir.map(Path::to_path_buf);
+    let skills_dir_owned = ctx.global_skills_dir.map(Path::to_path_buf);
 
     tokio::task::spawn_blocking(move || match name_owned.as_str() {
         "read_file" => exec_read_file(&cwd_owned, &args_owned),
@@ -605,11 +698,7 @@ fn exec_list_files(cwd: &Path, args: &Value) -> ToolExecutionOutput {
             if should_skip_dir_entry(file_name) {
                 continue;
             }
-            let ws_rel = child
-                .strip_prefix(&root)
-                .unwrap_or(&child)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let ws_rel = normalize_rel_path(&child, &root);
             if let Some(ig) = &ignore
                 && ig.is_ignored(&ws_rel, file_name, is_dir)
             {
@@ -618,12 +707,7 @@ fn exec_list_files(cwd: &Path, args: &Value) -> ToolExecutionOutput {
 
             if is_dir {
                 if pattern.is_none() {
-                    let rel = child
-                        .strip_prefix(&rp.resolved)
-                        .unwrap_or(&child)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    entries.push(format!("{rel}/"));
+                    entries.push(format!("{}/", normalize_rel_path(&child, &rp.resolved)));
                 }
                 if depth + 1 < max_depth {
                     queue.push_back((child, depth + 1));
@@ -632,12 +716,7 @@ fn exec_list_files(cwd: &Path, args: &Value) -> ToolExecutionOutput {
                 .as_deref()
                 .is_none_or(|pat| matches_normalized_file_pattern(pat, &ws_rel, file_name))
             {
-                let rel = child
-                    .strip_prefix(&rp.resolved)
-                    .unwrap_or(&child)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                entries.push(rel);
+                entries.push(normalize_rel_path(&child, &rp.resolved).into_owned());
             }
             if entries.len() >= max_entries {
                 truncated = true;
@@ -707,19 +786,15 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
 
     let mut matches = Vec::new();
     let mut result_count = 0usize;
-    let mut stack = vec![(rp.resolved.clone(), rp.resolved.is_dir())];
     let root = canonical_or_lexical(cwd);
+    let initial_rel = normalize_rel_path(&rp.resolved, &root).into_owned();
+    let mut stack = vec![(rp.resolved.clone(), rp.resolved.is_dir(), initial_rel)];
 
-    while let Some((path, is_dir)) = stack.pop() {
+    while let Some((path, is_dir, ws_rel)) = stack.pop() {
         if result_count >= max_results {
             break;
         }
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let ws_rel = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
 
         if is_dir {
             let Ok(rd) = fs::read_dir(&path) else {
@@ -734,22 +809,21 @@ fn exec_grep(cwd: &Path, args: &Value) -> ToolExecutionOutput {
                 .collect();
             children.sort_by(|a, b| a.0.cmp(&b.0));
             for (child, child_is_dir) in children.into_iter().rev() {
-                if let Some(name) = child.file_name().and_then(|s| s.to_str()) {
+                let child_rel = if let Some(name) = child.file_name().and_then(|s| s.to_str()) {
                     if should_skip_dir_entry(name) {
                         continue;
                     }
-                    let child_rel = child
-                        .strip_prefix(&root)
-                        .unwrap_or(&child)
-                        .to_string_lossy()
-                        .replace('\\', "/");
+                    let rel = normalize_rel_path(&child, &root);
                     if let Some(ig) = &ignore
-                        && ig.is_ignored(&child_rel, name, child_is_dir)
+                        && ig.is_ignored(&rel, name, child_is_dir)
                     {
                         continue;
                     }
-                }
-                stack.push((child, child_is_dir));
+                    rel.into_owned()
+                } else {
+                    normalize_rel_path(&child, &root).into_owned()
+                };
+                stack.push((child, child_is_dir, child_rel));
             }
             continue;
         }

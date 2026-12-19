@@ -385,62 +385,40 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
         state.render_cache.resize(entries_len, None);
     }
 
-    let mut active_entry_render: Option<(
-        usize,
-        Vec<Line<'static>>,
-        u16,
-        Vec<u16>,
-        Option<usize>,
-        Vec<(usize, usize)>,
-    )> = None;
-
     for (idx, entry) in state.entries.iter().enumerate() {
         let is_active = state.is_streaming && idx + 1 == entries_len;
-        let has_running_tool = entry
-            .tool_calls
-            .iter()
-            .any(|t| t.status == ToolCardStatus::Running);
-        let cacheable = !is_active && !has_running_tool;
         let tool_sig = compute_tool_sig(&entry.tool_calls);
 
-        if cacheable {
-            let hit = state.render_cache[idx].as_ref().is_some_and(|c| {
-                c.role == entry.role
-                    && c.md_width == inner_width
-                    && c.show_thinking == state.show_thinking
-                    && c.secret_mode == state.secret_mode
-                    && c.thinking_len == entry.thinking.len()
-                    && c.content_len == entry.content.len()
-                    && c.tool_sig == tool_sig
-            });
-            if !hit {
-                let (rendered, thinking_header_rel, tool_header_rels) = render_entry_lines(
+        let hit = state.render_cache[idx].as_ref().is_some_and(|c| {
+            c.role == entry.role
+                && c.md_width == inner_width
+                && c.show_thinking == state.show_thinking
+                && c.secret_mode == state.secret_mode
+                && c.thinking_len == entry.thinking.len()
+                && c.content_len == entry.content.len()
+                && c.tool_sig == tool_sig
+                && c.is_active == is_active
+        });
+
+        if hit {
+            if let Some(cached) = &mut state.render_cache[idx]
+                && cached.spinner_frame != spinner
+                && (is_active
+                    || entry
+                        .tool_calls
+                        .iter()
+                        .any(|t| t.status == ToolCardStatus::Running))
+            {
+                patch_entry_spinner(
+                    cached,
                     entry,
-                    false,
+                    is_active,
                     spinner,
                     state.show_thinking,
-                    inner_width,
                     theme,
                 );
-                let (wrapped_rows, line_positions) =
-                    measure_wrapped_lines(&rendered, inner_width as usize);
-                state.render_cache[idx] = Some(CachedEntryRender {
-                    role: entry.role,
-                    md_width: inner_width,
-                    show_thinking: state.show_thinking,
-                    secret_mode: state.secret_mode,
-                    thinking_len: entry.thinking.len(),
-                    content_len: entry.content.len(),
-                    tool_sig,
-                    lines: rendered,
-                    wrapped_rows: wrapped_rows.max(1),
-                    line_positions,
-                    thinking_header_rel,
-                    tool_header_rels,
-                });
             }
         } else {
-            state.render_cache[idx] = None;
             let (rendered, thinking_header_rel, tool_header_rels) = render_entry_lines(
                 entry,
                 is_active,
@@ -451,14 +429,22 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
             );
             let (wrapped_rows, line_positions) =
                 measure_wrapped_lines(&rendered, inner_width as usize);
-            active_entry_render = Some((
-                idx,
-                rendered,
-                wrapped_rows.max(1),
+            state.render_cache[idx] = Some(CachedEntryRender {
+                role: entry.role,
+                md_width: inner_width,
+                show_thinking: state.show_thinking,
+                secret_mode: state.secret_mode,
+                thinking_len: entry.thinking.len(),
+                content_len: entry.content.len(),
+                tool_sig,
+                is_active,
+                spinner_frame: spinner,
+                lines: rendered,
+                wrapped_rows: wrapped_rows.max(1),
                 line_positions,
                 thinking_header_rel,
                 tool_header_rels,
-            ));
+            });
         }
     }
 
@@ -473,15 +459,10 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
         if idx > 0 {
             cursor_row += 1;
         }
-        let rows = if let Some(c) = &state.render_cache[idx] {
-            c.wrapped_rows as usize
-        } else if let Some((active_idx, _, wrapped_rows, _, _, _)) = &active_entry_render
-            && *active_idx == idx
-        {
-            *wrapped_rows as usize
-        } else {
-            1
-        };
+        let rows = state.render_cache[idx]
+            .as_ref()
+            .map(|c| c.wrapped_rows as usize)
+            .unwrap_or(1);
         entry_spans.push((cursor_row, rows));
         cursor_row += rows;
     }
@@ -575,40 +556,6 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
             for line in &cached.lines {
                 visible_lines.push(borrow_line(line));
             }
-        } else if let Some((active_idx, rendered, _, line_positions, thinking_rel, tool_rels)) =
-            &active_entry_render
-            && *active_idx == idx
-        {
-            if let Some(rel) = *thinking_rel
-                && let Some(&rel_row) = line_positions.get(rel)
-            {
-                let visual_row = entry_start + rel_row as usize;
-                if visual_row >= view_start && visual_row < view_end {
-                    let screen_y = area.y + (visual_row - view_start) as u16;
-                    state.hitboxes.thinking_rows.push(Rect::new(
-                        area.x,
-                        screen_y,
-                        area.width.saturating_sub(1),
-                        1,
-                    ));
-                }
-            }
-            for &(rel, tool_idx) in tool_rels {
-                if let Some(&rel_row) = line_positions.get(rel) {
-                    let visual_row = entry_start + rel_row as usize;
-                    if visual_row >= view_start && visual_row < view_end {
-                        let screen_y = area.y + (visual_row - view_start) as u16;
-                        state.hitboxes.tool_card_rows.push((
-                            Rect::new(area.x, screen_y, area.width.saturating_sub(1), 1),
-                            idx,
-                            tool_idx,
-                        ));
-                    }
-                }
-            }
-            for line in rendered {
-                visible_lines.push(borrow_line(line));
-            }
         }
     }
 
@@ -639,6 +586,52 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
             .begin_symbol(None)
             .end_symbol(None);
         frame.render_stateful_widget(scrollbar, area, &mut scrollbar_state);
+    }
+}
+
+fn patch_entry_spinner(
+    cached: &mut CachedEntryRender,
+    entry: &ChatEntry,
+    is_active: bool,
+    spinner: &'static str,
+    show_thinking: bool,
+    theme: &Theme,
+) {
+    cached.spinner_frame = spinner;
+    if entry.role != ChatRole::Assistant {
+        return;
+    }
+    if is_active
+        && let Some(first) = cached.lines.first_mut()
+        && !first.spans.is_empty()
+    {
+        first.spans[0] = Span::styled(format!("{spinner} "), theme.title_bold(theme.success));
+    }
+    if !show_thinking
+        && is_active
+        && entry.content.is_empty()
+        && let Some(rel) = cached.thinking_header_rel
+        && let Some(line) = cached.lines.get_mut(rel)
+        && !line.spans.is_empty()
+    {
+        let thought_lines = entry.thinking.lines().count().max(1);
+        line.spans[0] = Span::styled(
+            format!("│ {spinner} thinking ({thought_lines} lines)"),
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::ITALIC),
+        );
+    }
+    for &(rel, tool_idx) in &cached.tool_header_rels {
+        if entry
+            .tool_calls
+            .get(tool_idx)
+            .is_some_and(|t| t.status == ToolCardStatus::Running)
+            && let Some(line) = cached.lines.get_mut(rel)
+            && line.spans.len() > 2
+        {
+            line.spans[2] = Span::styled(format!("  {spinner}"), Style::default().fg(theme.accent));
+        }
     }
 }
 
@@ -1306,11 +1299,11 @@ mod tests {
         term.draw(|f| render(f, &mut state)).unwrap();
         let buf = term.backend().buffer();
         let top_line: String = (0..98).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(top_line.contains("[Mode: Ask]"), "got: {top_line}");
+        assert!(top_line.contains("[Mode: Auto]"), "got: {top_line}");
 
         let mode_rect = state.hitboxes.mode_badge.expect("mode badge hitbox");
         state.handle_left_click(mode_rect.x, mode_rect.y);
-        assert_eq!(state.permission_mode, PermissionMode::Auto);
+        assert_eq!(state.permission_mode, PermissionMode::Yolo);
 
         let (card_rect, entry_idx, tool_idx) = state.hitboxes.tool_card_rows[0];
         assert!(state.entries[entry_idx].tool_calls[tool_idx].expanded);
@@ -1586,5 +1579,51 @@ mod tests {
             .join("\n");
         assert!(top_screen.contains("12 hidden"));
         assert!(top_screen.contains("visible turn 0"));
+    }
+
+    #[test]
+    fn streaming_spinner_ticks_patch_in_place_without_reparsing_markdown() {
+        let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        let mut state = AppState::new(
+            AppConfig::default(),
+            BTreeMap::new(),
+            AuthStore::default(),
+            AppPaths::detect(),
+            r"C:\Github\g-code".into(),
+            false,
+            &TuiLaunchOptions::default(),
+        );
+        state.entries.clear();
+        state.is_streaming = true;
+        state.tick_count = 0;
+        state.entries.push(ChatEntry {
+            role: ChatRole::Assistant,
+            thinking: "analyzing crate layout".into(),
+            content: String::new(),
+            tool_calls: vec![ToolCallCard {
+                id: "tc1".into(),
+                name: "run_command".into(),
+                target: "cargo check".into(),
+                status: ToolCardStatus::Running,
+                summary: "run_command cargo check".into(),
+                output: String::new(),
+                diff: None,
+                expanded: false,
+            }],
+        });
+
+        term.draw(|f| render(f, &mut state)).unwrap();
+        let ptr_before = state.render_cache[0].as_ref().unwrap().lines.as_ptr();
+        assert_eq!(
+            state.render_cache[0].as_ref().unwrap().spinner_frame,
+            SPINNER_FRAMES[0]
+        );
+
+        state.tick_count = 1;
+        term.draw(|f| render(f, &mut state)).unwrap();
+        let cached = state.render_cache[0].as_ref().unwrap();
+        assert_eq!(cached.lines.as_ptr(), ptr_before);
+        assert_eq!(cached.spinner_frame, SPINNER_FRAMES[1]);
+        assert!(cached.lines[0].spans[0].content.contains(SPINNER_FRAMES[1]));
     }
 }

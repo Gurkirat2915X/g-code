@@ -91,6 +91,104 @@ pub struct McpServerSnapshot {
     pub auto_allow: bool,
 }
 
+/// Curated one-click MCP server preset (e.g. OpenCode Browse, Playwright MCP, Chrome DevTools).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPreset {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub summary: &'static str,
+    pub prerequisite_cmd: &'static str,
+    pub install_hint: &'static str,
+    pub server_config: McpServerConfig,
+}
+
+/// Built-in browser automation MCP presets selectable in `/mcp`.
+pub fn browser_mcp_presets() -> Vec<McpPreset> {
+    let browse_install = if cfg!(windows) {
+        "Install: `irm https://opencode.ai/browse/install.ps1 | iex` + Chrome/Edge extension"
+    } else {
+        "Install: `curl -fsSL https://opencode.ai/browse/install | bash` + Chrome/Edge extension"
+    };
+    vec![
+        McpPreset {
+            id: "playwright",
+            display_name: "Playwright MCP (Isolated Chromium)",
+            summary: "Official Playwright accessibility-tree browser automation & screenshots (no extension needed).",
+            prerequisite_cmd: "npx",
+            install_hint: "Requires Node.js/npm (`npx -y @playwright/mcp@latest` runs automatically).",
+            server_config: McpServerConfig {
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "@playwright/mcp@latest".into()],
+                ..McpServerConfig::default()
+            },
+        },
+        McpPreset {
+            id: "browse",
+            display_name: "OpenCode Browse (Real Signed-In Browser)",
+            summary: "Drives your real Chrome/Edge/Brave tabs, cookies, and logins with human 2FA handoff.",
+            prerequisite_cmd: "browse",
+            install_hint: browse_install,
+            server_config: McpServerConfig {
+                command: Some("browse".into()),
+                args: vec!["mcp".into()],
+                ..McpServerConfig::default()
+            },
+        },
+        McpPreset {
+            id: "chrome-devtools",
+            display_name: "Chrome DevTools MCP (Inspect & Perf)",
+            summary: "DOM, console logs, network requests, performance traces, and screenshots via Chrome DevTools.",
+            prerequisite_cmd: "npx",
+            install_hint: "Requires Node.js/npm (`npx -y chrome-devtools-mcp@latest`).",
+            server_config: McpServerConfig {
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "chrome-devtools-mcp@latest".into()],
+                ..McpServerConfig::default()
+            },
+        },
+    ]
+}
+
+/// Checks whether an executable command exists anywhere on `PATH`.
+pub fn command_exists_on_path(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.components().count() > 1 {
+        return candidate.is_file();
+    }
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        pathext
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(|e| e.to_string())
+            .collect()
+    };
+
+    for dir in std::env::split_paths(&path_env) {
+        let direct = dir.join(trimmed);
+        if direct.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            for ext in &exts {
+                if dir.join(format!("{trimmed}{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 struct ManagedServer {
     source: McpServerSource,
     config: McpServerConfig,
@@ -688,5 +786,17 @@ mod tests {
         );
         assert_eq!(long.len(), 64);
         assert!(long.starts_with("mcp__"));
+    }
+
+    #[test]
+    fn browser_mcp_presets_include_playwright_opencode_browse_and_devtools() {
+        let presets = browser_mcp_presets();
+        assert_eq!(presets.len(), 3);
+        assert_eq!(presets[0].id, "playwright");
+        assert_eq!(presets[0].server_config.command.as_deref(), Some("npx"));
+        assert_eq!(presets[1].id, "browse");
+        assert_eq!(presets[1].server_config.command.as_deref(), Some("browse"));
+        assert_eq!(presets[1].server_config.args, vec!["mcp"]);
+        assert_eq!(presets[2].id, "chrome-devtools");
     }
 }

@@ -96,7 +96,6 @@ pub(crate) fn compute_state_breakdown_cached(state: &mut AppState) -> ContextBre
 }
 
 fn compute_cached_with_sys(state: &mut AppState) -> ContextBreakdown {
-
     let prefix_end = state.entries.len().saturating_sub(1);
     if prefix_end < state.usage_cache.prefix_count {
         state.usage_cache.invalidate_entries();
@@ -114,29 +113,58 @@ fn compute_cached_with_sys(state: &mut AppState) -> ContextBreakdown {
         state.usage_cache.prefix_count += 1;
     }
 
+    if state.history.len() < state.usage_cache.prefix_history_count {
+        state.usage_cache.prefix_history_count = 0;
+        state.usage_cache.prefix_image_count = 0;
+    }
+    while state.usage_cache.prefix_history_count < state.history.len() {
+        let imgs = state.history[state.usage_cache.prefix_history_count]
+            .content
+            .iter()
+            .filter(|b| matches!(b, g_code_core::ContentBlock::Image { .. }))
+            .count() as u64;
+        state.usage_cache.prefix_image_count += imgs;
+        state.usage_cache.prefix_history_count += 1;
+    }
+
+    let draft_len = state.composer.text.len();
+    if draft_len != state.usage_cache.last_draft_len {
+        state.usage_cache.last_draft_len = draft_len;
+        state.usage_cache.last_draft_tokens = estimate_tokens(&state.composer.text);
+    }
+
     let draft_images: u64 = state.pending_images.len() as u64;
-    let hist_images: u64 = state
-        .history
-        .iter()
-        .flat_map(|m| m.content.iter())
-        .filter(|b| matches!(b, g_code_core::ContentBlock::Image { .. }))
-        .count() as u64;
+    let hist_images: u64 = state.usage_cache.prefix_image_count;
     let mut bd = ContextBreakdown {
         system_tokens: state.usage_cache.system_tokens,
         user_tokens: state.usage_cache.prefix_user + hist_images * 1600,
         thinking_tokens: state.usage_cache.prefix_thinking,
         reply_tokens: state.usage_cache.prefix_reply,
-        draft_tokens: estimate_tokens(&state.composer.text) + draft_images * 1600,
+        draft_tokens: state.usage_cache.last_draft_tokens + draft_images * 1600,
     };
     if let Some(last) = state.entries.last()
         && !state.entries.is_empty()
         && state.usage_cache.prefix_count < state.entries.len()
     {
         match last.role {
-            ChatRole::User => bd.user_tokens += estimate_tokens(&last.content),
+            ChatRole::User => {
+                if last.content.len() != state.usage_cache.last_content_len {
+                    state.usage_cache.last_content_len = last.content.len();
+                    state.usage_cache.last_content_tokens = estimate_tokens(&last.content);
+                }
+                bd.user_tokens += state.usage_cache.last_content_tokens;
+            }
             ChatRole::Assistant => {
-                bd.thinking_tokens += estimate_tokens(&last.thinking);
-                bd.reply_tokens += estimate_tokens(&last.content);
+                if last.thinking.len() != state.usage_cache.last_thinking_len {
+                    state.usage_cache.last_thinking_len = last.thinking.len();
+                    state.usage_cache.last_thinking_tokens = estimate_tokens(&last.thinking);
+                }
+                if last.content.len() != state.usage_cache.last_content_len {
+                    state.usage_cache.last_content_len = last.content.len();
+                    state.usage_cache.last_content_tokens = estimate_tokens(&last.content);
+                }
+                bd.thinking_tokens += state.usage_cache.last_thinking_tokens;
+                bd.reply_tokens += state.usage_cache.last_content_tokens;
             }
             ChatRole::System => {}
         }

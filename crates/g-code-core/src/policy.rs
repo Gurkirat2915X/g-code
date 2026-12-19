@@ -13,9 +13,9 @@ use crate::tools::{extract_path_arg, preview_tool_diff, resolve_workspace_path};
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     /// Auto-allows read-only workspace tools; prompts on writes, edits, shell, and external paths.
-    #[default]
     Ask,
     /// Auto-allows workspace reads, writes, and edits; still prompts on `run_command` and external paths.
+    #[default]
     Auto,
     /// Auto-approves all workspace tools and `run_command`.
     Yolo,
@@ -100,6 +100,10 @@ impl PolicyEngine {
         self.session_allowed.clear();
     }
 
+    pub fn session_grant_count(&self) -> usize {
+        self.session_allowed.len()
+    }
+
     /// Evaluates policy for `tool_name(args)` rooted at `cwd`.
     pub fn evaluate(&self, cwd: &Path, tool_name: &str, args: &Value) -> PolicyDecision {
         self.evaluate_with_hint(cwd, tool_name, args, None)
@@ -117,7 +121,11 @@ impl PolicyEngine {
             return PolicyDecision::Allow;
         }
 
-        if matches!(tool_name, "tool_search" | "load_skill") {
+        if matches!(tool_name, "tool_search" | "load_skill" | "web_search") {
+            return PolicyDecision::Allow;
+        }
+
+        if tool_name == "web_fetch" && self.mode == PermissionMode::Auto {
             return PolicyDecision::Allow;
         }
 
@@ -176,6 +184,10 @@ impl PolicyEngine {
             } else {
                 (format!("svc:{action}"), false)
             }
+        } else if tool_name == "web_fetch" {
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+            let host = crate::web::url_host_label(url).unwrap_or_else(|| "url".into());
+            (format!("web:{host}"), false)
         } else if !inside_workspace {
             (format!("outside:{tool_name}"), false)
         } else {
@@ -244,6 +256,10 @@ impl PolicyEngine {
                     format!("Edit file OUTSIDE workspace: {label}")
                 }
             }
+            "web_fetch" => {
+                let url = args.get("url").and_then(Value::as_str).unwrap_or("<url>");
+                format!("Fetch web page: {url}")
+            }
             other => {
                 if other.starts_with("mcp__") {
                     let pretty = other
@@ -265,6 +281,10 @@ impl PolicyEngine {
                 .map(ToOwned::to_owned)
         } else if tool_name == "service" {
             args.get("command")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        } else if tool_name == "web_fetch" {
+            args.get("url")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         } else {
@@ -436,6 +456,45 @@ mod tests {
                 "service",
                 &json!({"action": "start", "name": "dev", "command": "npm run dev"})
             ),
+            PolicyDecision::Allow
+        );
+
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn web_search_and_web_fetch_policy_boundaries() {
+        let cwd = temp_dir("web_policy");
+        let mut engine = PolicyEngine::new(PermissionMode::Ask);
+
+        assert_eq!(
+            engine.evaluate(&cwd, "web_search", &json!({"query": "rust rmcp"})),
+            PolicyDecision::Allow
+        );
+
+        let PolicyDecision::AskUser(preview) = engine.evaluate(
+            &cwd,
+            "web_fetch",
+            &json!({"url": "https://docs.rs/rmcp/latest"}),
+        ) else {
+            panic!("expected AskUser for web_fetch in Ask mode");
+        };
+        assert_eq!(preview.session_key, "web:docs.rs");
+        assert_eq!(preview.detail.as_deref(), Some("https://docs.rs/rmcp/latest"));
+
+        engine.allow_for_session(preview.session_key);
+        assert_eq!(
+            engine.evaluate(&cwd, "web_fetch", &json!({"url": "https://docs.rs/tokio"})),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate(&cwd, "web_fetch", &json!({"url": "https://example.com"})),
+            PolicyDecision::AskUser(_)
+        ));
+
+        engine.set_mode(PermissionMode::Auto);
+        assert_eq!(
+            engine.evaluate(&cwd, "web_fetch", &json!({"url": "https://example.com"})),
             PolicyDecision::Allow
         );
 

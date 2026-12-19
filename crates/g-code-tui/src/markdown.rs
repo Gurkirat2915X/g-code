@@ -92,8 +92,11 @@ impl MdRenderer {
             Event::Rule => self.push_rule(),
             Event::TaskListMarker(checked) => self.push_task_marker(checked),
             Event::Html(html) | Event::InlineHtml(html) => {
-                let normalized = html.trim().to_ascii_lowercase();
-                if matches!(normalized.as_str(), "<br>" | "<br/>" | "<br />") {
+                let normalized = html.trim();
+                if normalized.eq_ignore_ascii_case("<br>")
+                    || normalized.eq_ignore_ascii_case("<br/>")
+                    || normalized.eq_ignore_ascii_case("<br />")
+                {
                     self.push_html_break();
                 } else {
                     self.push_text(html.trim_end());
@@ -155,17 +158,16 @@ impl MdRenderer {
                 self.in_list_item = true;
                 self.ensure_line_prefix();
                 let depth = self.list_stack.len().saturating_sub(1);
-                let indent = "  ".repeat(depth);
-                if !indent.is_empty() {
-                    self.current_spans.push(Span::raw(indent));
+                if depth > 0 {
+                    self.current_spans.push(Span::raw("  ".repeat(depth)));
                 }
-                let marker = match self.list_stack.last_mut() {
+                let marker: std::borrow::Cow<'static, str> = match self.list_stack.last_mut() {
                     Some(ListKind::Ordered(n)) => {
                         let m = format!("{n}. ");
                         *n += 1;
-                        m
+                        std::borrow::Cow::Owned(m)
                     }
-                    _ => "• ".to_string(),
+                    _ => std::borrow::Cow::Borrowed("• "),
                 };
                 self.current_spans.push(Span::styled(
                     marker,

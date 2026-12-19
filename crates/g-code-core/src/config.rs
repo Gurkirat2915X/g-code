@@ -395,6 +395,100 @@ fn workspace_trust_key(cwd: &Path) -> String {
     cwd.to_string_lossy().to_ascii_lowercase()
 }
 
+/// Preferred backend for the built-in `web_search` tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchProvider {
+    #[default]
+    Auto,
+    Tavily,
+    Brave,
+    Exa,
+    #[serde(alias = "duckduckgo")]
+    DuckDuckGo,
+}
+
+impl WebSearchProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tavily => "tavily",
+            Self::Brave => "brave",
+            Self::Exa => "exa",
+            Self::DuckDuckGo => "duckduckgo",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "tavily" => Some(Self::Tavily),
+            "brave" => Some(Self::Brave),
+            "exa" => Some(Self::Exa),
+            "duckduckgo" | "duck_duck_go" | "ddg" => Some(Self::DuckDuckGo),
+            _ => None,
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::Tavily,
+            Self::Tavily => Self::Brave,
+            Self::Brave => Self::Exa,
+            Self::Exa => Self::DuckDuckGo,
+            Self::DuckDuckGo => Self::Auto,
+        }
+    }
+}
+
+/// Optional global `[web_search]` settings in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WebSearchSettings {
+    pub provider: WebSearchProvider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tavily_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brave_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exa_api_key: Option<String>,
+}
+
+/// Optional global `[sound]` notification settings in `config.toml` (OpenCode-style events).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundSettings {
+    pub enabled: bool,
+    pub permission: bool,
+    pub complete: bool,
+    pub error: bool,
+    pub tool: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_file: Option<String>,
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            permission: true,
+            complete: true,
+            error: true,
+            tool: false,
+            permission_file: None,
+            complete_file: None,
+            error_file: None,
+            tool_file: None,
+        }
+    }
+}
+
 /// Top-level configuration loaded from `config.toml` with built-in provider defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -403,6 +497,8 @@ pub struct AppConfig {
     pub max_steps: usize,
     pub profiles: BTreeMap<String, ProviderProfile>,
     pub mcp: McpConfig,
+    pub web_search: WebSearchSettings,
+    pub sound: SoundSettings,
 }
 
 impl Default for AppConfig {
@@ -463,6 +559,8 @@ impl Default for AppConfig {
             max_steps: 25,
             profiles,
             mcp: McpConfig::default(),
+            web_search: WebSearchSettings::default(),
+            sound: SoundSettings::default(),
         }
     }
 }
@@ -539,6 +637,10 @@ impl AppConfig {
             profiles: BTreeMap<String, ProviderProfile>,
             #[serde(default)]
             mcp: McpConfig,
+            #[serde(default)]
+            web_search: WebSearchSettings,
+            #[serde(default)]
+            sound: SoundSettings,
         }
 
         let parsed: PartialConfig = toml::from_str(input)?;
@@ -554,6 +656,8 @@ impl AppConfig {
             config.profiles.insert(name, profile);
         }
         config.mcp = parsed.mcp;
+        config.web_search = parsed.web_search;
+        config.sound = parsed.sound;
 
         Ok(config)
     }
@@ -804,5 +908,51 @@ Authorization = "Bearer ${GITHUB_TEST_TOKEN:-fallback}"
         assert!(reloaded.is_trusted(&dir, "fs", &ws["fs"]));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_search_settings_roundtrip_in_toml_config() {
+        let cfg = AppConfig::from_toml_str(
+            r#"
+[web_search]
+provider = "brave"
+brave_api_key = "${BRAVE_TEST_KEY}"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.web_search.provider, WebSearchProvider::Brave);
+        assert_eq!(
+            cfg.web_search.brave_api_key.as_deref(),
+            Some("${BRAVE_TEST_KEY}")
+        );
+        assert!(cfg.web_search.tavily_api_key.is_none());
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        assert!(encoded.contains("[web_search]"));
+        assert!(encoded.contains("provider = \"brave\""));
+        assert!(!encoded.contains("tavily_api_key"));
+    }
+
+    #[test]
+    fn sound_settings_roundtrip_in_toml_config() {
+        let cfg = AppConfig::from_toml_str(
+            r#"
+[sound]
+enabled = true
+tool = true
+complete = false
+complete_file = "C:/sounds/done.wav"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.sound.enabled);
+        assert!(cfg.sound.permission);
+        assert!(!cfg.sound.complete);
+        assert!(cfg.sound.error);
+        assert!(cfg.sound.tool);
+        assert_eq!(
+            cfg.sound.complete_file.as_deref(),
+            Some("C:/sounds/done.wav")
+        );
     }
 }

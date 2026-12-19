@@ -45,9 +45,10 @@ use g_code_core::updater::{
 use g_code_core::{
     AgentConfig, AgentUiEvent, AppConfig, AppPaths, AuthStore, COMPACT_KEEP_RECENT_MESSAGES,
     HttpPool, McpServerSnapshot, ModelInfo, PermissionMode, SkillCatalog, StopReason,
-    build_agent_system_prompt_with_extras, build_provider, compact_messages_with_provider,
-    encode_rgba_clipboard, is_image_extension, list_provider_models, load_global_instructions,
-    run_agent_loop, unquote_dragged_path,
+    WebSearchConfig, WebSearchProvider, build_agent_system_prompt_with_extras, build_provider,
+    compact_messages_with_provider, encode_rgba_clipboard, is_image_extension,
+    list_provider_models, load_global_instructions, resolve_web_key_with_source, run_agent_loop,
+    test_search_provider_key, unquote_dragged_path,
 };
 
 pub use crate::app::TuiLaunchOptions;
@@ -785,8 +786,13 @@ async fn handle_terminal_event(
             _ => (false, false),
         },
         Event::Paste(text) => {
-            let changed = handle_paste_text(&text, state);
-            (false, changed)
+            if text.is_empty() {
+                try_paste_from_clipboard(state).await;
+                (false, true)
+            } else {
+                let changed = handle_paste_text(&text, state);
+                (false, changed)
+            }
         }
         Event::Resize(_, _) => (false, true),
         _ => (false, false),
@@ -933,7 +939,9 @@ async fn handle_key_event(
         return false;
     }
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    if (ctrl || alt) && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+    if ((ctrl || alt) && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+        || key.code == KeyCode::Char('\x16')
+    {
         try_paste_from_clipboard(state).await;
         return false;
     }
@@ -1247,6 +1255,12 @@ async fn submit_and_start_agent(
             let mcp = Arc::clone(&state.mcp);
             let config_dir = state.paths.config_dir.clone();
             let skills_dir = state.paths.skills_dir();
+            let web_search = WebSearchConfig::resolve_with_settings(
+                &state.config.web_search,
+                &state.dotenv,
+                &state.auth,
+            );
+            let pool = http_pool.clone();
             tokio::spawn(async move {
                 let cwd_for_prompt = cwd.clone();
                 let cfg_for_prompt = config_dir.clone();
@@ -1268,6 +1282,8 @@ async fn submit_and_start_agent(
                 config.global_skills_dir = Some(skills_dir);
                 config.deferred_tools = deferred_tools;
                 config.mcp_manager = Some(mcp);
+                config.http_pool = Some(pool);
+                config.web_search = web_search;
                 run_agent_loop(
                     provider, cwd, config, history, policy, services, tx, cancel_rx,
                 )
@@ -1448,10 +1464,25 @@ async fn handle_mcp_key(
         state.mcp_modal.close();
         return false;
     }
+    if state.mcp_modal.preset_picker_open {
+        match key.code {
+            KeyCode::Esc => state.mcp_modal.preset_picker_open = false,
+            KeyCode::Up => state.mcp_modal.move_up(),
+            KeyCode::Down => state.mcp_modal.move_down(),
+            KeyCode::Enter => {
+                perform_mcp_modal_action("mcp:add_preset", state, mcp_tx).await;
+            }
+            _ => {}
+        }
+        return false;
+    }
     match key.code {
         KeyCode::Esc => state.mcp_modal.close(),
         KeyCode::Up => state.mcp_modal.move_up(),
         KeyCode::Down => state.mcp_modal.move_down(),
+        KeyCode::Char('b') | KeyCode::Char('B') => {
+            perform_mcp_modal_action("mcp:presets", state, mcp_tx).await;
+        }
         KeyCode::Char('t') | KeyCode::Char('T') => {
             perform_mcp_modal_action("mcp:trust", state, mcp_tx).await;
         }
@@ -1500,6 +1531,40 @@ async fn perform_mcp_modal_action(
                     let _ = mcp.reconnect_server(&name, &cwd, &dotenv, &trust).await;
                     let _ = tx.send(mcp.snapshots().await);
                 });
+            }
+        }
+        "mcp:presets" => {
+            state.mcp_modal.refresh_presets();
+            state.mcp_modal.preset_picker_open = true;
+            state.mcp_modal.status_line = "Select a browser MCP preset and press Enter.".into();
+        }
+        "mcp:presets_back" => {
+            state.mcp_modal.preset_picker_open = false;
+            state.mcp_modal.status_line.clear();
+        }
+        "mcp:add_preset" => {
+            if let Some((preset, ready)) = state
+                .mcp_modal
+                .selected_preset()
+                .map(|(p, r)| (p.clone(), r))
+            {
+                state
+                    .config
+                    .mcp
+                    .servers
+                    .insert(preset.id.to_string(), preset.server_config);
+                let cfg_path = state.paths.config_file();
+                if let Err(err) = state.config.save_to_path(&cfg_path) {
+                    state.mcp_modal.status_line = format!("Failed saving config.toml: {err}");
+                } else {
+                    state.mcp_modal.preset_picker_open = false;
+                    state.mcp_modal.status_line = if ready {
+                        format!("Saved `{}` to config.toml — connecting...", preset.id)
+                    } else {
+                        format!("Saved `{}` ({})", preset.id, preset.install_hint)
+                    };
+                    spawn_mcp_configure(state, mcp_tx);
+                }
             }
         }
         "mcp:reload" => {
@@ -1698,7 +1763,7 @@ fn run_setup_action(
         "setup_edit" => {
             let existing = state
                 .setup
-                .selected_provider()
+                .selected_key_target()
                 .and_then(|p| state.auth.get_key(p))
                 .map(ToOwned::to_owned);
             state.setup.begin_edit_selected(existing.as_deref());
@@ -1762,9 +1827,22 @@ fn run_setup_action(
                         ensure_catalog_loaded(&name, state, http_pool, catalog_tx, false);
                     }
                 }
+            } else if let Some(backend) = state.setup.selected_web_search().map(ToOwned::to_owned)
+            {
+                let target = WebSearchProvider::parse(&backend).unwrap_or_default();
+                if state.config.web_search.provider == target {
+                    state.config.web_search.provider = WebSearchProvider::Auto;
+                    state.setup.status_line =
+                        "Web search backend reset to `auto` (Ctrl+S to save).".into();
+                } else {
+                    state.config.web_search.provider = target;
+                    state.setup.status_line = format!(
+                        "Preferred web search backend set to `{backend}` (Ctrl+S to save)."
+                    );
+                }
             } else {
                 state.setup.status_line =
-                    "Highlight a configured provider row first, then press Ctrl+D.".into();
+                    "Highlight a provider or web search row first, then press Ctrl+D.".into();
             }
         }
         "setup_import" => {
@@ -1781,6 +1859,28 @@ fn run_setup_action(
             }
         }
         "setup_test" => {
+            if let Some(backend) = state.setup.selected_web_search().map(ToOwned::to_owned) {
+                let Some((api_key, _)) = resolve_web_key_with_source(
+                    &backend,
+                    &state.config.web_search,
+                    &state.dotenv,
+                    &state.auth,
+                ) else {
+                    state.setup.set_test_result(
+                        &backend,
+                        Err(format!("No API key set for `{backend}`")),
+                    );
+                    return;
+                };
+                state.setup.set_testing(&backend);
+                let pool = http_pool.clone();
+                let tx = key_test_tx.clone();
+                tokio::spawn(async move {
+                    let res = test_search_provider_key(&pool, &backend, &api_key).await;
+                    let _ = tx.send((backend, res));
+                });
+                return;
+            }
             let Some(profile_name) = state.setup.selected_provider().map(ToOwned::to_owned) else {
                 return;
             };
@@ -1969,9 +2069,9 @@ fn spawn_update_download(
 fn build_relaunch_args(state: &AppState) -> Vec<OsString> {
     let mut args = Vec::new();
     match state.permission_mode {
-        PermissionMode::Auto => args.push(OsString::from("--auto")),
+        PermissionMode::Ask => args.push(OsString::from("--ask")),
         PermissionMode::Yolo => args.push(OsString::from("--yolo")),
-        PermissionMode::Ask => {}
+        PermissionMode::Auto => {}
     }
     if state.secret_mode {
         args.push(OsString::from("--secret"));
@@ -2094,10 +2194,17 @@ async fn try_paste_from_clipboard(state: &mut AppState) {
     let idx = state.pending_images.len() + 1;
     enum ClipPayload {
         Image(Result<g_code_core::EncodedImage, String>),
+        File(PathBuf),
         Text(String),
         Empty,
     }
     let payload = tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        if let Some(files) = read_windows_clipboard_files() {
+            if let Some(img_path) = files.iter().find(|p| p.is_file() && is_image_extension(p)) {
+                return ClipPayload::File(img_path.clone());
+            }
+        }
         let Ok(mut cb) = arboard::Clipboard::new() else {
             return ClipPayload::Empty;
         };
@@ -2126,10 +2233,63 @@ async fn try_paste_from_clipboard(state: &mut AppState) {
         ClipPayload::Image(Err(err)) => {
             state.push_system_notice(format!("Clipboard image error: {err}"));
         }
+        ClipPayload::File(path) => {
+            let s = path.display().to_string();
+            match state.attach_image_from_path(&s) {
+                Ok(msg) => state.push_system_notice(msg),
+                Err(err) => state.push_system_notice(format!("Clipboard file error: {err}")),
+            }
+        }
         ClipPayload::Text(text) => {
             let _ = handle_paste_text(&text, state);
         }
-        ClipPayload::Empty => {}
+        ClipPayload::Empty => {
+            state.status_notice =
+                "Clipboard empty (use Alt+V in Windows Terminal, drag file, or /image)".into();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_clipboard_files() -> Option<Vec<PathBuf>> {
+    const CF_HDROP: u32 = 15;
+    unsafe extern "system" {
+        fn OpenClipboard(hWndNewOwner: isize) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(uFormat: u32) -> isize;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(hDrop: isize, iFile: u32, lpszFile: *mut u16, cch: u32) -> u32;
+    }
+
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let hdrop = GetClipboardData(CF_HDROP);
+        if hdrop != 0 {
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+            let mut paths = Vec::new();
+            for i in 0..count.min(8) {
+                let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+                    if got > 0 {
+                        paths.push(PathBuf::from(String::from_utf16_lossy(
+                            &buf[..got as usize],
+                        )));
+                    }
+                }
+            }
+            if !paths.is_empty() {
+                out = Some(paths);
+            }
+        }
+        let _ = CloseClipboard();
+        out
     }
 }
 

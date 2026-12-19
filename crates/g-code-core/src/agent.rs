@@ -16,13 +16,16 @@ use crate::mcp::McpManager;
 use crate::model::{
     CompletionRequest, ContentBlock, Message, ProviderEvent, StopReason, TokenUsage,
 };
+use crate::openai_compat::HttpPool;
 use crate::policy::{ApprovalPreview, PolicyDecision, PolicyEngine};
 use crate::provider::{LlmProvider, ProviderError, StreamAccumulator};
 use crate::services::ServiceManager;
 use crate::tools::{
-    ToolExecutionOutput, execute_tool_with_context, summarize_tool_target, tool_definitions,
+    ToolExecutionOutput, ToolRuntimeContext, execute_tool_with_runtime, summarize_tool_target,
+    tool_definitions,
 };
 use crate::toolset::{DeferredTool, TOOL_SEARCH_NAME, ToolRegistry};
+use crate::web::WebSearchConfig;
 
 /// Runtime settings for one autonomous [`run_agent_loop`] invocation.
 #[derive(Debug, Clone)]
@@ -37,6 +40,8 @@ pub struct AgentConfig {
     pub global_skills_dir: Option<PathBuf>,
     pub deferred_tools: Vec<DeferredTool>,
     pub mcp_manager: Option<Arc<McpManager>>,
+    pub http_pool: Option<HttpPool>,
+    pub web_search: WebSearchConfig,
 }
 
 impl AgentConfig {
@@ -52,6 +57,8 @@ impl AgentConfig {
             global_skills_dir: None,
             deferred_tools: Vec::new(),
             mcp_manager: None,
+            http_pool: None,
+            web_search: WebSearchConfig::default(),
         }
     }
 }
@@ -387,8 +394,7 @@ pub async fn run_agent_loop(
                         name,
                         arguments,
                         &services,
-                        config.global_skills_dir.as_deref(),
-                        config.mcp_manager.as_deref(),
+                        &config,
                         &tx,
                         &mut cancel_rx,
                     )
@@ -451,8 +457,7 @@ pub async fn run_agent_loop(
                                 name,
                                 arguments,
                                 &services,
-                                config.global_skills_dir.as_deref(),
-                                config.mcp_manager.as_deref(),
+                                &config,
                                 &tx,
                                 &mut cancel_rx,
                             )
@@ -523,11 +528,22 @@ async fn run_cancellable_tool(
     name: &str,
     arguments: &Value,
     services: &ServiceManager,
-    global_skills_dir: Option<&std::path::Path>,
-    mcp_manager: Option<&McpManager>,
+    config: &AgentConfig,
     ui_tx: &mpsc::UnboundedSender<AgentUiEvent>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<ToolExecutionOutput> {
+    if let Some(mcp) = config
+        .mcp_manager
+        .as_deref()
+        .filter(|_| name.starts_with("mcp__"))
+    {
+        let mut mcp_fut = Box::pin(mcp.call_tool(name, arguments.clone()));
+        return tokio::select! {
+            out = &mut mcp_fut => Some(out),
+            _ = wait_for_cancel(cancel_rx) => None,
+        };
+    }
+
     let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
     let cid = call_id.to_string();
     let ui_forward = ui_tx.clone();
@@ -541,25 +557,21 @@ async fn run_cancellable_tool(
     });
 
     let result = {
-        if let Some(mcp) = mcp_manager.filter(|_| name.starts_with("mcp__")) {
-            let mut mcp_fut = Box::pin(mcp.call_tool(name, arguments.clone()));
-            tokio::select! {
-                out = &mut mcp_fut => Some(out),
-                _ = wait_for_cancel(cancel_rx) => None,
-            }
-        } else {
-            let mut exec_fut = Box::pin(execute_tool_with_context(
-                cwd,
-                name,
-                arguments,
-                Some(stream_tx),
-                Some(services),
-                global_skills_dir,
-            ));
-            tokio::select! {
-                out = &mut exec_fut => Some(out),
-                _ = wait_for_cancel(cancel_rx) => None,
-            }
+        let mut exec_fut = Box::pin(execute_tool_with_runtime(
+            cwd,
+            name,
+            arguments,
+            ToolRuntimeContext {
+                output_tx: Some(stream_tx),
+                services: Some(services),
+                global_skills_dir: config.global_skills_dir.as_deref(),
+                http_pool: config.http_pool.as_ref(),
+                web_search: Some(&config.web_search),
+            },
+        ));
+        tokio::select! {
+            out = &mut exec_fut => Some(out),
+            _ = wait_for_cancel(cancel_rx) => None,
         }
     };
     let _ = forwarder.await;
@@ -1017,6 +1029,39 @@ mod tests {
             compacted_summary.as_deref(),
             Some("### 1. Goal\nCompacted summary.")
         );
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_call_completes_without_forwarder_deadlock() {
+        let cwd = std::env::temp_dir().join("g_code_agent_mcp_no_deadlock");
+        let _ = fs::create_dir_all(&cwd);
+
+        let mut cfg = AgentConfig::new("mock-model", "sys");
+        cfg.mcp_manager = Some(Arc::new(McpManager::new()));
+        let services = Arc::new(ServiceManager::new());
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_cancellable_tool(
+                &cwd,
+                "call_mcp_1",
+                "mcp__browse__status",
+                &json!({}),
+                &services,
+                &cfg,
+                &ui_tx,
+                &mut cancel_rx,
+            ),
+        )
+        .await
+        .expect("MCP tool dispatch must not deadlock waiting on stream_tx drop")
+        .expect("expected ToolExecutionOutput");
+
+        assert!(out.is_error);
+        assert!(out.output.contains("not connected"));
         let _ = fs::remove_dir_all(&cwd);
     }
 }

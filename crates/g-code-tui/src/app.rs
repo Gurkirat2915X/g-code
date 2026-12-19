@@ -13,10 +13,11 @@ use g_code_core::storage::unix_now_secs;
 use g_code_core::{
     AgentUiEvent, AppConfig, AppPaths, ApprovalDecision, ApprovalPreview, AuthStore, ContentBlock,
     EncodedImage, McpManager, McpTrustStore, Message, PermissionMode, PolicyEngine, ProviderEvent,
-    ProviderProfile, Role, ServiceManager, SessionStore, SkillCatalog, StopReason,
+    ProviderProfile, Role, ServiceManager, SessionStore, SkillCatalog, SoundEvent, StopReason,
     StreamAccumulator, TokenUsage, build_agent_system_prompt_with_extras, encode_image_file,
     estimate_history_tokens, load_global_instructions, load_last_release_notes,
-    summarize_tool_target, take_pending_release_notes, unquote_dragged_path,
+    play_sound_for_event, play_sound_force, summarize_tool_target, take_pending_release_notes,
+    unquote_dragged_path,
 };
 
 use crate::help::{HelpModalState, ScreenContext};
@@ -55,9 +56,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/setup", "Configure providers & test API keys"),
     ("/skills", "Browse & invoke local/global SKILL.md skills"),
-    ("/image", "Attach an image file (/image <path> or Ctrl+V)"),
+    ("/image", "Attach an image file (/image <path>, Alt+V, or drag-drop)"),
     ("/whatsnew", "Show What's New release notes for this version"),
     ("/secret", "Toggle Secret Mode (stealth theme, no saving)"),
+    ("/sound", "Toggle notification sounds (/sound [on|off|test|status])"),
     ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
     ("/clear", "Clear current chat (Ctrl+L)"),
     (
@@ -257,6 +259,8 @@ pub(crate) struct CachedEntryRender {
     pub(crate) thinking_len: usize,
     pub(crate) content_len: usize,
     pub(crate) tool_sig: u64,
+    pub(crate) is_active: bool,
+    pub(crate) spinner_frame: &'static str,
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) wrapped_rows: u16,
     pub(crate) line_positions: Vec<u16>,
@@ -270,6 +274,14 @@ pub(crate) struct UsageTokenCache {
     pub(crate) prefix_user: u64,
     pub(crate) prefix_thinking: u64,
     pub(crate) prefix_reply: u64,
+    pub(crate) prefix_history_count: usize,
+    pub(crate) prefix_image_count: u64,
+    pub(crate) last_thinking_len: usize,
+    pub(crate) last_thinking_tokens: u64,
+    pub(crate) last_content_len: usize,
+    pub(crate) last_content_tokens: u64,
+    pub(crate) last_draft_len: usize,
+    pub(crate) last_draft_tokens: u64,
     pub(crate) system_ptr: usize,
     pub(crate) system_len: usize,
     pub(crate) system_tokens: u64,
@@ -281,6 +293,12 @@ impl UsageTokenCache {
         self.prefix_user = 0;
         self.prefix_thinking = 0;
         self.prefix_reply = 0;
+        self.prefix_history_count = 0;
+        self.prefix_image_count = 0;
+        self.last_thinking_len = 0;
+        self.last_thinking_tokens = 0;
+        self.last_content_len = 0;
+        self.last_content_tokens = 0;
     }
 }
 
@@ -765,8 +783,18 @@ impl AppState {
                 self.usage_cache.invalidate_entries();
                 self.active_session_id = Some(loaded.meta.id);
                 self.pending_images.clear();
+                if let Ok(mut guard) = self.policy.lock() {
+                    guard.clear_session_grants();
+                }
+                let prev_cwd = self.current_cwd.clone();
                 if !loaded.meta.cwd.is_empty() {
                     self.current_cwd = loaded.meta.cwd;
+                }
+                if self.current_cwd != prev_cwd {
+                    let env_path = Path::new(&self.current_cwd).join(".env");
+                    if env_path.exists() {
+                        self.dotenv = g_code_core::config::load_dotenv_file(&env_path);
+                    }
                 }
                 self.refresh_workspace_context();
                 self.secret_mode = false;
@@ -998,7 +1026,16 @@ impl AppState {
         self.render_cache.clear();
         self.usage_cache.invalidate_entries();
         self.active_session_id = None;
+        if let Ok(mut guard) = self.policy.lock() {
+            guard.clear_session_grants();
+        }
+        let prev_cwd = self.current_cwd.clone();
         self.current_cwd = self.launch_cwd.clone();
+        if self.current_cwd != prev_cwd {
+            self.dotenv = g_code_core::config::load_dotenv_file(
+                &Path::new(&self.current_cwd).join(".env"),
+            );
+        }
         self.refresh_workspace_context();
         self.last_usage = None;
         self.session_usage = TokenUsage::default();
@@ -1176,8 +1213,7 @@ impl AppState {
             }
             for (rect, idx) in &self.hitboxes.mcp_rows {
                 if rect.contains(pos) {
-                    self.mcp_modal.selected_idx = *idx;
-                    self.mcp_modal.status_line.clear();
+                    self.mcp_modal.select_row(*idx);
                     return Some(ClickAction::Redraw);
                 }
             }
@@ -1808,6 +1844,7 @@ impl AppState {
                 }
             }
             AgentUiEvent::ApprovalNeeded(req) => {
+                play_sound_for_event(&self.config.sound, SoundEvent::Permission);
                 self.status_notice = format!("Approve {}? (y/a/n)", req.preview.tool_name);
                 self.pending_approval = Some(PendingApproval {
                     call_id: req.call_id,
@@ -1855,6 +1892,7 @@ impl AppState {
                     card.expanded = is_error || diff.is_some();
                     card.diff = diff;
                 }
+                play_sound_for_event(&self.config.sound, SoundEvent::Tool);
             }
             AgentUiEvent::MessageProduced(msg) => {
                 let is_tool = msg.role == Role::Tool;
@@ -1881,6 +1919,7 @@ impl AppState {
                 self.status_notice = notice;
             }
             AgentUiEvent::Completed { stop_reason, .. } => {
+                play_sound_for_event(&self.config.sound, SoundEvent::Complete);
                 self.is_streaming = false;
                 self.pending_approval = None;
                 self.accumulator = None;
@@ -1896,6 +1935,7 @@ impl AppState {
                 self.cancel_stream();
             }
             AgentUiEvent::Failed(err) => {
+                play_sound_for_event(&self.config.sound, SoundEvent::Error);
                 self.fail_stream(&err);
             }
         }
@@ -2088,6 +2128,7 @@ impl AppState {
             "/compact" => return self.handle_compact_command(arg),
             "/thinking" => self.toggle_thinking(),
             "/secret" => self.toggle_secret_mode(),
+            "/sound" => self.handle_sound_command(arg),
             "/normal" => {
                 if self.secret_mode {
                     self.toggle_secret_mode();
@@ -2145,6 +2186,55 @@ impl AppState {
             }
         }
         None
+    }
+
+    fn handle_sound_command(&mut self, arg: &str) {
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "" | "toggle" => {
+                self.config.sound.enabled = !self.config.sound.enabled;
+                let _ = self.config.save_to_path(&self.paths.config_file());
+                let state = if self.config.sound.enabled {
+                    "on"
+                } else {
+                    "off"
+                };
+                self.push_system(format!("Notification sounds turned {state}."));
+                if self.config.sound.enabled {
+                    play_sound_force(&self.config.sound, SoundEvent::Complete);
+                }
+            }
+            "on" | "enable" => {
+                self.config.sound.enabled = true;
+                let _ = self.config.save_to_path(&self.paths.config_file());
+                self.push_system("Notification sounds turned on.");
+                play_sound_force(&self.config.sound, SoundEvent::Complete);
+            }
+            "off" | "disable" => {
+                self.config.sound.enabled = false;
+                let _ = self.config.save_to_path(&self.paths.config_file());
+                self.push_system("Notification sounds turned off.");
+            }
+            "test" => {
+                play_sound_force(&self.config.sound, SoundEvent::Complete);
+                self.push_system("Played completion notification sound.");
+            }
+            "status" => {
+                let s = &self.config.sound;
+                self.push_system(format!(
+                    "Sounds: {} (permission={}, complete={}, error={}, tool={})",
+                    if s.enabled { "on" } else { "off" },
+                    s.permission,
+                    s.complete,
+                    s.error,
+                    s.tool
+                ));
+            }
+            other => {
+                self.push_system(format!(
+                    "Unknown /sound option `{other}`. Use: /sound, /sound on, /sound off, /sound status, or /sound test."
+                ));
+            }
+        }
     }
 
     fn handle_compact_command(&mut self, arg: &str) -> Option<SubmitAction> {
@@ -2551,7 +2641,12 @@ mod tests {
     #[test]
     fn permission_mode_commands_and_tool_card_lifecycle_work() {
         let mut state = test_state();
+        assert_eq!(state.permission_mode, PermissionMode::Auto);
+
+        state.composer.set("/ask");
+        assert!(state.submit_input().is_none());
         assert_eq!(state.permission_mode, PermissionMode::Ask);
+        assert_eq!(state.policy.lock().unwrap().mode, PermissionMode::Ask);
 
         state.composer.set("/auto");
         assert!(state.submit_input().is_none());
@@ -2653,6 +2748,83 @@ mod tests {
         assert_eq!(state.current_cwd, r"C:\Github\g-code");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resumed_session_evaluates_permissions_against_session_cwd_not_launch_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "g_code_perm_resume_cwd_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let folder_a = base.join("folder_a");
+        let folder_b = base.join("folder_b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let file_a = folder_a.join("a.txt");
+        let file_b = folder_b.join("b.txt");
+        std::fs::write(&file_a, "session file").unwrap();
+        std::fs::write(&file_b, "launch file").unwrap();
+
+        let store = SessionStore::new(base.join("sessions"));
+        let folder_a_str = folder_a.to_string_lossy().to_string();
+        let meta = store
+            .create_session("Work in A", &folder_a_str, "nvidia", "m1")
+            .unwrap();
+        store
+            .append_turn(&meta.id, Role::User, "", "hello A")
+            .unwrap();
+
+        let mut opts = TuiLaunchOptions::default();
+        opts.secret_mode = true;
+        let mut cfg = AppConfig::default();
+        cfg.default_profile = "nvidia".into();
+        let mut auth = AuthStore::default();
+        auth.set_key("nvidia", "nvapi-test");
+        let mut state = AppState::new(
+            cfg,
+            BTreeMap::new(),
+            auth,
+            AppPaths {
+                config_dir: base.join("cfg"),
+                data_dir: base.join("data"),
+                install_dir: base.join("bin"),
+            },
+            folder_b.to_string_lossy().to_string(),
+            false,
+            &opts,
+        );
+        state.secret_mode = false;
+        state.session_store = Some(store);
+
+        // Simulate an earlier outside grant while operating in launch folder_b.
+        state
+            .policy
+            .lock()
+            .unwrap()
+            .allow_for_session("outside:read_file");
+        assert_eq!(state.policy.lock().unwrap().session_grant_count(), 1);
+
+        // Resume session created in folder_a.
+        state.resume_session(&meta.id);
+        assert_eq!(state.policy.lock().unwrap().session_grant_count(), 0);
+        state.composer.set("Check files");
+        let Some(SubmitAction::StartAgent { cwd, .. }) = state.submit_input() else {
+            panic!("expected StartAgent");
+        };
+        assert_eq!(cwd, folder_a);
+
+        // Policy evaluates inside_workspace against session folder_a, not launch folder_b.
+        assert!(
+            g_code_core::resolve_workspace_path(&cwd, &file_a.to_string_lossy()).inside_workspace
+        );
+        assert!(
+            !g_code_core::resolve_workspace_path(&cwd, &file_b.to_string_lossy()).inside_workspace
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

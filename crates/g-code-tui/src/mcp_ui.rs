@@ -6,7 +6,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use g_code_core::{McpServerSnapshot, McpServerStatus};
+use g_code_core::{
+    McpPreset, McpServerSnapshot, McpServerStatus, browser_mcp_presets, command_exists_on_path,
+};
 
 use crate::app::UiHitboxes;
 use crate::widgets::{self, Theme};
@@ -18,28 +20,66 @@ pub struct McpModalState {
     pub selected_idx: usize,
     pub status_line: String,
     pub snapshots: Vec<McpServerSnapshot>,
+    pub preset_picker_open: bool,
+    pub preset_idx: usize,
+    pub presets: Vec<(McpPreset, bool)>,
 }
 
 impl McpModalState {
     pub fn open_with(&mut self, snapshots: Vec<McpServerSnapshot>) {
         self.open = true;
         self.snapshots = snapshots;
+        self.preset_picker_open = false;
+        self.refresh_presets();
         self.clamp();
         self.status_line.clear();
     }
 
+    pub fn refresh_presets(&mut self) {
+        self.presets = browser_mcp_presets()
+            .into_iter()
+            .map(|p| {
+                let ready = command_exists_on_path(p.prerequisite_cmd);
+                (p, ready)
+            })
+            .collect();
+        if !self.presets.is_empty() && self.preset_idx >= self.presets.len() {
+            self.preset_idx = self.presets.len() - 1;
+        }
+    }
+
     pub fn close(&mut self) {
         self.open = false;
+        self.preset_picker_open = false;
     }
 
     pub fn move_up(&mut self) {
-        self.selected_idx = self.selected_idx.saturating_sub(1);
+        if self.preset_picker_open {
+            self.preset_idx = self.preset_idx.saturating_sub(1);
+        } else {
+            self.selected_idx = self.selected_idx.saturating_sub(1);
+        }
     }
 
     pub fn move_down(&mut self) {
-        if self.selected_idx + 1 < self.snapshots.len() {
+        if self.preset_picker_open {
+            if self.preset_idx + 1 < self.presets.len() {
+                self.preset_idx += 1;
+            }
+        } else if self.selected_idx + 1 < self.snapshots.len() {
             self.selected_idx += 1;
         }
+    }
+
+    pub fn select_row(&mut self, idx: usize) {
+        if self.preset_picker_open {
+            if idx < self.presets.len() {
+                self.preset_idx = idx;
+            }
+        } else if idx < self.snapshots.len() {
+            self.selected_idx = idx;
+        }
+        self.status_line.clear();
     }
 
     pub fn clamp(&mut self) {
@@ -48,12 +88,23 @@ impl McpModalState {
         } else if self.selected_idx >= self.snapshots.len() {
             self.selected_idx = self.snapshots.len() - 1;
         }
+        if self.presets.is_empty() {
+            self.preset_idx = 0;
+        } else if self.preset_idx >= self.presets.len() {
+            self.preset_idx = self.presets.len() - 1;
+        }
     }
 
     pub fn selected_server_name(&self) -> Option<&str> {
         self.snapshots
             .get(self.selected_idx)
             .map(|s| s.name.as_str())
+    }
+
+    pub fn selected_preset(&self) -> Option<(&McpPreset, bool)> {
+        self.presets
+            .get(self.preset_idx)
+            .map(|(p, ready)| (p, *ready))
     }
 
     pub fn has_untrusted(&self) -> bool {
@@ -126,7 +177,82 @@ pub fn render_mcp_modal(
     );
 
     let body = sections[2];
-    if modal.snapshots.is_empty() {
+    if modal.preset_picker_open {
+        let list_h = (modal.presets.len() as u16).clamp(2, 6);
+        let body_chunks = Layout::vertical([
+            Constraint::Length(list_h),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(body);
+
+        let mut list_lines = Vec::new();
+        for (idx, (preset, ready)) in modal.presets.iter().enumerate() {
+            let row_y = body_chunks[0].y + idx as u16;
+            if row_y < body_chunks[0].y + body_chunks[0].height {
+                hitboxes.mcp_rows.push((
+                    Rect::new(body_chunks[0].x, row_y, body_chunks[0].width, 1),
+                    idx,
+                ));
+            }
+            let selected = idx == modal.preset_idx;
+            let already_added = modal.snapshots.iter().any(|s| s.name == preset.id);
+            let badge = if already_added {
+                ("[configured]", theme.success)
+            } else if *ready {
+                ("[CLI ready]", theme.success)
+            } else {
+                ("[missing CLI]", theme.warning)
+            };
+            let prefix = if selected { "▸ " } else { "  " };
+            let name_style = if selected {
+                theme.pill_active()
+            } else {
+                theme.title_bold(theme.text)
+            };
+            list_lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(theme.accent)),
+                Span::styled(format!(" {} ", preset.id), name_style),
+                Span::raw("  "),
+                Span::styled(preset.display_name, Style::default().fg(theme.text)),
+                Span::raw("  "),
+                Span::styled(badge.0, Style::default().fg(badge.1)),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(list_lines), body_chunks[0]);
+        frame.render_widget(
+            Paragraph::new(widgets::divider_line(body_chunks[1].width, theme)),
+            body_chunks[1],
+        );
+        if let Some((preset, ready)) = modal.selected_preset() {
+            let cmd = preset.server_config.command.as_deref().unwrap_or("");
+            let args = preset.server_config.args.join(" ");
+            let detail_lines = vec![
+                Line::from(vec![
+                    Span::styled("Summary   : ", Style::default().fg(theme.muted)),
+                    Span::styled(preset.summary, Style::default().fg(theme.text)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Command   : ", Style::default().fg(theme.muted)),
+                    Span::styled(
+                        format!("{cmd} {args}").trim().to_string(),
+                        Style::default().fg(theme.accent_soft),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Setup     : ", Style::default().fg(theme.muted)),
+                    Span::styled(
+                        preset.install_hint,
+                        Style::default().fg(if ready { theme.text_dim } else { theme.warning }),
+                    ),
+                ]),
+            ];
+            frame.render_widget(
+                Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
+                body_chunks[2],
+            );
+        }
+    } else if modal.snapshots.is_empty() {
         let empty = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
@@ -135,7 +261,11 @@ pub fn render_mcp_modal(
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "Add `[mcp.servers.<name>]` in config.toml or project `.mcp.json` (`mcpServers`).",
+                "Press [B] for one-click Browser MCP presets (Playwright, OpenCode Browse, DevTools),",
+                Style::default().fg(theme.accent_soft),
+            )),
+            Line::from(Span::styled(
+                "or add `[mcp.servers.<name>]` in config.toml / project `.mcp.json` (`mcpServers`).",
                 Style::default().fg(theme.muted),
             )),
             Line::from(Span::styled(
@@ -269,14 +399,20 @@ pub fn render_mcp_modal(
     );
 
     let mut actions: Vec<(&str, &str)> = Vec::new();
-    if modal.has_untrusted() {
-        actions.push(("[Trust Workspace T]", "mcp:trust"));
+    if modal.preset_picker_open {
+        actions.push(("[Add & Connect Enter]", "mcp:add_preset"));
+        actions.push(("[Back Esc]", "mcp:presets_back"));
+    } else {
+        actions.push(("[+ Browser MCP B]", "mcp:presets"));
+        if modal.has_untrusted() {
+            actions.push(("[Trust Workspace T]", "mcp:trust"));
+        }
+        if !modal.snapshots.is_empty() {
+            actions.push(("[Reconnect R]", "mcp:reconnect"));
+        }
+        actions.push(("[Reload All A]", "mcp:reload"));
+        actions.push(("[Close Esc]", "mcp:close"));
     }
-    if !modal.snapshots.is_empty() {
-        actions.push(("[Reconnect R]", "mcp:reconnect"));
-    }
-    actions.push(("[Reload All A]", "mcp:reload"));
-    actions.push(("[Close Esc]", "mcp:close"));
 
     let footer = widgets::action_strip(
         &actions,
@@ -317,5 +453,14 @@ mod tests {
         assert!(hitboxes.mcp_modal.is_some());
         assert_eq!(hitboxes.mcp_rows.len(), 1);
         assert!(hitboxes.mcp_actions.iter().any(|(_, a)| *a == "mcp:trust"));
+        assert!(hitboxes.mcp_actions.iter().any(|(_, a)| *a == "mcp:presets"));
+
+        modal.preset_picker_open = true;
+        modal.refresh_presets();
+        let mut preset_hb = UiHitboxes::default();
+        term.draw(|f| render_mcp_modal(f, &mut modal, &theme, &mut preset_hb))
+            .unwrap();
+        assert_eq!(preset_hb.mcp_rows.len(), 3);
+        assert!(preset_hb.mcp_actions.iter().any(|(_, a)| *a == "mcp:add_preset"));
     }
 }

@@ -12,14 +12,15 @@ use crate::app::UiHitboxes;
 use crate::markdown;
 use crate::widgets::{self, Theme};
 
-/// Fallback highlights shown when `/whatsnew` is opened on a fresh install of `v0.3.0`.
-pub const BUILTIN_RELEASE_NOTES_BODY: &str = r#"### Highlights in v0.3.0
-- **Official `rmcp` MCP Integration**: Connect global `[mcp.servers]` and project `.mcp.json` servers (stdio + Streamable HTTP) with workspace trust checks and `/mcp` inspector.
-- **Dynamic Toolsets & Compaction**: Deferred MCP tools activate on demand via `tool_search`; auto-compacts at 75% context (`150k/200k`) plus manual `/compact [focus]` and lossless `G-CODE.md` instruction loading.
-- **Local & Global Agent Skills**: Discover `.g-code/skills`, `.agents/skills`, and `.claude/skills` (`SKILL.md`), browse with `/skills`, or invoke `/<skill>` directly.
-- **Multimodal Vision & Clipboard Paste**: Attach images with `Ctrl+V`, `/image <path>`, drag-and-drop file paste, or agent `read_file` on PNG/JPEG/WebP/GIF images.
-- **Viewport Virtualization & Transcript Paging**: Smooth `O(viewport)` chat rendering and 40-entry history paging with `"↑ Load earlier messages"`.
-- **Post-Update Release Notes**: Automatically displays GitHub release notes right after self-update restarts (reopen anytime with `/whatsnew`)."#;
+/// Fallback highlights shown when `/whatsnew` is opened on a fresh install of `v0.3.1`.
+pub const BUILTIN_RELEASE_NOTES_BODY: &str = r#"### Highlights in v0.3.1
+- **Built-in Web Search & Fetch**: Added `web_search` (Tavily / Brave / Exa + DuckDuckGo fallback) and `web_fetch` (bounded HTML-to-Markdown reader with SSRF/metadata guards and untrusted-content framing).
+- **Global Web Search Keys & `/setup` UI**: Configure `[web_search]` provider preference in `config.toml` and manage/test `tavily`, `brave`, and `exa` API keys directly in `/setup` (saved to global `auth.json`).
+- **One-Click Browser MCP Presets (`/mcp` → `B`)**: Add **Playwright MCP**, **OpenCode Browse** (`browse mcp`), or **Chrome DevTools MCP** in one step with `PATH` readiness checks and install hints.
+- **MCP Deadlock Fix**: Fixed `run_cancellable_tool` hanging indefinitely on `mcp__*` tool calls (such as `mcp__browse__status`) due to an un-dropped stream channel sender.
+- **Auto Mode Default & Session Isolation**: Default permission mode is now `Auto` (use `--ask` / `/ask` or `--yolo` / `/yolo` to switch); resuming or clearing chats now clears stale session grants and reloads `.env` from the session folder.
+- **OpenCode-Style Notification Sounds (`/sound`)**: Zero-dependency native async sounds for `permission`, `complete`, `error`, and optional `tool` events with custom `.wav` overrides in `config.toml`.
+- **Windows Clipboard & Perf Polish**: Added `Alt+V`, empty bracketed paste fallback, and Explorer `CF_HDROP` image-file paste; in-place spinner patching, `O(1)` token caching, and live `cached_system_prompt` meter sync."#;
 
 /// UI state for the "What's New" release notes overlay.
 #[derive(Debug, Default)]

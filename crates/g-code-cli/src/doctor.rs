@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use g_code_core::{
     AppConfig, AppPaths, AuthStore, HttpPool, McpManager, McpServerStatus, McpTrustStore,
-    list_provider_models,
+    WebSearchConfig, browser_mcp_presets, command_exists_on_path, list_provider_models,
 };
 
 /// Runs diagnostics on installation paths, API keys, and live provider connectivity.
@@ -122,6 +122,21 @@ pub async fn run_doctor(
         }
     }
     mcp.shutdown_all().await;
+
+    let web_cfg = WebSearchConfig::resolve_with_settings(&config.web_search, dotenv, auth);
+    println!("\nWeb Search  : active backend = {}", web_cfg.active_backend_label());
+    let browser_status: Vec<String> = browser_mcp_presets()
+        .into_iter()
+        .map(|p| {
+            let ok = command_exists_on_path(p.prerequisite_cmd);
+            format!(
+                "{}({})",
+                p.id,
+                if ok { "ready" } else { "not on PATH" }
+            )
+        })
+        .collect();
+    println!("Browser MCP : {}", browser_status.join(", "));
 
     println!();
     if working_providers > 0 {

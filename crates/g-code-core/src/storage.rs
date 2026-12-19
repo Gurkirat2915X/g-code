@@ -443,18 +443,44 @@ enum LightSessionLine {
     },
 }
 
+fn extract_turn_timestamp_fast(trimmed: &str) -> Option<u64> {
+    if !trimmed.starts_with("{\"type\":\"turn\"") || !trimmed.ends_with('}') {
+        return None;
+    }
+    let head = &trimmed[..trimmed.len().min(128)];
+    let needle = "\"timestamp\":";
+    let pos = head.find(needle)?;
+    let rest = head[pos + needle.len()..].trim_start();
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    rest[..digits_len].parse::<u64>().ok()
+}
+
 fn load_session_summary(path: &Path) -> io::Result<SessionSummary> {
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut meta: Option<SessionMeta> = None;
     let mut current_profile = String::new();
     let mut current_model = String::new();
     let mut turn_count = 0usize;
+    let mut line = String::new();
 
-    for line_res in reader.lines() {
-        let line = line_res?;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(timestamp) = extract_turn_timestamp_fast(trimmed) {
+            turn_count += 1;
+            if let Some(m) = &mut meta {
+                m.updated_at = m.updated_at.max(timestamp);
+            }
             continue;
         }
         let Ok(rec) = serde_json::from_str::<LightSessionLine>(trimmed) else {

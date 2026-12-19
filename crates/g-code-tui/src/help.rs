@@ -43,8 +43,8 @@ const CHAT_SHORTCUTS: &[ShortcutEntry] = &[
         command: None,
     },
     ShortcutEntry {
-        keys: "Ctrl+V  /image",
-        desc: "Paste clipboard image/text or attach /image <path>",
+        keys: "Alt+V  /image",
+        desc: "Paste clipboard image/file (or drag path / Ctrl+V)",
         command: None,
     },
     ShortcutEntry {
