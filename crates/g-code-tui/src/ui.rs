@@ -17,6 +17,7 @@ use crate::app::{
     AppState, CachedEntryRender, ChatEntry, ChatRole, ToolCallCard, ToolCardStatus, UiHitboxes,
 };
 use crate::approval;
+use crate::gspace_ui;
 use crate::help;
 use crate::markdown;
 use crate::mcp_ui;
@@ -31,7 +32,7 @@ use crate::subagents_ui;
 use crate::usage;
 use crate::widgets::{self, Theme};
 
-const SPINNER_FRAMES: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Renders top status bar, transcript (or empty hero card), command palette, composer, footer, and active overlays.
 pub fn render(frame: &mut Frame, state: &mut AppState) {
@@ -39,7 +40,11 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     let theme = Theme::for_mode(state.secret_mode);
 
     let matches = state.matching_commands();
-    let attach_h: u16 = if state.pending_images.is_empty() { 0 } else { 1 };
+    let attach_h: u16 = if state.pending_images.is_empty() && state.queued_prompts.is_empty() {
+        0
+    } else {
+        1
+    };
 
     let chunks = Layout::vertical([
         Constraint::Length(3),
@@ -59,7 +64,11 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     }
 
     if attach_h > 0 {
-        render_pending_images_strip(frame, chunks[2], state, &theme);
+        if !state.pending_images.is_empty() {
+            render_pending_images_strip(frame, chunks[2], state, &theme);
+        } else {
+            render_queued_prompts_strip(frame, chunks[2], state, &theme);
+        }
     }
 
     render_composer(frame, chunks[3], state, &theme);
@@ -72,6 +81,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         || state.release_notes.open
         || state.usage_open
         || state.services_modal.open
+        || state.gspace_modal.open
         || state.skills_modal.open
         || state.mcp_modal.open
         || state.subagents_modal.open
@@ -156,6 +166,17 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         );
     }
 
+    if state.gspace_modal.open {
+        gspace_ui::render_gspace_modal(
+            frame,
+            &mut state.gspace_modal,
+            &state.paths,
+            &state.config,
+            state.tick_count,
+            &theme,
+        );
+    }
+
     if state.skills_modal.open {
         skills_ui::render_skills_modal(
             frame,
@@ -201,7 +222,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
     let brand = if state.secret_mode {
         " g-code · secret "
     } else {
-        " g-code "
+        " ✦ g-code "
     };
     let brand_w = brand.chars().count() as u16;
     state.hitboxes.secret_badge = Some(Rect::new(area.x, area.y, brand_w, 1));
@@ -273,14 +294,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
         bar_spans.push(Span::styled("  ", bg_style));
         bar_spans.push(Span::styled(sub_text, theme.pill_active()));
     }
-    let _ = next_x;
-    if state.is_streaming {
-        bar_spans.push(Span::styled("  ", bg_style));
-        bar_spans.push(Span::styled(
-            format!("{spinner} {}", state.status_notice),
-            Style::default().fg(status_color).bg(theme.surface),
-        ));
-    }
+    let _ = (next_x, spinner, status_color);
 
     let right_line = Line::from(vec![
         Span::styled(mode_text, mode_style),
@@ -326,37 +340,30 @@ fn animated_progress_bar(width: u16, tick: usize, theme: &Theme) -> Line<'static
     if w == 0 {
         return Line::default();
     }
-    let seg = (w / 5).clamp(4, 14);
+    let seg = (w / 5).clamp(4, 16);
     let pos = tick % w.max(1);
-    let mut spans = Vec::with_capacity(w.min(3));
-    let mut buf = String::with_capacity(w);
-    let mut cur_active = false;
+    let mut spans = Vec::with_capacity(w.min(20));
+    let mut idle_buf = String::new();
     for i in 0..w {
         let dist = (i + w - pos) % w;
-        let is_active = dist < seg;
-        if i == 0 {
-            cur_active = is_active;
-        } else if is_active != cur_active {
-            let color = if cur_active {
-                theme.accent_soft
-            } else {
-                theme.muted
-            };
+        if dist < seg {
+            if !idle_buf.is_empty() {
+                spans.push(Span::styled(
+                    std::mem::take(&mut idle_buf),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            let phase = (dist as f32 / seg.max(1) as f32) * 0.8 + tick as f32 * 0.04;
             spans.push(Span::styled(
-                std::mem::take(&mut buf),
-                Style::default().fg(color),
+                "━",
+                Style::default().fg(gspace_ui::nebula_color(phase)),
             ));
-            cur_active = is_active;
-        }
-        buf.push(if is_active { '━' } else { '─' });
-    }
-    if !buf.is_empty() {
-        let color = if cur_active {
-            theme.accent_soft
         } else {
-            theme.muted
-        };
-        spans.push(Span::styled(buf, Style::default().fg(color)));
+            idle_buf.push('─');
+        }
+    }
+    if !idle_buf.is_empty() {
+        spans.push(Span::styled(idle_buf, Style::default().fg(theme.muted)));
     }
     Line::from(spans)
 }
@@ -364,41 +371,85 @@ fn animated_progress_bar(width: u16, tick: usize, theme: &Theme) -> Line<'static
 fn shimmer_logo_line(row: &str, row_idx: usize, tick: usize, theme: &Theme) -> Line<'static> {
     let chars: Vec<char> = row.chars().collect();
     let len = chars.len().max(1);
-    let wave_pos = (tick + row_idx * 2) % (len + 12);
-    let base_color = if row_idx < 2 {
-        theme.accent
-    } else if row_idx < 4 {
-        theme.accent_soft
-    } else {
-        theme.text_dim
-    };
-    let mut spans = Vec::new();
-    let mut buf = String::new();
-    let mut cur_bright = false;
+    let wave_offset = tick as f32 * 0.045 + row_idx as f32 * 0.09;
+    let glint_col = (tick * 2 + row_idx * 3) % (len + 32);
+    let mut spans = Vec::with_capacity(chars.len());
     for (i, ch) in chars.into_iter().enumerate() {
-        let bright = i + 2 >= wave_pos && i <= wave_pos + 2 && ch != ' ';
-        if i == 0 {
-            cur_bright = bright;
-        } else if bright != cur_bright {
-            let style = if cur_bright {
-                theme.title_bold(theme.text)
-            } else {
-                theme.title_bold(base_color)
-            };
-            spans.push(Span::styled(std::mem::take(&mut buf), style));
-            cur_bright = bright;
-        }
-        buf.push(ch);
-    }
-    if !buf.is_empty() {
-        let style = if cur_bright {
-            theme.title_bold(theme.text)
+        if ch == ' ' {
+            spans.push(Span::raw(" "));
+        } else if i.abs_diff(glint_col) <= 1 {
+            // Bright starlight glint sweeping across the G-CODE blocks
+            spans.push(Span::styled(
+                ch.to_string(),
+                theme.title_bold(ratatui::style::Color::Rgb(240, 246, 255)),
+            ));
         } else {
-            theme.title_bold(base_color)
-        };
-        spans.push(Span::styled(buf, style));
+            let phase = (i as f32 / len as f32) * 0.75 + wave_offset;
+            let color = gspace_ui::nebula_color(phase);
+            spans.push(Span::styled(ch.to_string(), theme.title_bold(color)));
+        }
     }
     Line::from(spans)
+}
+
+fn render_hero_starfield(frame: &mut Frame, area: Rect, tick: usize) {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    // Periodic shooting star streaking diagonally across the welcome backdrop
+    let comet_cycle = tick % 72;
+    let comet_active = comet_cycle < 38;
+    let comet_x = (w as i32) - (comet_cycle as i32 * 3) + 8;
+    let comet_y = 1 + (comet_cycle as i32 / 2);
+
+    let mut bg_lines = Vec::with_capacity(h);
+    for row in 0..h {
+        let mut spans = Vec::with_capacity(w);
+        for col in 0..w {
+            let bg = gspace_ui::nebula_bg(col, row, w, h, tick);
+            if comet_active
+                && let Some((ch, fg)) =
+                    gspace_ui::comet_cell(col as i32, row as i32, comet_x, comet_y)
+            {
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(fg).bg(bg)));
+                continue;
+            }
+            let hx = (col + tick / 5) as u64;
+            let hy = row as u64;
+            if gspace_ui::space_hash(hx, hy.wrapping_add(709)) % 220 == 0 {
+                let c = gspace_ui::hero_star_color(col, row, tick);
+                let ch = if (tick / 5 + col + row) % 2 == 0 {
+                    '✦'
+                } else {
+                    '✧'
+                };
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(c).bg(bg)));
+            } else if gspace_ui::space_hash(hx, hy.wrapping_add(313)) % 95 == 0 {
+                let c = gspace_ui::star_color(col, row, tick);
+                let ch = if gspace_ui::space_hash(hx, hy.wrapping_add(19)) % 2 == 0 {
+                    '*'
+                } else {
+                    '+'
+                };
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(c).bg(bg)));
+            } else if gspace_ui::space_hash(hx, hy.wrapping_add(41)) % 45 == 0 {
+                let lum = 88 + (gspace_ui::space_hash(hx, hy) % 65) as u8;
+                spans.push(Span::styled(
+                    "·",
+                    Style::default()
+                        .fg(ratatui::style::Color::Rgb(
+                            lum,
+                            lum.saturating_add(8),
+                            lum.saturating_add(28),
+                        ))
+                        .bg(bg),
+                ));
+            } else {
+                spans.push(Span::styled(" ", Style::default().bg(bg)));
+            }
+        }
+        bg_lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(bg_lines), area);
 }
 
 fn truncate_path_middle(path: &str, max_chars: usize) -> String {
@@ -435,9 +486,9 @@ fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: 
         .collect();
 
     lines.push(Line::from(Span::styled(
-        "native rust coding agent harness · fast · lean · extensible",
+        "lightweight rust-based coding harness",
         Style::default()
-            .fg(theme.muted)
+            .fg(theme.text_dim)
             .add_modifier(Modifier::ITALIC),
     )));
     lines.push(Line::default());
@@ -461,6 +512,7 @@ fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: 
     let hero_rect = Rect::new(vertical[1].x, vertical[1].y, vertical[1].width, hero_lines);
     let card_rect = Rect::new(card_x, vertical[1].y + hero_lines, card_w, card_h);
 
+    render_hero_starfield(frame, area, state.tick_count);
     frame.render_widget(widgets::centered_paragraph(lines), hero_rect);
 
     let card_title = if state.secret_mode {
@@ -1135,6 +1187,30 @@ fn render_command_palette(
     }
 }
 
+fn render_queued_prompts_strip(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) {
+    let count = state.queued_prompts.len();
+    let preview: String = state
+        .queued_prompts
+        .front()
+        .map(|s| s.chars().take(52).collect())
+        .unwrap_or_default();
+    let line = Line::from(vec![
+        Span::styled(format!(" queued ({count}) "), theme.pill_warning()),
+        Span::styled("  ", Style::default()),
+        Span::styled(preview, Style::default().fg(theme.text_dim)),
+        Span::styled(
+            "  · F2 / Ctrl+Enter force-sends",
+            Style::default().fg(theme.muted),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn render_pending_images_strip(
     frame: &mut Frame,
     area: Rect,
@@ -1305,7 +1381,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
     }
 }
 
-fn measure_wrapped_lines(lines: &[Line<'_>], width: usize) -> (u16, Vec<u16>) {
+pub(crate) fn measure_wrapped_lines(lines: &[Line<'_>], width: usize) -> (u16, Vec<u16>) {
     let mut total = 0usize;
     let mut starts = Vec::with_capacity(lines.len());
     for line in lines {

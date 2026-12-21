@@ -95,7 +95,7 @@ pub fn build_agent_system_prompt_with_extras(
 ) -> String {
     let info = inspect_workspace(cwd);
     let shell_rules = if cfg!(windows) {
-        "- Shell (`run_command`): Running Windows PowerShell 5.1 — do NOT use `&&` or `||` (use `;` and check `$LASTEXITCODE`), and prefer PowerShell cmdlets over POSIX utilities."
+        "- Shell (`run_command`): Running Windows PowerShell 5.1 — do NOT use `&&` or `||` (use `;` and check `$LASTEXITCODE`), prefer PowerShell cmdlets over POSIX utilities, and for HTTP checks use `curl.exe` or `Invoke-WebRequest -UseBasicParsing` (never bare `curl` or `Invoke-WebRequest`)."
     } else {
         "- Shell (`run_command`): Running `sh` — chain safely, check exit codes, and avoid leaving interactive or blocking foreground servers running."
     };

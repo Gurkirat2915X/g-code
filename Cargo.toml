@@ -4,10 +4,16 @@ members = [
     "crates/g-code-core",
     "crates/g-code-tui",
     "crates/g-code-cli",
+    "g-space/modules/g-code-browser",
+]
+default-members = [
+    "crates/g-code-core",
+    "crates/g-code-tui",
+    "crates/g-code-cli",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "MIT"
 

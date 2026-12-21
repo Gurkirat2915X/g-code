@@ -1,10 +1,14 @@
-//! Opening `G-CODE` splash animation (skippable on any keypress).
+//! Opening deep-space `G-CODE` splash animation (skippable on any keypress).
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+
+use crate::gspace_ui::{
+    comet_cell, hero_star_color, nebula_bg, nebula_color, planet_cell, space_hash, star_color,
+};
 
 /// Six-row aligned Unicode banner for `G-CODE`.
 pub const LOGO_LINES: [&str; 6] = [
@@ -16,8 +20,9 @@ pub const LOGO_LINES: [&str; 6] = [
     " ╚═════╝         ╚═════╝  ╚═════╝ ╚═════╝ ╚══════╝",
 ];
 
-const SUBTITLE: &str = "lightweight agent harness";
-const TOTAL_FRAMES: usize = 30;
+const SUBTITLE: &str = "lightweight rust-based coding harness";
+/// 100 frames × 30 ms = 3.0 seconds (fast reveal, then holds & shimmers; skippable on any key).
+const TOTAL_FRAMES: usize = 100;
 
 /// Drives the opening reveal animation before the chat workspace appears.
 #[derive(Debug, Clone)]
@@ -58,9 +63,11 @@ impl SplashState {
         self.done
     }
 
-    /// Renders the centered `G-CODE` sweep reveal and subtitle animation.
+    /// Renders the deep-space nebula backdrop, planet, and `G-CODE` nebula sweep reveal.
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
+        render_space_backdrop(frame, area, self.frame);
+
         let vertical = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(10),
@@ -75,7 +82,7 @@ impl SplashState {
         let sweep_progress = (self.frame.min(18) * logo_chars) / 18;
 
         for (row_idx, row) in LOGO_LINES.iter().enumerate() {
-            lines.push(render_sweep_row(row, row_idx, sweep_progress));
+            lines.push(render_sweep_row(row, row_idx, sweep_progress, self.frame));
         }
 
         lines.push(Line::default());
@@ -90,14 +97,14 @@ impl SplashState {
         lines.push(Line::from(Span::styled(
             visible_subtitle,
             Style::default()
-                .fg(Color::Rgb(154, 165, 206))
+                .fg(Color::Rgb(165, 195, 245))
                 .add_modifier(Modifier::BOLD),
         )));
 
         if self.frame >= 20 {
             lines.push(Line::from(Span::styled(
                 self.profile_label.clone(),
-                Style::default().fg(Color::Rgb(86, 95, 137)),
+                Style::default().fg(Color::Rgb(118, 128, 180)),
             )));
         } else {
             lines.push(Line::default());
@@ -108,30 +115,95 @@ impl SplashState {
     }
 }
 
-fn render_sweep_row(row: &str, row_idx: usize, sweep_col: usize) -> Line<'static> {
-    let mut spans = Vec::new();
-    let base_color = if row_idx < 2 {
-        Color::Rgb(122, 162, 247) // #7aa2f7 cornflower blue
-    } else if row_idx < 4 {
-        Color::Rgb(125, 207, 255) // #7dcfff sky cyan
-    } else {
-        Color::Rgb(154, 165, 206) // #9aa5ce soft slate
-    };
+fn render_space_backdrop(frame: &mut Frame, area: Rect, tick: usize) {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    let show_planet = w >= 64 && h >= 16;
+    let planet_cx = (w as i32).saturating_sub(14);
+    let planet_cy = 6i32;
 
+    // Periodic shooting star visible right away during the 3s boot splash
+    let comet_cycle = tick % 55;
+    let comet_active = comet_cycle < 34;
+    let comet_x = (w as i32) - (comet_cycle as i32 * 3) + 6;
+    let comet_y = 2 + (comet_cycle as i32 / 2);
+
+    let mut lines = Vec::with_capacity(h);
+    for row in 0..h {
+        let mut spans = Vec::with_capacity(w);
+        for col in 0..w {
+            let bg = nebula_bg(col, row, w, h, tick);
+            if show_planet
+                && let Some((ch, fg)) = planet_cell(col as i32 - planet_cx, row as i32 - planet_cy)
+            {
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(fg).bg(bg)));
+                continue;
+            }
+            if comet_active
+                && let Some((ch, fg)) = comet_cell(col as i32, row as i32, comet_x, comet_y)
+            {
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(fg).bg(bg)));
+                continue;
+            }
+            let far_x = (col + tick / 6) as u64;
+            let mid_x = (col + tick / 3) as u64;
+            let y = row as u64;
+            if space_hash(mid_x, y.wrapping_add(709)) % 340 == 0 {
+                let c = hero_star_color(col, row, tick);
+                let ch = if (tick / 5 + col + row) % 2 == 0 {
+                    '✦'
+                } else {
+                    '✧'
+                };
+                spans.push(Span::styled(
+                    ch.to_string(),
+                    Style::default().fg(c).bg(bg).add_modifier(Modifier::BOLD),
+                ));
+            } else if space_hash(mid_x, y.wrapping_add(313)) % 130 == 0 {
+                let c = star_color(col, row, tick);
+                let ch = if space_hash(mid_x, y.wrapping_add(19)) % 2 == 0 {
+                    '*'
+                } else {
+                    '+'
+                };
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(c).bg(bg)));
+            } else if space_hash(far_x, y.wrapping_add(41)) % 60 == 0 {
+                let lum = 92 + (space_hash(far_x, y) % 70) as u8;
+                spans.push(Span::styled(
+                    "·",
+                    Style::default()
+                        .fg(Color::Rgb(lum, lum.saturating_add(8), lum.saturating_add(28)))
+                        .bg(bg),
+                ));
+            } else {
+                spans.push(Span::styled(" ", Style::default().bg(bg)));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_sweep_row(row: &str, row_idx: usize, sweep_col: usize, tick: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    let total = row.chars().count().max(1);
     for (col, ch) in row.chars().enumerate() {
-        if col > sweep_col {
+        if col > sweep_col || ch == ' ' {
             spans.push(Span::raw(" "));
-        } else if sweep_col.saturating_sub(col) <= 2 && sweep_col < row.chars().count() {
+        } else if sweep_col.saturating_sub(col) <= 2 && sweep_col < total {
             spans.push(Span::styled(
                 ch.to_string(),
                 Style::default()
-                    .fg(Color::Rgb(224, 232, 255))
+                    .fg(Color::Rgb(240, 246, 255))
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
+            let phase = (col as f32 / total as f32) * 0.8 + row_idx as f32 * 0.08 + tick as f32 * 0.03;
             spans.push(Span::styled(
                 ch.to_string(),
-                Style::default().fg(base_color).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(nebula_color(phase))
+                    .add_modifier(Modifier::BOLD),
             ));
         }
     }
@@ -151,7 +223,7 @@ fn render_skip_hint(frame: &mut Frame, area: Rect) {
     let hint_area = Rect::new(area.x, area.y + area.height - 2, area.width, 1);
     let hint = Paragraph::new(Line::from(Span::styled(
         "press any key to skip",
-        Style::default().fg(Color::Rgb(86, 95, 137)),
+        Style::default().fg(Color::Rgb(110, 120, 170)),
     )))
     .alignment(Alignment::Center);
     frame.render_widget(hint, hint_area);
@@ -160,6 +232,8 @@ fn render_skip_hint(frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     #[test]
     fn splash_completes_within_expected_ticks_and_supports_skip() {
@@ -176,5 +250,15 @@ mod tests {
         assert!(!skipped.is_done());
         skipped.skip();
         assert!(skipped.is_done());
+    }
+
+    #[test]
+    fn splash_renders_space_backdrop_cleanly() {
+        let mut term = Terminal::new(TestBackend::new(92, 24)).unwrap();
+        let mut splash = SplashState::new("nvidia", "nemotron");
+        for _ in 0..22 {
+            splash.tick();
+        }
+        term.draw(|f| splash.render(f)).unwrap();
     }
 }

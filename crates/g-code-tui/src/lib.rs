@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod approval;
+pub mod gspace_ui;
 pub mod help;
 pub mod markdown;
 pub mod mcp_ui;
@@ -39,6 +40,7 @@ use tokio::sync::{mpsc, watch};
 use g_code_core::installer::{
     install_downloaded_binary, looks_like_dev_cargo_run, relaunch_and_wait,
 };
+use g_code_core::{GSpaceInstallStage, McpServerConfig, install_gmodule_from_github};
 use g_code_core::updater::{
     DEFAULT_RELEASE_REPO, ReleaseInfo, UpdateCheckResult, check_for_update,
     download_and_verify_release, save_release_notes_after_update,
@@ -228,8 +230,10 @@ pub async fn run_tui(
             mpsc::unbounded_channel::<(String, Result<usize, String>)>();
         let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateEvent>();
         let (mcp_tx, mut mcp_rx) = mpsc::unbounded_channel::<Vec<McpServerSnapshot>>();
+        let (gspace_tx, mut gspace_rx) = mpsc::unbounded_channel::<(String, GSpaceInstallStage)>();
         let mut deferred_update: Option<(ReleaseInfo, PathBuf)> = None;
         let mut last_mcp_cwd = state.current_cwd.clone();
+        let mut last_mouse_capture = state.mouse_capture_enabled;
         spawn_mcp_configure(&state, &mcp_tx);
 
         if !opts.disable_update_check {
@@ -265,6 +269,7 @@ pub async fn run_tui(
         loop {
             let is_loading = state.is_streaming
                 || state.entries.is_empty()
+                || state.gspace_modal.open
                 || state.subagents.iter().any(|s| s.running)
                 || (state.services_modal.open && state.services.running_count() > 0)
                 || (state.picker.open
@@ -309,6 +314,7 @@ pub async fn run_tui(
                             &key_test_tx,
                             &update_tx,
                             &mcp_tx,
+                            &gspace_tx,
                         ).await;
                         quit |= q;
                         redraw |= r;
@@ -353,6 +359,40 @@ pub async fn run_tui(
                     if let Some(snaps) = maybe_mcp {
                         state.mcp_modal.snapshots = snaps;
                         state.mcp_modal.clamp();
+                        terminal.draw(|frame| ui::render(frame, &mut state))?;
+                        dirty_render = false;
+                        last_draw = tokio::time::Instant::now();
+                    }
+                }
+                maybe_gspace = gspace_rx.recv() => {
+                    if let Some((module_name, stage)) = maybe_gspace {
+                        let done_bin = match &stage {
+                            GSpaceInstallStage::Done { bin_path } => Some(bin_path.clone()),
+                            _ => None,
+                        };
+                        if let Some(inst) = state.gspace_modal.installing.as_mut()
+                            && inst.module_name == module_name
+                        {
+                            inst.stage = stage.clone();
+                        }
+                        if let Some(bin_path) = done_bin {
+                            match enable_gmodule_mcp(&module_name, &bin_path, &mut state, &mcp_tx) {
+                                Ok(()) => {
+                                    if let Some(inst) = state.gspace_modal.installing.as_mut()
+                                        && inst.module_name == module_name
+                                    {
+                                        inst.stage = GSpaceInstallStage::Done { bin_path };
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(inst) = state.gspace_modal.installing.as_mut()
+                                        && inst.module_name == module_name
+                                    {
+                                        inst.stage = GSpaceInstallStage::Failed(err);
+                                    }
+                                }
+                            }
+                        }
                         terminal.draw(|frame| ui::render(frame, &mut state))?;
                         dirty_render = false;
                         last_draw = tokio::time::Instant::now();
@@ -548,6 +588,15 @@ pub async fn run_tui(
                                 relaunch_after_exit = Some(target);
                                 break;
                             }
+                        } else if active_agent.is_none()
+                            && let Some(action) = state.take_next_queued_prompt()
+                        {
+                            let _ = dispatch_submit_action_from_queue(
+                                action,
+                                &mut state,
+                                &mut active_agent,
+                                &http_pool,
+                            );
                         }
                     }
                 }
@@ -562,6 +611,16 @@ pub async fn run_tui(
                     }
                 }
                 _ = frame_flush.tick(), if dirty_render => {
+                    if state.mouse_capture_enabled != last_mouse_capture {
+                        last_mouse_capture = state.mouse_capture_enabled;
+                        let mut out = io::stdout();
+                        if last_mouse_capture {
+                            let _ = execute!(out, EnableMouseCapture);
+                        } else {
+                            let _ = execute!(out, DisableMouseCapture);
+                        }
+                        let _ = out.flush();
+                    }
                     terminal.draw(|frame| ui::render(frame, &mut state))?;
                     dirty_render = false;
                     last_draw = tokio::time::Instant::now();
@@ -650,6 +709,7 @@ async fn handle_terminal_event(
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
     mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+    gspace_tx: &mpsc::UnboundedSender<(String, GSpaceInstallStage)>,
 ) -> (bool, bool) {
     match event {
         Event::Key(key) => {
@@ -665,6 +725,7 @@ async fn handle_terminal_event(
                 key_test_tx,
                 update_tx,
                 mcp_tx,
+                gspace_tx,
             )
             .await;
             (quit, !quit)
@@ -749,6 +810,7 @@ async fn handle_terminal_event(
                     || state.setup.open
                     || state.services_modal.open
                     || state.skills_modal.open
+                    || state.gspace_modal.open
                     || state.mcp_modal.open
                     || state.sessions_picker.open
                     || state.picker.open
@@ -838,6 +900,10 @@ async fn handle_terminal_event(
                         perform_mcp_modal_action(action, state, mcp_tx).await;
                         (false, true)
                     }
+                    Some(ClickAction::GSpaceInstall(idx)) => {
+                        trigger_gspace_install(idx, state, http_pool, mcp_tx, gspace_tx);
+                        (false, true)
+                    }
                     None => (false, false),
                 }
             }
@@ -866,6 +932,7 @@ async fn handle_key_event(
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
     mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+    gspace_tx: &mpsc::UnboundedSender<(String, GSpaceInstallStage)>,
 ) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
@@ -931,6 +998,26 @@ async fn handle_key_event(
 
     if state.skills_modal.open {
         return handle_skills_key(key, ctrl, state);
+    }
+
+    if state.gspace_modal.open {
+        if state.gspace_modal.installing.is_some() {
+            if !state.gspace_modal.is_installing_busy()
+                && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
+            {
+                state.gspace_modal.installing = None;
+            }
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => state.gspace_modal.close(),
+            KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('I') => {
+                let idx = state.gspace_modal.selected_idx;
+                trigger_gspace_install(idx, state, http_pool, mcp_tx, gspace_tx);
+            }
+            _ => {}
+        }
+        return false;
     }
 
     if state.subagents_modal.open {
@@ -1020,6 +1107,28 @@ async fn handle_key_event(
             }
         }
         KeyCode::Tab => state.autocomplete_command(),
+        KeyCode::F(2)
+            if state.is_streaming && !state.composer.text.trim().is_empty() =>
+        {
+            if let Some(agent) = active_agent.take() {
+                let _ = agent.cancel_tx.send(true);
+            }
+            state.cancel_stream();
+            state.status_notice = "Force-sending prompt…".into();
+            let _ = submit_and_start_agent(state, active_agent, http_pool).await;
+        }
+        KeyCode::Enter
+            if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                && state.is_streaming
+                && !state.composer.text.trim().is_empty() =>
+        {
+            if let Some(agent) = active_agent.take() {
+                let _ = agent.cancel_tx.send(true);
+            }
+            state.cancel_stream();
+            state.status_notice = "Force-sending prompt…".into();
+            let _ = submit_and_start_agent(state, active_agent, http_pool).await;
+        }
         KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
             match submit_and_start_agent(state, active_agent, http_pool).await {
                 SubmitOutcome::Quit => return true,
@@ -1233,6 +1342,59 @@ enum SubmitOutcome {
     OpenMcp,
     CheckForUpdates,
     Handled,
+}
+
+fn dispatch_submit_action_from_queue(
+    action: SubmitAction,
+    state: &mut AppState,
+    active_agent: &mut Option<ActiveAgent>,
+    http_pool: &HttpPool,
+) -> SubmitOutcome {
+    if let SubmitAction::StartAgent {
+        profile_name,
+        profile,
+        api_key,
+        model,
+        cwd,
+        history,
+        system_prompt,
+    } = action
+    {
+        let provider: Arc<dyn g_code_core::LlmProvider> =
+            Arc::from(build_provider(profile_name, http_pool, profile, api_key));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut agent_cfg = AgentConfig::new(model, system_prompt);
+        agent_cfg.max_steps = state.config.max_steps;
+        agent_cfg.global_skills_dir = Some(state.paths.skills_dir());
+        agent_cfg.mcp_manager = Some(Arc::clone(&state.mcp));
+        agent_cfg.http_pool = Some(http_pool.clone());
+        agent_cfg.web_search = WebSearchConfig::resolve_with_settings(
+            &state.config.web_search,
+            &state.dotenv,
+            &state.auth,
+        );
+        agent_cfg.todos = state.todos.clone();
+        agent_cfg.hooks = state.config.hooks.clone();
+        let policy = Arc::clone(&state.policy);
+        let services = Arc::clone(&state.services);
+        tokio::spawn(run_agent_loop(
+            provider,
+            cwd,
+            agent_cfg,
+            history,
+            policy,
+            services,
+            tx,
+            cancel_rx,
+        ));
+        *active_agent = Some(ActiveAgent {
+            rx,
+            cancel_tx,
+            is_compaction: false,
+        });
+    }
+    SubmitOutcome::Handled
 }
 
 async fn submit_and_start_agent(
@@ -1643,6 +1805,81 @@ async fn perform_mcp_modal_action(
         "mcp:close" => state.mcp_modal.close(),
         _ => {}
     }
+}
+
+fn enable_gmodule_mcp(
+    module_name: &str,
+    bin_path: &std::path::Path,
+    state: &mut AppState,
+    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+) -> Result<(), String> {
+    state.config.mcp.servers.insert(
+        module_name.to_string(),
+        McpServerConfig {
+            command: Some(bin_path.to_string_lossy().to_string()),
+            args: vec![],
+            ..McpServerConfig::default()
+        },
+    );
+    let cfg_path = state.paths.config_file();
+    if let Err(err) = state.config.save_to_path(&cfg_path) {
+        let msg = format!("Installed `{module_name}` but failed saving config.toml: {err}");
+        state.push_system_notice(&msg);
+        return Err(msg);
+    }
+    state.push_system_notice(format!(
+        "Installed & enabled `{module_name}` MCP server ({}).",
+        bin_path.display()
+    ));
+    spawn_mcp_configure(state, mcp_tx);
+    Ok(())
+}
+
+fn trigger_gspace_install(
+    module_idx: usize,
+    state: &mut AppState,
+    http_pool: &HttpPool,
+    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+    gspace_tx: &mpsc::UnboundedSender<(String, GSpaceInstallStage)>,
+) {
+    let Some(spec) = gspace_ui::GSPACE_MODULES.get(module_idx) else {
+        return;
+    };
+    let bin = state.paths.gspace_module_bin(spec.name);
+    if bin.exists() {
+        if !state.config.mcp.servers.contains_key(spec.name) {
+            let _ = enable_gmodule_mcp(spec.name, &bin, state, mcp_tx);
+        }
+        return;
+    }
+    state.gspace_modal.begin_install(module_idx, state.tick_count);
+    let module_name = spec.name.to_string();
+    let pool = http_pool.clone();
+    let paths = state.paths.clone();
+    let tx = gspace_tx.clone();
+    tokio::spawn(async move {
+        let tx_stage = tx.clone();
+        let name_stage = module_name.clone();
+        let res = install_gmodule_from_github(
+            &pool,
+            &paths,
+            &module_name,
+            Some(DEFAULT_RELEASE_REPO),
+            move |stage| {
+                let _ = tx_stage.send((name_stage.clone(), stage));
+            },
+        )
+        .await;
+        match res {
+            Ok(bin_path) => {
+                let _ = tx.send((module_name.clone(), GSpaceInstallStage::EnablingMcp));
+                let _ = tx.send((module_name, GSpaceInstallStage::Done { bin_path }));
+            }
+            Err(err) => {
+                let _ = tx.send((module_name, GSpaceInstallStage::Failed(err)));
+            }
+        }
+    });
 }
 
 fn handle_skills_key(key: KeyEvent, ctrl: bool, state: &mut AppState) -> bool {

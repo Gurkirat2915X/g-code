@@ -12,15 +12,12 @@ use crate::app::UiHitboxes;
 use crate::markdown;
 use crate::widgets::{self, Theme};
 
-/// Fallback highlights shown when `/whatsnew` is opened on a fresh install of `v0.3.1`.
-pub const BUILTIN_RELEASE_NOTES_BODY: &str = r#"### Highlights in v0.3.1
-- **Built-in Web Search & Fetch**: Added `web_search` (Tavily / Brave / Exa + DuckDuckGo fallback) and `web_fetch` (bounded HTML-to-Markdown reader with SSRF/metadata guards and untrusted-content framing).
-- **Global Web Search Keys & `/setup` UI**: Configure `[web_search]` provider preference in `config.toml` and manage/test `tavily`, `brave`, and `exa` API keys directly in `/setup` (saved to global `auth.json`).
-- **One-Click Browser MCP Presets (`/mcp` → `B`)**: Add **Playwright MCP**, **OpenCode Browse** (`browse mcp`), or **Chrome DevTools MCP** in one step with `PATH` readiness checks and install hints.
-- **MCP Deadlock Fix**: Fixed `run_cancellable_tool` hanging indefinitely on `mcp__*` tool calls (such as `mcp__browse__status`) due to an un-dropped stream channel sender.
-- **Auto Mode Default & Session Isolation**: Default permission mode is now `Auto` (use `--ask` / `/ask` or `--yolo` / `/yolo` to switch); resuming or clearing chats now clears stale session grants and reloads `.env` from the session folder.
-- **OpenCode-Style Notification Sounds (`/sound`)**: Zero-dependency native async sounds for `permission`, `complete`, `error`, and optional `tool` events with custom `.wav` overrides in `config.toml`.
-- **Windows Clipboard & Perf Polish**: Added `Alt+V`, empty bracketed paste fallback, and Explorer `CF_HDROP` image-file paste; in-place spinner patching, `O(1)` token caching, and live `cached_system_prompt` meter sync."#;
+/// Fallback highlights shown when `/whatsnew` is opened on a fresh install of `v0.4.1`.
+pub const BUILTIN_RELEASE_NOTES_BODY: &str = r#"### Highlights in v0.4.1
+- **Deep-Space UI & 3s Boot Splash**: Full-screen midnight indigo palette, nebula cloud backdrop behind the **Ready** welcome screen, sweeping starlight glint across the `G-CODE` logo, nebula streaming progress bar, and snappy 3-second space boot animation (`--secret` keeps its distinct Stealth Plum palette).
+- **`g-space` / `g-modules` & One-Click Browser Module**: New animated `/g-space` (`/modules`) modal with unique module icons, one-click **`↓ Install`** downloading `g-code-browser.exe` from GitHub Releases into `<data_dir>/g-space/modules/g-code-browser/`, full-screen deep-space install overlay (nebula clouds, parallax stars, comet, planet), auto-MCP registration, and full error handling.
+- **Standalone `g-code-browser` MCP Module (`v0.1.0`)**: Powered by `chromiumoxide` outside the default binary so `g-code.exe` stays lean (`~6.5 MB`) — persistent cookies, clicks, console logs, and PNG screenshots via MCP stdio.
+- **TUI Polish & Prompt Queueing**: Added `/copy` (clipboard), `/mouse` (drag-select toggle), queued prompts (`Enter` while streaming) + `F2` / `Ctrl+Enter` force-send, built-in async `wait` tool, Braille spinner fix, and fixed `/whatsnew` wrapped scrolling."#;
 
 /// UI state for the "What's New" release notes overlay.
 #[derive(Debug, Default)]
@@ -131,7 +128,10 @@ pub fn render_release_notes_modal(
     let md_w = body_area.width.saturating_sub(2).max(16);
     let md_lines =
         markdown::render_markdown_with_width(&notes.body, Style::default(), Some(md_w as usize));
-    let total_rows = md_lines.len().min(u16::MAX as usize) as u16;
+    let (total_rows, _) = crate::ui::measure_wrapped_lines(
+        &md_lines,
+        body_area.width.saturating_sub(1).max(1) as usize,
+    );
     modal.max_scroll = total_rows.saturating_sub(body_area.height);
     modal.scroll = modal.scroll.min(modal.max_scroll);
 
@@ -158,8 +158,13 @@ pub fn render_release_notes_modal(
     );
 
     let mut actions = Vec::new();
+    let label = if modal.max_scroll > 0 {
+        "[↑↓ / Wheel Scroll]  [Got it Esc / ↵]"
+    } else {
+        "[Got it Esc / ↵]"
+    };
     let strip = widgets::action_strip(
-        &[("[Got it Esc / ↵]", "whatsnew:close")],
+        &[(label, "whatsnew:close")],
         sections[4].x,
         sections[4].y,
         "  ·  ",

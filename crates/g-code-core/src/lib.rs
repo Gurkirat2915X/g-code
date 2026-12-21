@@ -5,6 +5,7 @@ pub mod anthropic;
 pub mod compact;
 pub mod config;
 pub mod diagnostics;
+pub mod gspace;
 pub mod hashline;
 pub mod hooks;
 pub mod installer;
@@ -51,6 +52,9 @@ pub use config::{
     WebSearchSettings, expand_env_vars, load_workspace_mcp_servers,
 };
 pub use diagnostics::{run_quick_diagnostics, supports_diagnostics_ext};
+pub use gspace::{
+    GSpaceInstallStage, expected_gmodule_asset_names, install_gmodule_from_github,
+};
 pub use hashline::{HashlineEdit, apply_hashline_edits, file_tag, format_hashlines, line_hash};
 pub use hooks::{HookConfig, HookOutcome, run_event_hooks, run_post_tool_hooks, run_pre_tool_hooks};
 pub use lsp::{exec_lsp, lsp_tool_definition};

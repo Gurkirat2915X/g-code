@@ -54,10 +54,22 @@ pub fn encode_image_file(path: &Path) -> Result<EncodedImage, String> {
     let label = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("image")
-        .to_string();
+        .unwrap_or("image");
+    encode_image_bytes(&raw, label)
+}
 
-    let fmt = image::guess_format(&raw).map_err(|e| format!("unsupported image format: {e}"))?;
+/// Decodes and normalizes raw `PNG`, `JPEG`, `WebP`, or `GIF` bytes into an [`EncodedImage`],
+/// downscaling if width or height exceeds [`MAX_IMAGE_DIM`] (`1568px`).
+pub fn encode_image_bytes(raw: &[u8], label: &str) -> Result<EncodedImage, String> {
+    if raw.len() > MAX_IMAGE_RAW_BYTES {
+        return Err(format!(
+            "image `{label}` exceeds {} MiB limit ({} bytes)",
+            MAX_IMAGE_RAW_BYTES / (1024 * 1024),
+            raw.len()
+        ));
+    }
+
+    let fmt = image::guess_format(raw).map_err(|e| format!("unsupported image format: {e}"))?;
     let mime = match fmt {
         ImageFormat::Png => "image/png",
         ImageFormat::Jpeg => "image/jpeg",
@@ -71,21 +83,21 @@ pub fn encode_image_file(path: &Path) -> Result<EncodedImage, String> {
     };
 
     let decoded =
-        image::load_from_memory(&raw).map_err(|e| format!("failed decoding image: {e}"))?;
+        image::load_from_memory(raw).map_err(|e| format!("failed decoding image: {e}"))?;
     let (w, h) = decoded.dimensions();
 
     if w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM && raw.len() <= PASS_THROUGH_MAX_BYTES {
         return Ok(EncodedImage {
             media_type: mime.to_string(),
-            data_base64: BASE64_STANDARD.encode(&raw),
-            label,
+            data_base64: BASE64_STANDARD.encode(raw),
+            label: label.to_string(),
             width: w,
             height: h,
             encoded_bytes: raw.len(),
         });
     }
 
-    encode_dynamic_image_png(decoded, label)
+    encode_dynamic_image_png(decoded, label.to_string())
 }
 
 /// Encodes raw RGBA clipboard pixels (from `arboard`) into a normalized PNG [`EncodedImage`].

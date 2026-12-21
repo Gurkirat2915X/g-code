@@ -20,6 +20,7 @@ use g_code_core::{
     play_sound_force, summarize_tool_target, take_pending_release_notes, unquote_dragged_path,
 };
 
+use crate::gspace_ui::GSpaceModalState;
 use crate::help::{HelpModalState, ScreenContext};
 use crate::mcp_ui::McpModalState;
 use crate::picker::{ModelPickerState, PickerFocus};
@@ -45,6 +46,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/mcp", "Inspect rmcp MCP servers, trust workspace, and tools"),
     ("/sessions", "Resume or manage saved chats (Ctrl+S)"),
     ("/services", "Inspect, restart, or stop background services"),
+    ("/g-space", "Browse g-space optional modules & install paths"),
     ("/usage", "Show 200k context & token breakdown (Ctrl+U)"),
     ("/ask", "Permission mode: Ask before writes & shell"),
     (
@@ -66,6 +68,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/todos", "Show the agent's tracked session todo list"),
     ("/agents", "Inspect running & recent child subagents"),
     ("/review", "Run an independent read-only critic review on git diff"),
+    ("/copy", "Copy latest assistant reply to clipboard"),
+    ("/mouse", "Toggle mouse capture (off = drag-select chat text)"),
     ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
     ("/clear", "Clear current chat (Ctrl+L)"),
     (
@@ -191,6 +195,7 @@ pub enum ClickAction {
     ServiceAction(&'static str),
     SkillsAction(&'static str),
     McpAction(&'static str),
+    GSpaceInstall(usize),
 }
 
 /// Screen rectangles recorded during rendering so mouse clicks hit exact UI controls.
@@ -358,11 +363,14 @@ pub struct AppState {
     pub help: HelpModalState,
     pub services: Arc<ServiceManager>,
     pub services_modal: ServicesModalState,
+    pub gspace_modal: GSpaceModalState,
     pub skills_modal: SkillsModalState,
     pub mcp: Arc<McpManager>,
     pub mcp_trust: McpTrustStore,
     pub mcp_modal: McpModalState,
     pub pending_images: Vec<EncodedImage>,
+    pub queued_prompts: std::collections::VecDeque<String>,
+    pub mouse_capture_enabled: bool,
     pub release_notes: ReleaseNotesModalState,
     pub snapshots: SnapshotStore,
     pub undo_stack: Vec<UndoCheckpoint>,
@@ -486,11 +494,14 @@ impl AppState {
             help: HelpModalState::default(),
             services: Arc::new(ServiceManager::new()),
             services_modal: ServicesModalState::default(),
+            gspace_modal: GSpaceModalState::default(),
             skills_modal: SkillsModalState::default(),
             mcp: Arc::new(McpManager::new()),
             mcp_trust,
             mcp_modal: McpModalState::default(),
             pending_images: Vec::new(),
+            queued_prompts: std::collections::VecDeque::new(),
+            mouse_capture_enabled: true,
             release_notes,
             snapshots,
             undo_stack: Vec::new(),
@@ -1058,6 +1069,30 @@ impl AppState {
         self.push_system(format!("Switched to {profile_name}:{model}"));
     }
 
+    /// Copies the latest non-empty assistant reply to the OS clipboard via `arboard`.
+    pub fn copy_last_assistant_message(&mut self) {
+        let Some(text) = self
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.role == ChatRole::Assistant && !e.content.trim().is_empty())
+            .map(|e| e.content.clone())
+        else {
+            self.push_system("No assistant reply to copy yet.");
+            return;
+        };
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+            Ok(()) => self.status_notice = "Copied reply to clipboard".into(),
+            Err(err) => self.push_system(format!("Clipboard copy failed: {err}")),
+        }
+    }
+
+    /// Pops the oldest queued prompt and starts it as a normal user turn.
+    pub fn take_next_queued_prompt(&mut self) -> Option<SubmitAction> {
+        let next = self.queued_prompts.pop_front()?;
+        self.submit_user_prompt(next.clone(), next)
+    }
+
     pub fn toggle_thinking(&mut self) {
         self.show_thinking = !self.show_thinking;
     }
@@ -1240,6 +1275,30 @@ impl AppState {
                     self.help.toggle(ScreenContext::SetupWizard);
                     return Some(ClickAction::Redraw);
                 }
+            }
+            return None;
+        }
+
+        if self.gspace_modal.open {
+            if self.gspace_modal.installing.is_some() {
+                if !self.gspace_modal.is_installing_busy() {
+                    self.gspace_modal.installing = None;
+                    return Some(ClickAction::Redraw);
+                }
+                return None;
+            }
+            for (rect, idx) in &self.gspace_modal.install_btn_rects {
+                if rect.contains(pos) {
+                    return Some(ClickAction::GSpaceInstall(*idx));
+                }
+            }
+            if self
+                .gspace_modal
+                .modal_rect
+                .is_some_and(|m| !m.contains(pos))
+            {
+                self.gspace_modal.close();
+                return Some(ClickAction::Redraw);
             }
             return None;
         }
@@ -1718,8 +1777,16 @@ impl AppState {
             && !trimmed.starts_with("/quit")
             && !trimmed.starts_with("/exit")
             && trimmed != "/services"
+            && trimmed != "/copy"
+            && trimmed != "/mouse"
         {
-            self.status_notice = "Streaming (Esc/Ctrl+C to cancel)".into();
+            self.queued_prompts.push_back(trimmed);
+            self.composer.clear();
+            self.command_selected_idx = 0;
+            self.status_notice = format!(
+                "Queued ({} pending · Alt+Enter force-sends)",
+                self.queued_prompts.len()
+            );
             return None;
         }
 
@@ -2242,6 +2309,15 @@ impl AppState {
                 self.push_system(text);
             }
             "/agents" | "/subagents" => self.subagents_modal.open_modal(),
+            "/copy" => self.copy_last_assistant_message(),
+            "/mouse" => {
+                self.mouse_capture_enabled = !self.mouse_capture_enabled;
+                if self.mouse_capture_enabled {
+                    self.push_system("Mouse capture enabled (clicks & scroll wheel active). Hold Shift+drag to select text.");
+                } else {
+                    self.push_system("Mouse capture disabled — drag-select any chat text freely. Run /mouse to re-enable clicks & wheel scroll.");
+                }
+            }
             "/review" => {
                 let focus = if arg.is_empty() {
                     String::new()
@@ -2272,6 +2348,7 @@ impl AppState {
             }
             "/mcp" => return Some(SubmitAction::OpenMcp),
             "/services" => self.services_modal.open_modal(),
+            "/g-space" | "/modules" => self.gspace_modal.open_modal(),
             "/setup" => {
                 self.setup.open_with(&self.config, false);
                 return Some(SubmitAction::OpenSetup);
@@ -2527,7 +2604,7 @@ mod tests {
     fn slash_commands_and_autocomplete_work_cleanly() {
         let mut state = test_state();
 
-        state.composer.set("/mo");
+        state.composer.set("/mod");
         let matches = state.matching_commands();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].0, "/model");

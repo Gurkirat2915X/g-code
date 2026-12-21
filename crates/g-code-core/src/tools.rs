@@ -264,6 +264,25 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     defs.push(crate::lsp::lsp_tool_definition());
     defs.push(crate::memory::memory_tool_definition());
     defs.push(ToolDefinition {
+        name: "wait".into(),
+        description: "Pause asynchronously for a bounded duration (1-60 seconds) while waiting for a background service, build, or server startup. Cancellable with Esc/Ctrl+C.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 60,
+                    "description": "Seconds to wait (default 5, clamped to 1..=60)."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional short reason shown in the UI tool card."
+                }
+            }
+        }),
+    });
+    defs.push(ToolDefinition {
         name: "task".into(),
         description: "Delegate a focused subtask to an isolated subagent so exploration or review does not bloat the main context window. Roles: `explore` (default, read-only), `review` (read-only audit), `plan` (read-only design), `general` (isolated worker following parent permissions).".into(),
         parameters: json!({
@@ -415,6 +434,22 @@ pub fn summarize_tool_target(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or("read")
             .to_string(),
+        "wait" => {
+            let secs = args
+                .get("seconds")
+                .and_then(Value::as_u64)
+                .map(|s| s.clamp(1, 60))
+                .unwrap_or(5);
+            match args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(r) => format!("{secs}s ({r})"),
+                None => format!("{secs}s"),
+            }
+        }
         _ => extract_path_arg(args).unwrap_or_default().to_string(),
     }
 }
@@ -513,6 +548,28 @@ pub async fn execute_tool_with_runtime(
     }
     if name == "service" {
         return exec_service_tool(cwd, args, ctx.services).await;
+    }
+    if name == "wait" {
+        let secs = args
+            .get("seconds")
+            .and_then(Value::as_u64)
+            .map(|s| s.clamp(1, 60))
+            .unwrap_or(5);
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        let summary = match reason {
+            Some(r) => format!("wait {secs}s ({r})"),
+            None => format!("wait {secs}s"),
+        };
+        let output = match reason {
+            Some(r) => format!("Waited {secs}s ({r})."),
+            None => format!("Waited {secs}s."),
+        };
+        return ToolExecutionOutput::ok(summary, output, None);
     }
     if name == "web_fetch" {
         let owned_pool;

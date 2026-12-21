@@ -87,6 +87,31 @@ impl AppPaths {
         self.config_dir.join("auth.json")
     }
 
+    /// Root directory containing installed `g-space` optional modules (`<data_dir>/g-space/modules`).
+    pub fn gspace_modules_dir(&self) -> PathBuf {
+        self.data_dir.join("g-space").join("modules")
+    }
+
+    /// Directory for one installed `g-module` (`<data_dir>/g-space/modules/<name>`).
+    pub fn gspace_module_dir(&self, name: &str) -> PathBuf {
+        self.gspace_modules_dir().join(name)
+    }
+
+    /// Executable path for one installed `g-module` (`<data_dir>/g-space/modules/<name>/<name>[.exe]`).
+    pub fn gspace_module_bin(&self, name: &str) -> PathBuf {
+        let exe = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        self.gspace_module_dir(name).join(exe)
+    }
+
+    /// Persistent data/profile directory for one `g-module` (`<data_dir>/g-space/modules/<name>/data`).
+    pub fn gspace_module_data_dir(&self, name: &str) -> PathBuf {
+        self.gspace_module_dir(name).join("data")
+    }
+
     /// Directory containing append-only `.jsonl` chat session files.
     pub fn sessions_dir(&self) -> PathBuf {
         self.data_dir.join("sessions")

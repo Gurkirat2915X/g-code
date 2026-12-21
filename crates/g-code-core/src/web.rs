@@ -317,6 +317,51 @@ pub async fn exec_web_fetch(pool: &HttpPool, args: &Value) -> ToolExecutionOutpu
         .trim()
         .to_ascii_lowercase();
 
+    if matches!(
+        content_type.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) {
+        let (img_bytes, truncated) = match read_bounded_body(resp, 4 * 1024 * 1024).await {
+            Ok(res) => res,
+            Err(err) => {
+                return ToolExecutionOutput::err(
+                    format!("web_fetch {}", url.host_str().unwrap_or("url")),
+                    format!("Failed reading image from {final_url}: {err}"),
+                );
+            }
+        };
+        if truncated {
+            return ToolExecutionOutput::err(
+                format!("web_fetch {}", url.host_str().unwrap_or("url")),
+                format!("Image from {final_url} exceeded 4 MiB limit."),
+            );
+        }
+        let label = url
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("web-image");
+        return match crate::media::encode_image_bytes(&img_bytes, label) {
+            Ok(encoded) => ToolExecutionOutput {
+                summary: format!(
+                    "web_fetch image {} ({}x{})",
+                    label, encoded.width, encoded.height
+                ),
+                output: format!(
+                    "Fetched image `{label}` ({} {}x{}, {} bytes) from {final_url}.",
+                    encoded.media_type, encoded.width, encoded.height, encoded.encoded_bytes
+                ),
+                is_error: false,
+                diff: None,
+                image: Some(encoded),
+            },
+            Err(err) => ToolExecutionOutput::err(
+                format!("web_fetch {}", url.host_str().unwrap_or("url")),
+                format!("Failed decoding image from {final_url}: {err}"),
+            ),
+        };
+    }
+
     if is_binary_content_type(&content_type) {
         return ToolExecutionOutput::err(
             format!("web_fetch {}", url.host_str().unwrap_or("url")),

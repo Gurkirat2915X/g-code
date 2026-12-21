@@ -460,7 +460,7 @@ mod tests {
         let mut preset_hb = UiHitboxes::default();
         term.draw(|f| render_mcp_modal(f, &mut modal, &theme, &mut preset_hb))
             .unwrap();
-        assert_eq!(preset_hb.mcp_rows.len(), 3);
+        assert_eq!(preset_hb.mcp_rows.len(), 4);
         assert!(preset_hb.mcp_actions.iter().any(|(_, a)| *a == "mcp:add_preset"));
     }
 }

@@ -131,6 +131,8 @@ pub fn spawn_shell_wrapped(cwd: &Path, command: &str) -> std::io::Result<Box<dyn
         c.stdin(Stdio::null());
         c.stdout(Stdio::piped());
         c.stderr(Stdio::piped());
+        #[cfg(windows)]
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW — prevent child console prompts corrupting the TUI
         crate::sandbox::scrub_secret_env(c, &[]);
     });
     cmd.wrap(KillOnDrop);

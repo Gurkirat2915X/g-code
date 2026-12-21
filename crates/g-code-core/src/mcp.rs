@@ -111,6 +111,18 @@ pub fn browser_mcp_presets() -> Vec<McpPreset> {
     };
     vec![
         McpPreset {
+            id: "g-code-browser",
+            display_name: "g-code-browser (g-space / modules)",
+            summary: "Standalone pure-Rust headless Edge/Chrome MCP g-module with persistent cookies & screenshots (no Node.js).",
+            prerequisite_cmd: "g-code-browser",
+            install_hint: "Build `cargo build --release -p g-code-browser` & place in `<data_dir>/g-space/modules/g-code-browser/` (see `/g-space`).",
+            server_config: McpServerConfig {
+                command: Some("g-code-browser".into()),
+                args: vec![],
+                ..McpServerConfig::default()
+            },
+        },
+        McpPreset {
             id: "playwright",
             display_name: "Playwright MCP (Isolated Chromium)",
             summary: "Official Playwright accessibility-tree browser automation & screenshots (no extension needed).",
@@ -510,14 +522,34 @@ impl McpManager {
 
         let is_error = result.is_error.unwrap_or(false);
         let mut chunks: Vec<String> = Vec::new();
+        let mut attached_image: Option<crate::media::EncodedImage> = None;
         for item in result.content {
             match &item {
                 McpContentBlock::Text(txt) => chunks.push(txt.text.clone()),
-                McpContentBlock::Image(img) => chunks.push(format!(
-                    "[image: {} ({} bytes base64)]",
-                    img.mime_type,
-                    img.data.len()
-                )),
+                McpContentBlock::Image(img) => {
+                    if attached_image.is_none()
+                        && let Ok(decoded) = base64::Engine::decode(
+                            &base64::engine::general_purpose::STANDARD,
+                            img.data.trim(),
+                        )
+                        && let Ok(encoded) = crate::media::encode_image_bytes(
+                            &decoded,
+                            &format!("{server_name}-{raw_name}"),
+                        )
+                    {
+                        chunks.push(format!(
+                            "[image attached: {} {}x{} ({} bytes)]",
+                            encoded.media_type, encoded.width, encoded.height, encoded.encoded_bytes
+                        ));
+                        attached_image = Some(encoded);
+                    } else {
+                        chunks.push(format!(
+                            "[image: {} ({} bytes base64)]",
+                            img.mime_type,
+                            img.data.len()
+                        ));
+                    }
+                }
                 McpContentBlock::Audio(aud) => chunks.push(format!(
                     "[audio: {} ({} bytes base64)]",
                     aud.mime_type,
@@ -548,9 +580,14 @@ impl McpManager {
         };
 
         if is_error {
-            ToolExecutionOutput::err(format!("mcp:{server_name}/{raw_name}"), body)
+            let mut out = ToolExecutionOutput::err(format!("mcp:{server_name}/{raw_name}"), body);
+            out.image = attached_image;
+            out
         } else {
-            ToolExecutionOutput::ok(format!("mcp:{server_name}/{raw_name}"), body, None)
+            let mut out =
+                ToolExecutionOutput::ok(format!("mcp:{server_name}/{raw_name}"), body, None);
+            out.image = attached_image;
+            out
         }
     }
 

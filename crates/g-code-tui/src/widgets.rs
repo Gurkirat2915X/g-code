@@ -26,21 +26,21 @@ pub struct Theme {
 }
 
 impl Default for Theme {
-    /// Tokyo Night Storm-inspired high-contrast palette.
+    /// Deep-space midnight indigo palette with starlight text & nebula accents.
     fn default() -> Self {
         Self {
-            accent: Color::Rgb(122, 162, 247),      // #7aa2f7 cornflower blue
-            accent_soft: Color::Rgb(125, 207, 255), // #7dcfff sky cyan
-            success: Color::Rgb(158, 206, 106),     // #9ece6a sage green
-            warning: Color::Rgb(224, 175, 104),     // #e0af68 warm amber
-            error: Color::Rgb(247, 118, 142),       // #f7768e coral rose
-            text: Color::Rgb(192, 202, 245),        // #c0caf5 periwinkle white
-            text_dim: Color::Rgb(154, 165, 206),    // #9aa5ce soft slate
-            muted: Color::Rgb(86, 95, 137),         // #565f89 comment gray
-            surface: Color::Rgb(31, 35, 53),        // #1f2335 elevated surface
-            diff_add_bg: Color::Rgb(28, 45, 38),    // #1c2d26 subtle green tint
-            diff_del_bg: Color::Rgb(51, 30, 38),    // #331e26 subtle rose tint
-            badge_fg: Color::Rgb(22, 22, 30),       // #16161e deep obsidian
+            accent: Color::Rgb(187, 154, 247),      // #bb9af7 cosmic violet
+            accent_soft: Color::Rgb(125, 207, 255), // #7dcfff electric star cyan
+            success: Color::Rgb(115, 218, 202),     // #73daca aurora teal
+            warning: Color::Rgb(224, 175, 104),     // #e0af68 warm solar gold
+            error: Color::Rgb(247, 118, 142),       // #f7768e nebula rose
+            text: Color::Rgb(210, 218, 248),        // #d2daf8 starlight white-blue
+            text_dim: Color::Rgb(162, 172, 212),    // #a2acd4 soft dusk slate
+            muted: Color::Rgb(78, 88, 134),         // #4e5886 deep indigo dust
+            surface: Color::Rgb(14, 17, 32),        // #0e1120 deep-space midnight
+            diff_add_bg: Color::Rgb(20, 42, 38),    // #142a26 aurora green tint
+            diff_del_bg: Color::Rgb(46, 24, 38),    // #2e1826 nebula rose tint
+            badge_fg: Color::Rgb(11, 13, 24),       // #0b0d18 void obsidian
         }
     }
 }
