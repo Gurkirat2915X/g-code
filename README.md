@@ -2,35 +2,44 @@
 
 A fast, lightweight autonomous AI coding agent & terminal workspace written in **Rust** (`ratatui` + `tokio` + `reqwest`) — supporting **Anthropic (Claude)**, **OpenRouter**, **NVIDIA NIM**, **OpenAI**, and custom OpenAI-compatible APIs with built-in file/shell tools, colored diff approvals, and zero browser or Node/Electron overhead.
 
-![g-code v0.2.0 UI demo](assets/demo-v0.2.0.gif)
+![g-code v0.4.0 UI demo](assets/demo-v0.4.0.gif)
 
 ---
 
-## Highlights (`v0.3.0`)
+## Highlights (`v0.4.0`)
 
-- **Official `rmcp` MCP Integration (`/mcp`):** Connect global `[mcp.servers]` (`config.toml`) and project `.mcp.json` / `.g-code/mcp.json` servers over **stdio** or **Streamable HTTP** with `${VAR}` env expansion, workspace trust verification before spawning repo stdio commands, `mcp__*` permission gating (`readOnlyHint` aware), and `g-code doctor` diagnostics.
-- **Dynamic Toolset (`tool_search`) & Context Compaction (`/compact`):** MCP tools register as deferred schemas activated on demand via `tool_search` (preserving prompt-cache prefixes). Context auto-compacts at **75%** (`150k/200k`) using structured 6-section summarization plus non-destructive wire micro-compaction, `G-CODE.md` / `AGENTS.md` instructions, and `SessionRecord::Compacted` JSONL checkpoints.
-- **Local & Global Agent Skills (`/skills` & `/<skill>`):** Progressive-disclosure `SKILL.md` discovery across `.g-code/skills`, `.agents/skills`, and `.claude/skills` (project overrides global), browser modal (`/skills`), direct `/<skill>` invocation, and auto-allowed `load_skill`.
-- **Multimodal Vision & Clipboard/Drag Paste:** Attach screenshots or diagrams via `Ctrl+V` / `Alt+V` (OS clipboard via `arboard`), drag-and-drop file path paste, `/image <path>`, or agent `read_file` on PNG/JPEG/WebP/GIF images (auto-scaled to `<= 1568px` PNG/original bytes across Anthropic and OpenAI-compatible VL endpoints).
-- **O(viewport) Virtualization & 40-Entry History Paging:** Virtualized chat rendering + paged loading (`"↑ Load earlier messages"`) keep long resumed transcripts responsive.
-- **Post-Update Release Notes Screen (`/whatsnew`):** Self-updates (`g-code update` / `/update`) save the GitHub release notes and open a scrollable **"What's New"** Markdown modal automatically after restart.
-- **Autonomous Agent Loop, Services & 3-Tier Policy (`Ask` / `Auto` / `Yolo`):** Built-in `read_file`, `list_files`, `grep`, CRLF-safe `edit_file`, `write_file`, `run_command`, persistent background `service` manager (`/services`), multi-provider (`Anthropic` + `OpenAI-compat`), Secret Mode (`Ctrl+P`), and chat-scoped JSONL sessions (`Ctrl+S`).
+- **Tokyo Night Storm UI Overhaul & Smooth 30 fps Animations:** 24-bit RGB palette (plus **Stealth Plum / Catppuccin Mocha** for `--secret`), minimalist top bar (`g-code` + model on left; mode pill + version on right), elevated **Ready** welcome card, tinted GitHub-style diffs, welcome logo shimmer wave, sweeping streaming progress bar, organic thinking spinner (`· ✢ ✳ ✶ ✻ ✽`), subagent pulse dots, blinking cursor (`▍`), and a dedicated `g-code-render-out` OS writer thread (`ChannelStdout`) for smooth non-blocking Windows ConPTY rendering.
+- **Cutting-Edge Harness Upgrade (Zero Extra Bloat, ~6 MB Binary):**
+  - **Parallel Read-Only Subagents (`task`) & `/agents` Modal:** Run `explore`, `review`, and `plan` subagents concurrently in a `JoinSet`, or isolate write-capable `general` workers in detached **`git worktree`** checkouts (`worktree: true`).
+  - **Independent Critic `/review` Flow:** One-command read-only audit of `git diff` with prioritized findings (per `arXiv:2610.34577`).
+  - **Hashline Anchored Edits (`hashlines: true` / `hashline_edits`):** Optional `LINE:HASH` optimistic-lock editing that eliminates whitespace retry loops and stale-read corruption.
+  - **Lightweight Repo Map & Live Stdio LSP (`lsp`):** Dirty/reference-weighted `<repo_map>` in the system prompt + zero-dep `symbols` outline + bounded-timeout stdio JSON-RPC `definition`/`references`/`hover` for `rust-analyzer`, `typescript-language-server`, and `pylsp`.
+  - **Context & Memory Engineering:** Anthropic **`cache_control` ephemeral breakpoints**, Observational Memory extraction on compaction, ACE-style incremental **`.g-code/MEMORY.md`** (`memory` tool), event-driven **`.g-code/rules/*.md`** glob rule injection, persistent JSONL **`todos`** (`/todos`) & **`/undo` / `/redo`** shadow git checkpoints.
+  - **Security & Deterministic Guardrails:** Spill-to-disk tool output truncation (`.g-code/outputs/<id>.log`), automatic **API secret env-var scrubbing** in child shells, full **SSRF/private-IP guard** in `web_fetch`, deterministic **`[hooks]`** lifecycle scripts (`exit 2` blocks tool calls), and OS sandbox detection.
+  - **Headless CI & Tracing (`g-code exec`):** Run non-interactively with `--json` NDJSON events, `--verify "<cmd>"`, `--trace <path>`, `--max-steps`, and `--auto`/`--yolo`.
+- **Previously Shipped in `v0.3.x`:** Official `rmcp` MCP integration (`/mcp` with one-click Browser presets: `playwright`, `browse`, `chrome-devtools`), dynamic `tool_search`, local/global `SKILL.md` skills (`/skills`), hybrid `web_search` + `web_fetch`, multimodal clipboard/drag image paste (`Ctrl+V` / `Alt+V`), OpenCode-style native sounds (`/sound`), virtualized paging, and post-update **"What's New"** notes (`/whatsnew`).
 
 ---
 
 ## Built-in Agent Tools & Permissions
 
-Every prompt runs inside a workspace-aware coding loop (`cwd`, OS/shell, Git branch/dirty count, top-level files) with collapsible tool cards and live colored unified diffs:
+Every prompt runs inside a workspace-aware coding loop (`cwd`, OS/shell, Git branch/dirty count, `<repo_map>`, `<project_memory>`) with collapsible tool cards and tinted unified diffs:
 
-| Tool | Capabilities | `Ask` (default) | `Auto` (`--auto`) | `Yolo` (`--yolo`) |
+| Tool | Capabilities | `Ask` (`--ask`) | `Auto` (default) | `Yolo` (`--yolo`) |
 | :--- | :--- | :---: | :---: | :---: |
-| `read_file` | 1-based line slices, continuation hint, OR PNG/JPEG/WebP/GIF vision image | Auto (workspace) | Auto | Auto |
+| `read_file` | Line slices, optional `hashlines: true`, OR PNG/JPEG/WebP/GIF image | Auto (workspace) | Auto | Auto |
 | `list_files` | Bounded depth walk, glob `pattern`, `.gitignore` aware | Auto (workspace) | Auto | Auto |
 | `grep` | `file_pattern`, `files_only`, `context_lines`, `.gitignore` | Auto (workspace) | Auto | Auto |
+| `lsp` | Zero-dep `symbols` + stdio JSON-RPC `definition`/`references`/`hover` | Auto (workspace) | Auto | Auto |
 | `write_file` | Create/overwrite UTF-8 files + parent dir creation + diff | Prompt `[Y/A/N]` | Auto (workspace) | Auto |
-| `edit_file` | CRLF-safe exact & multi-hunk `edits` + unified diff | Prompt `[Y/A/N]` | Auto (workspace) | Auto |
-| `run_command` | Timeout + head/tail cap + live streamed output + prefix scope | Prompt `[Y/A/N]` | Prompt `[Y/A/N]` | Auto |
+| `edit_file` | CRLF-safe exact, multi-hunk `edits`, fuzzy fallback, & `hashline_edits` | Prompt `[Y/A/N]` | Auto (workspace) | Auto |
+| `apply_patch` | Multi-file unified patch applicator | Prompt `[Y/A/N]` | Auto (workspace) | Auto |
+| `run_command` | Secret-scrubbed shell, timeout, spill-to-disk cap, live streaming | Prompt `[Y/A/N]` | Prompt `[Y/A/N]` | Auto |
 | `service` | Persistent background services (`start`/`logs`/`restart`/`stop`/`list`) | Logs/list auto | Logs/list auto | Auto |
+| `task` | Isolated subagents (`explore`/`review`/`plan`/`general`, `worktree`) | Subagent policy | Subagent policy | Auto |
+| `todowrite` / `todoread` | Session-persisted task checklist | Auto | Auto | Auto |
+| `memory` | ACE-style incremental `.g-code/MEMORY.md` (`read`/`add`/`confirm`/`remove`) | Auto | Auto | Auto |
+| `web_search` / `web_fetch` | Hybrid web search (Tavily/Brave/Exa/DDG) + SSRF-safe page reader | Search auto | Auto | Auto |
 | `load_skill` / `tool_search` | Read verified `SKILL.md` & activate deferred MCP tools | Auto | Auto | Auto |
 | `mcp__*` | External `rmcp` MCP tools (stdio / Streamable HTTP) | `readOnlyHint` auto | `readOnlyHint` auto | Auto |
 
@@ -104,8 +113,10 @@ g-code -V | --version                  Show version
 g-code -c | --continue                 Resume the latest saved chat in this folder
 g-code -r | --resume [id]              Open Session Picker or resume a specific session ID
 g-code --secret                        Start in Secret Mode (stealth theme, no disk history)
-g-code --auto                          Auto-approve workspace edits (still asks on shell)
+g-code --ask                           Prompt on edits & shell commands
+g-code --auto                          Default: auto-approve workspace edits (asks on shell)
 g-code --yolo                          Auto-approve all workspace tools & shell commands
+g-code exec <prompt...>                Headless CI agent mode (--model, --json, --verify, --trace, --max-steps)
 g-code --no-update-check               Skip background GitHub release check on launch
 g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the terminal
 ```
@@ -119,6 +130,11 @@ g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the ter
 | Manage MCP servers & workspace trust | — | `/mcp` |
 | Browse or run local & global skills | — | `/skills`, `/<skill-name>` |
 | Inspect, restart, or stop services | — | `/services` |
+| Inspect running/recent subagents | — | `/agents` |
+| Independent read-only diff review | — | `/review [focus]` |
+| Show session todo checklist | — | `/todos` |
+| Undo / redo turn & git snapshot | — | `/undo`, `/redo` |
+| Configure notification sounds | — | `/sound [on|off|test]` |
 | Resume or manage saved chats | `Ctrl+S` | `/sessions` |
 | Configure providers, keys & default | — | `/setup` |
 | Attach image / paste screenshot | `Ctrl+V` / `Alt+V` | `/image <path>` |
@@ -139,7 +155,7 @@ g-code <profile[:model]> <prompt...>   Run a one-shot streaming query in the ter
 ```text
 g-code/
 ├── assets/
-│   └── demo-v0.2.0.gif  # Animated terminal UI walkthrough
+│   └── demo-v0.4.0.gif  # Animated Tokyo Night Storm UI walkthrough
 ├── crates/
 │   ├── g-code-core/     # Async HTTP pool, OpenAI/Anthropic clients, agent loop, tools, policy, sessions
 │   ├── g-code-tui/      # Interactive ratatui UI, approval cards, diffs, markdown/tables, modals

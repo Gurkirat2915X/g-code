@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -16,18 +16,23 @@ pub fn render_diff_lines(diff: &str, theme: &Theme) -> Vec<Line<'static>> {
     diff.lines()
         .map(|raw| {
             let clean = widgets::sanitize_terminal_text(raw);
-            let color = if clean.starts_with("+++") || clean.starts_with("---") {
-                theme.muted
+            let style = if clean.starts_with("+++") || clean.starts_with("---") {
+                Style::default()
+                    .fg(theme.text_dim)
+                    .bg(theme.surface)
+                    .add_modifier(Modifier::BOLD)
             } else if clean.starts_with("@@") {
-                theme.accent_soft
+                Style::default()
+                    .fg(theme.accent_soft)
+                    .add_modifier(Modifier::BOLD)
             } else if clean.starts_with('+') {
-                theme.success
+                Style::default().fg(theme.success).bg(theme.diff_add_bg)
             } else if clean.starts_with('-') {
-                theme.error
+                Style::default().fg(theme.error).bg(theme.diff_del_bg)
             } else {
-                theme.text_dim
+                Style::default().fg(theme.text_dim)
             };
-            Line::from(Span::styled(clean, Style::default().fg(color)))
+            Line::from(Span::styled(clean, style))
         })
         .collect()
 }

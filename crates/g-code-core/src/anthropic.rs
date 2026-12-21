@@ -246,10 +246,14 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
     });
 
     if !system_parts.is_empty() {
-        body["system"] = json!(system_parts.join("\n\n"));
+        body["system"] = json!([{
+            "type": "text",
+            "text": system_parts.join("\n\n"),
+            "cache_control": { "type": "ephemeral" },
+        }]);
     }
     if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
+        let mut tools: Vec<Value> = req
             .tools
             .iter()
             .map(|t| {
@@ -260,7 +264,30 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
                 })
             })
             .collect();
+        if let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
+            last_tool.insert(
+                "cache_control".to_string(),
+                json!({ "type": "ephemeral" }),
+            );
+        }
         body["tools"] = Value::Array(tools);
+    }
+    // Place an ephemeral breakpoint near the end of conversation history for high cache reuse across tool turns.
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        if msgs.len() >= 2 {
+            let target_idx = msgs.len() - 2;
+            if let Some(blocks) = msgs[target_idx]
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+            {
+                if let Some(last_block) = blocks.last_mut().and_then(Value::as_object_mut) {
+                    last_block.insert(
+                        "cache_control".to_string(),
+                        json!({ "type": "ephemeral" }),
+                    );
+                }
+            }
+        }
     }
     if let Some(temp) = req.temperature {
         body["temperature"] = json!(temp);
@@ -591,12 +618,19 @@ mod tests {
         }]);
 
         let body = build_request_body(&req);
-        assert_eq!(body["system"], "You are g-code.");
+        assert_eq!(body["system"][0]["type"], "text");
+        assert_eq!(body["system"][0]["text"], "You are g-code.");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["tools"][0]["name"], "read_file");
         assert!(body["tools"][0]["input_schema"].is_object());
+        assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["messages"][1]["role"], "assistant");
         assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 1);
         assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
         assert_eq!(body["messages"][2]["role"], "user");
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "toolu_1");

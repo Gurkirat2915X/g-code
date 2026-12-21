@@ -4,26 +4,40 @@ pub mod agent;
 pub mod anthropic;
 pub mod compact;
 pub mod config;
+pub mod diagnostics;
+pub mod hashline;
+pub mod hooks;
 pub mod installer;
+pub mod lsp;
 pub mod mcp;
 pub mod media;
+pub mod memory;
 pub mod model;
 pub mod openai_compat;
+pub mod patch;
 pub mod paths;
 pub mod policy;
 pub mod provider;
+pub mod repomap;
+pub mod rules;
+pub mod sandbox;
 pub mod services;
 pub mod skills;
+pub mod snapshot;
 pub mod sound;
 pub mod sse;
 pub mod storage;
+pub mod todo;
 pub mod tools;
 pub mod toolset;
+pub mod trace;
 pub mod updater;
 pub mod web;
 pub mod workspace;
 
-pub use agent::{AgentConfig, AgentUiEvent, ApprovalDecision, ApprovalRequest, run_agent_loop};
+pub use agent::{
+    AgentConfig, AgentUiEvent, ApprovalDecision, ApprovalRequest, SubagentSnapshot, run_agent_loop,
+};
 pub use anthropic::AnthropicProvider;
 pub use compact::{
     AUTO_COMPACT_THRESHOLD_PCT, COMPACT_KEEP_RECENT_MESSAGES, CompactionOutcome,
@@ -32,10 +46,14 @@ pub use compact::{
     estimate_history_tokens, should_auto_compact,
 };
 pub use config::{
-    ApiKeySource, AppConfig, AuthStore, McpConfig, McpServerConfig, McpTrustStore, ProviderKind,
-    ProviderProfile, ProviderQuirks, SoundSettings, WebSearchProvider, WebSearchSettings,
-    expand_env_vars, load_workspace_mcp_servers,
+    ApiKeySource, AppConfig, AuthStore, McpConfig, McpServerConfig, McpTrustStore, PermissionRules,
+    ProviderKind, ProviderProfile, ProviderQuirks, RuleAction, SoundSettings, WebSearchProvider,
+    WebSearchSettings, expand_env_vars, load_workspace_mcp_servers,
 };
+pub use diagnostics::{run_quick_diagnostics, supports_diagnostics_ext};
+pub use hashline::{HashlineEdit, apply_hashline_edits, file_tag, format_hashlines, line_hash};
+pub use hooks::{HookConfig, HookOutcome, run_event_hooks, run_post_tool_hooks, run_pre_tool_hooks};
+pub use lsp::{exec_lsp, lsp_tool_definition};
 pub use mcp::{
     McpManager, McpPreset, McpServerSnapshot, McpServerSource, McpServerStatus, McpToolInfo,
     browser_mcp_presets, command_exists_on_path,
@@ -44,6 +62,7 @@ pub use media::{
     EncodedImage, encode_image_file, encode_rgba_clipboard, is_image_extension,
     unquote_dragged_path,
 };
+pub use memory::{exec_memory, load_project_memory, memory_file_path, memory_tool_definition};
 pub use updater::{
     PendingReleaseNotes, load_last_release_notes, save_release_notes_after_update,
     take_pending_release_notes,
@@ -53,18 +72,30 @@ pub use model::{
     StopReason, TokenUsage, ToolDefinition,
 };
 pub use openai_compat::{HttpPool, OpenAiCompatProvider};
+pub use patch::{PatchHunk, PatchOp, apply_patch_definition, exec_apply_patch, parse_patch};
 pub use paths::AppPaths;
 pub use policy::{ApprovalPreview, PermissionMode, PolicyDecision, PolicyEngine};
 pub use provider::{BoxFuture, LlmProvider, ProviderError, ProviderStream, StreamAccumulator};
+pub use repomap::{MAX_REPO_MAP_BYTES, build_repo_map, extract_file_symbols};
+pub use rules::{PathRule, load_path_rules, matching_rules};
+pub use sandbox::{
+    DEFAULT_SPILL_THRESHOLD_BYTES, SandboxBackend, detect_sandbox_backend,
+    is_sensitive_env_name, scrub_secret_env, spill_or_truncate_output,
+};
 pub use services::{
     ServiceLogsResult, ServiceManager, ServiceSnapshot, ServiceStartOutcome, ServiceStatus,
     spawn_shell_wrapped,
 };
 pub use skills::{SkillCatalog, SkillEntry, SkillScope};
+pub use snapshot::SnapshotStore;
 pub use sound::{SoundEvent, play_sound_for_event, play_sound_force};
 pub use storage::{
     LoadedSession, RestoredTurn, SessionMeta, SessionRecord, SessionStore, SessionSummary,
     format_relative_age,
+};
+pub use todo::{
+    TodoItem, TodoStatus, exec_todowrite, format_todo_list, format_todo_summary_badge,
+    todo_tool_definitions,
 };
 pub use tools::{
     ToolExecutionOutput, build_unified_diff, execute_tool, execute_tool_with_context,
@@ -72,6 +103,7 @@ pub use tools::{
     resolve_workspace_path, summarize_tool_target, tool_definitions,
 };
 pub use toolset::{DeferredTool, TOOL_SEARCH_NAME, ToolRegistry, tool_search_definition};
+pub use trace::{TraceSpan, TraceSummary, TraceWriter, summarize_trace_file};
 pub use web::{
     WEB_SEARCH_BACKENDS, WebSearchConfig, WebSearchResult, exec_web_fetch, exec_web_search,
     resolve_web_key_with_source, test_search_provider_key, url_host_label, validate_fetch_url,

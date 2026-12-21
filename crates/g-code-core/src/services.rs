@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,7 @@ pub fn spawn_shell_wrapped(cwd: &Path, command: &str) -> std::io::Result<Box<dyn
         c.stdin(Stdio::null());
         c.stdout(Stdio::piped());
         c.stderr(Stdio::piped());
+        crate::sandbox::scrub_secret_env(c, &[]);
     });
     cmd.wrap(KillOnDrop);
     #[cfg(windows)]
@@ -144,18 +145,20 @@ pub fn spawn_shell_wrapped(cwd: &Path, command: &str) -> std::io::Result<Box<dyn
 #[derive(Debug, Clone)]
 pub struct ServiceManager {
     inner: Arc<Mutex<BTreeMap<String, ManagedService>>>,
+    running: Arc<AtomicUsize>,
     _lifecycle: Arc<LifecycleGuard>,
 }
 
 #[derive(Debug)]
 struct LifecycleGuard {
     inner: Weak<Mutex<BTreeMap<String, ManagedService>>>,
+    running: Arc<AtomicUsize>,
 }
 
 impl Drop for LifecycleGuard {
     fn drop(&mut self) {
         if let Some(arc) = self.inner.upgrade() {
-            stop_all_locked(&arc);
+            stop_all_locked(&arc, &self.running);
         }
     }
 }
@@ -163,10 +166,16 @@ impl Drop for LifecycleGuard {
 impl Default for ServiceManager {
     fn default() -> Self {
         let inner = Arc::new(Mutex::new(BTreeMap::new()));
+        let running = Arc::new(AtomicUsize::new(0));
         let _lifecycle = Arc::new(LifecycleGuard {
             inner: Arc::downgrade(&inner),
+            running: Arc::clone(&running),
         });
-        Self { inner, _lifecycle }
+        Self {
+            inner,
+            running,
+            _lifecycle,
+        }
     }
 }
 
@@ -185,32 +194,29 @@ impl ServiceManager {
         Self::default()
     }
 
-    /// Number of services currently in [`ServiceStatus::Running`].
+    /// Number of services currently in [`ServiceStatus::Running`] (lock-free atomic read).
     pub fn running_count(&self) -> usize {
-        let Ok(mut map) = self.inner.lock() else {
-            return 0;
-        };
-        let mut count = 0usize;
-        for svc in map.values_mut() {
-            svc.refresh_status();
-            if svc.status.is_running() {
-                count += 1;
-            }
-        }
-        count
+        self.running.load(Ordering::Relaxed)
     }
 
-    /// Snapshots of all tracked services, refreshing exit status first.
+    /// Snapshots of all tracked services, refreshing exit status and atomic running count first.
     pub fn snapshots(&self) -> Vec<ServiceSnapshot> {
         let Ok(mut map) = self.inner.lock() else {
             return Vec::new();
         };
-        map.values_mut()
+        let mut count = 0usize;
+        let snaps = map
+            .values_mut()
             .map(|svc| {
                 svc.refresh_status();
+                if svc.status.is_running() {
+                    count += 1;
+                }
                 svc.snapshot()
             })
-            .collect()
+            .collect();
+        self.running.store(count, Ordering::Relaxed);
+        snaps
     }
 
     /// Starts (or replaces) a named background service and waits briefly for readiness or early exit.
@@ -261,6 +267,7 @@ impl ServiceManager {
         {
             let mut map = self.inner.lock().map_err(|_| "Service lock poisoned")?;
             map.insert(name.clone(), svc);
+            update_running_count(&map, &self.running);
         }
 
         tokio::spawn(pump_lines(
@@ -279,6 +286,7 @@ impl ServiceManager {
         ));
         tokio::spawn(watch_service_exit(
             Arc::downgrade(&self.inner),
+            Arc::clone(&self.running),
             name.clone(),
             gen_id,
         ));
@@ -375,6 +383,7 @@ impl ServiceManager {
                 svc.seq = svc.seq.wrapping_add(1);
                 let _ = svc.notify_tx.send(svc.seq);
             }
+            update_running_count(&map, &self.running);
             c
         };
 
@@ -463,11 +472,16 @@ impl ServiceManager {
 
     /// Synchronously kills and drops all managed children cleanly on exit.
     pub fn stop_all_sync(&self) {
-        stop_all_locked(&self.inner);
+        stop_all_locked(&self.inner, &self.running);
     }
 }
 
-fn stop_all_locked(inner: &Mutex<BTreeMap<String, ManagedService>>) {
+fn update_running_count(map: &BTreeMap<String, ManagedService>, running: &AtomicUsize) {
+    let count = map.values().filter(|s| s.status.is_running()).count();
+    running.store(count, Ordering::Relaxed);
+}
+
+fn stop_all_locked(inner: &Mutex<BTreeMap<String, ManagedService>>, running: &AtomicUsize) {
     let Ok(mut map) = inner.lock() else {
         return;
     };
@@ -477,6 +491,7 @@ fn stop_all_locked(inner: &Mutex<BTreeMap<String, ManagedService>>) {
             svc.status = ServiceStatus::Stopped;
         }
     }
+    running.store(0, Ordering::Relaxed);
 }
 
 fn contains_ignore_ascii_or_unicode(haystack: &str, needle_lower: &str) -> bool {
@@ -544,6 +559,7 @@ async fn pump_lines<R: AsyncRead + Unpin>(
 
 async fn watch_service_exit(
     weak_inner: Weak<Mutex<BTreeMap<String, ManagedService>>>,
+    running: Arc<AtomicUsize>,
     name: String,
     gen_id: u64,
 ) {
@@ -563,7 +579,9 @@ async fn watch_service_exit(
                 return;
             }
             svc.refresh_status();
-            svc.status.is_running() && svc.child.is_some()
+            let alive = svc.status.is_running() && svc.child.is_some();
+            update_running_count(&map, &running);
+            alive
         };
         if !keep_watching {
             break;

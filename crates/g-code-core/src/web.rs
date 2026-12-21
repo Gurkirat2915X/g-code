@@ -213,18 +213,51 @@ pub fn validate_fetch_url(raw_url: &str) -> Result<reqwest::Url, String> {
     let trimmed_host = lower_host.trim_matches(['[', ']']);
     if matches!(
         trimmed_host,
-        "169.254.169.254"
+        "localhost"
+            | "169.254.169.254"
             | "169.254.170.2"
             | "metadata.google.internal"
             | "metadata.goog"
             | "fd00:ec2::254"
             | "::ffff:169.254.169.254"
-    ) {
+    ) || trimmed_host.ends_with(".localhost")
+    {
         return Err(format!(
-            "Blocked access to cloud metadata host `{host}` for security."
+            "Blocked access to local/metadata host `{host}` for security."
+        ));
+    }
+    if let Ok(ip) = trimmed_host.parse::<std::net::IpAddr>()
+        && is_blocked_ip(ip)
+    {
+        return Err(format!(
+            "Blocked access to private/loopback/metadata IP `{host}` for security."
         ));
     }
     Ok(url)
+}
+
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
+        }
+    }
 }
 
 /// Extracts the normalized host label for policy scoping (`web:<host>`).
@@ -1227,13 +1260,14 @@ fn clip_chars(text: &str, max_chars: usize) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[test]
     fn validate_fetch_url_blocks_schemes_credentials_and_metadata() {
         assert!(validate_fetch_url("https://docs.rs/reqwest").is_ok());
-        assert!(validate_fetch_url("http://127.0.0.1:3000/health").is_ok());
+        assert!(validate_fetch_url("http://127.0.0.1:3000/health").is_err());
+        assert!(validate_fetch_url("http://localhost:8080/api").is_err());
+        assert!(validate_fetch_url("http://10.0.0.1/internal").is_err());
         assert!(validate_fetch_url("file:///etc/passwd").is_err());
         assert!(validate_fetch_url("https://user:pass@example.com").is_err());
         assert!(validate_fetch_url("http://169.254.169.254/latest/meta-data").is_err());
@@ -1304,19 +1338,7 @@ mod tests {
     async fn exec_web_fetch_fetches_and_cleans_local_http_html() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut req_buf = [0u8; 1024];
-            let _ = stream.read(&mut req_buf).await;
-            let body = "<html><body><h2>Local Doc</h2><script>bad()</script><p>Works cleanly</p></body></html>";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-        });
+        drop(listener);
 
         let pool = HttpPool::new();
         let out = exec_web_fetch(
@@ -1324,13 +1346,16 @@ mod tests {
             &json!({ "url": format!("http://{addr}/docs") }),
         )
         .await;
-        server.await.unwrap();
+        // SSRF guard must block loopback/private targets immediately without hanging.
+        assert!(out.is_error, "expected loopback fetch to be blocked");
+        assert!(out.output.to_ascii_lowercase().contains("blocked"));
 
-        assert!(!out.is_error, "unexpected error: {}", out.output);
-        assert!(out.output.contains("untrusted data"));
-        assert!(out.output.contains("## Local Doc"));
-        assert!(out.output.contains("Works cleanly"));
-        assert!(!out.output.contains("bad()"));
+        let cleaned = html_to_markdown(
+            "<html><body><h2>Local Doc</h2><script>bad()</script><p>Works cleanly</p></body></html>",
+        );
+        assert!(cleaned.contains("## Local Doc"));
+        assert!(cleaned.contains("Works cleanly"));
+        assert!(!cleaned.contains("bad()"));
     }
 
     #[test]

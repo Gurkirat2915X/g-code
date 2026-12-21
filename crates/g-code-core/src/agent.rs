@@ -20,6 +20,7 @@ use crate::openai_compat::HttpPool;
 use crate::policy::{ApprovalPreview, PolicyDecision, PolicyEngine};
 use crate::provider::{LlmProvider, ProviderError, StreamAccumulator};
 use crate::services::ServiceManager;
+use crate::todo::{TodoItem, exec_todowrite, format_todo_list};
 use crate::tools::{
     ToolExecutionOutput, ToolRuntimeContext, execute_tool_with_runtime, summarize_tool_target,
     tool_definitions,
@@ -42,6 +43,10 @@ pub struct AgentConfig {
     pub mcp_manager: Option<Arc<McpManager>>,
     pub http_pool: Option<HttpPool>,
     pub web_search: WebSearchConfig,
+    pub todos: Vec<TodoItem>,
+    pub hooks: crate::hooks::HookConfig,
+    pub trace: Option<crate::trace::TraceWriter>,
+    pub is_subagent: bool,
 }
 
 impl AgentConfig {
@@ -59,6 +64,10 @@ impl AgentConfig {
             mcp_manager: None,
             http_pool: None,
             web_search: WebSearchConfig::default(),
+            todos: Vec::new(),
+            hooks: crate::hooks::HookConfig::default(),
+            trace: None,
+            is_subagent: false,
         }
     }
 }
@@ -87,6 +96,20 @@ impl fmt::Debug for ApprovalRequest {
     }
 }
 
+/// Live progress snapshot for a spawned child subagent (`task` tool).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentSnapshot {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    pub step: usize,
+    pub max_steps: usize,
+    pub running: bool,
+    pub is_error: bool,
+    pub last_tool: String,
+    pub summary: String,
+}
+
 /// Incremental UI/persistence events emitted by [`run_agent_loop`].
 #[derive(Debug)]
 pub enum AgentUiEvent {
@@ -111,6 +134,8 @@ pub enum AgentUiEvent {
         diff: Option<String>,
         is_error: bool,
     },
+    SubagentUpdated(SubagentSnapshot),
+    TodosUpdated(Vec<TodoItem>),
     MessageProduced(Message),
     ContextCompacted {
         summary: String,
@@ -145,11 +170,42 @@ pub async fn run_agent_loop(
 
     let mut last_input_tokens: u64 = 0;
     let mut auto_compact_retries: usize = 0;
+    let mut loop_detector = LoopDetector::new();
+    let mut todos = config.todos.clone();
+    let path_rules = if config.is_subagent {
+        Vec::new()
+    } else {
+        crate::rules::load_path_rules(&cwd)
+    };
+    let mut injected_rules: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !config.is_subagent && !config.hooks.session_start.is_empty() {
+        let cmds = config.hooks.session_start.clone();
+        let cwd_h = cwd.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::hooks::run_event_hooks(&cmds, "session_start", &cwd_h)
+        })
+        .await;
+    }
+
+    let effective_context_window = if config.context_window == DEFAULT_CONTEXT_WINDOW {
+        infer_context_window(&config.model)
+    } else {
+        config.context_window
+    };
+    let mut wrap_up_nudged = false;
 
     for step in 0..config.max_steps {
         if *cancel_rx.borrow() {
+            run_stop_hook(&config, &cwd).await;
             let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
             return;
+        }
+
+        if !wrap_up_nudged && config.max_steps >= 4 && step + 2 == config.max_steps {
+            wrap_up_nudged = true;
+            history.push(Message::user(
+                "[harness notice] You have 2 steps remaining. Wrap up promptly: summarize completed changes, verification status, and any remaining blocker.",
+            ));
         }
 
         if config.auto_compact
@@ -158,18 +214,28 @@ pub async fn run_agent_loop(
                 &config.system_prompt,
                 &history,
                 last_input_tokens,
-                config.context_window,
+                effective_context_window,
             )
         {
             let _ = tx.send(AgentUiEvent::StatusNotice(
                 "Context reached 75% — compacting earlier turns…".into(),
             ));
+            run_pre_compact_hook(&config, &cwd).await;
+            let obs = crate::compact::extract_observations(&history, 24);
+            let obs_note = if obs.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Preserve these observed facts:\n{}",
+                    obs.join("\n")
+                ))
+            };
             if let Ok(outcome) = compact_messages_with_provider(
                 provider.as_ref(),
                 &config.model,
                 Some(&config.system_prompt),
                 &history,
-                None,
+                obs_note.as_deref(),
                 COMPACT_KEEP_RECENT_MESSAGES,
                 &cancel_rx,
             )
@@ -202,12 +268,12 @@ pub async fn run_agent_loop(
             req = req.with_temperature(temp);
         }
 
-        let stream_res = tokio::select! {
-            res = provider.stream_chat(req) => res,
-            _ = wait_for_cancel(&mut cancel_rx) => {
-                let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
-                return;
-            }
+        let llm_started = std::time::Instant::now();
+        let stream_res = stream_chat_with_retry(provider.as_ref(), &req, &tx, &mut cancel_rx).await;
+        let Some(stream_res) = stream_res else {
+            run_stop_hook(&config, &cwd).await;
+            let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
+            return;
         };
 
         let mut stream = match stream_res {
@@ -253,6 +319,7 @@ pub async fn run_agent_loop(
 
         let mut acc = StreamAccumulator::new();
         let mut stop_reason = StopReason::EndTurn;
+        let mut step_usage: Option<TokenUsage> = None;
 
         loop {
             let next_item = tokio::select! {
@@ -279,6 +346,7 @@ pub async fn run_agent_loop(
                         }
                         ProviderEvent::Usage(usage) => {
                             last_input_tokens = last_input_tokens.max(usage.input_tokens);
+                            step_usage = Some(usage.clone());
                             let _ = tx.send(AgentUiEvent::Usage(usage));
                         }
                         ProviderEvent::Done(reason) => {
@@ -323,7 +391,27 @@ pub async fn run_agent_loop(
             let _ = tx.send(AgentUiEvent::MessageProduced(assistant_msg));
         }
 
+        if let Some(tw) = config.trace.as_ref() {
+            let (in_tok, cache_tok, out_tok) = step_usage
+                .as_ref()
+                .map(|u| (u.input_tokens, u.cached_tokens, u.output_tokens))
+                .unwrap_or((0, 0, 0));
+            tw.record(crate::trace::TraceSpan {
+                timestamp_ms: 0,
+                session_id: String::new(),
+                kind: "llm_turn".into(),
+                name: format!("step-{}", step + 1),
+                duration_ms: llm_started.elapsed().as_millis() as u64,
+                input_tokens: in_tok,
+                cached_tokens: cache_tok,
+                output_tokens: out_tok,
+                is_error: false,
+                detail: config.model.clone(),
+            });
+        }
+
         if tool_calls.is_empty() {
+            run_stop_hook(&config, &cwd).await;
             let _ = tx.send(AgentUiEvent::Completed {
                 stop_reason,
                 steps: step + 1,
@@ -331,18 +419,332 @@ pub async fn run_agent_loop(
             return;
         }
 
-        for (idx, (call_id, name, arguments)) in tool_calls.iter().enumerate() {
+        let mut turn_sig_counts: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        let mut idx = 0usize;
+        while idx < tool_calls.len() {
             if *cancel_rx.borrow() {
                 emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
                 let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                 return;
             }
 
+            // Concurrent fast-path for contiguous runs of auto-allowed read-only tools and read-only subagents.
+            let batch_end = {
+                let mut end = idx;
+                let guard = policy.lock().unwrap_or_else(|e| e.into_inner());
+                while end < tool_calls.len() {
+                    let (_, ref n, ref a) = tool_calls[end];
+                    let safe_task = n == "task"
+                        && !config.is_subagent
+                        && is_parallel_read_only_subagent(a);
+                    let safe_read = is_parallel_safe_read_tool(n, a)
+                        && matches!(
+                            guard.evaluate_with_hint(&cwd, n, a, registry.read_only_hint(n)),
+                            PolicyDecision::Allow
+                        );
+                    if safe_task || safe_read {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                end
+            };
+            if batch_end > idx + 1 {
+                let batch = &tool_calls[idx..batch_end];
+                let mut join_set = tokio::task::JoinSet::new();
+                for (offset, (call_id, name, arguments)) in batch.iter().enumerate() {
+                    let _ = tx.send(AgentUiEvent::ToolStarted {
+                        id: call_id.clone(),
+                        name: name.clone(),
+                        target: summarize_tool_target(name, arguments),
+                    });
+                    let cwd_c = cwd.clone();
+                    let name_c = name.clone();
+                    let args_c = arguments.clone();
+                    let call_id_c = call_id.clone();
+                    let services_c = Arc::clone(&services);
+                    let cfg_c = config.clone();
+                    let provider_c = Arc::clone(&provider);
+                    let policy_c = Arc::clone(&policy);
+                    let tx_c = tx.clone();
+                    let cancel_c = cancel_rx.clone();
+                    join_set.spawn(async move {
+                        let out = if name_c == "task" {
+                            let sub_prompt = args_c
+                                .get("prompt")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if sub_prompt.is_empty() {
+                                ToolExecutionOutput::err("task", "Missing required string `prompt`.")
+                            } else {
+                                let role = args_c
+                                    .get("role")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("explore")
+                                    .to_string();
+                                let label = args_c
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(|s| s.trim().to_string())
+                                    .unwrap_or_else(|| sub_prompt.chars().take(36).collect());
+                                let sub_steps = args_c
+                                    .get("max_steps")
+                                    .and_then(Value::as_u64)
+                                    .map(|n| (n as usize).clamp(1, 12))
+                                    .unwrap_or(8);
+                                run_subagent(
+                                    &call_id_c,
+                                    &role,
+                                    label,
+                                    provider_c,
+                                    cwd_c,
+                                    &cfg_c,
+                                    policy_c,
+                                    services_c,
+                                    &sub_prompt,
+                                    sub_steps,
+                                    &tx_c,
+                                    cancel_c,
+                                )
+                                .await
+                            }
+                        } else {
+                            execute_tool_with_runtime(
+                                &cwd_c,
+                                &name_c,
+                                &args_c,
+                                ToolRuntimeContext {
+                                    output_tx: None,
+                                    services: Some(&services_c),
+                                    global_skills_dir: cfg_c.global_skills_dir.as_deref(),
+                                    http_pool: cfg_c.http_pool.as_ref(),
+                                    web_search: Some(&cfg_c.web_search),
+                                },
+                            )
+                            .await
+                        };
+                        (offset, out)
+                    });
+                }
+                let mut results: Vec<Option<ToolExecutionOutput>> = vec![None; batch.len()];
+                loop {
+                    tokio::select! {
+                        joined = join_set.join_next() => match joined {
+                            Some(Ok((offset, out))) => results[offset] = Some(out),
+                            Some(Err(err)) => {
+                                let _ = tx.send(AgentUiEvent::StatusNotice(format!(
+                                    "Parallel read task failed: {err}"
+                                )));
+                            }
+                            None => break,
+                        },
+                        _ = wait_for_cancel(&mut cancel_rx) => {
+                            join_set.abort_all();
+                            emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
+                            let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
+                            return;
+                        }
+                    }
+                }
+                for (offset, (call_id, name, arguments)) in batch.iter().enumerate() {
+                    let sig = tool_call_signature(name, arguments);
+                    *turn_sig_counts.entry(sig).or_insert(0) += 1;
+                    loop_detector.record(sig);
+                    let result = results[offset].take().unwrap_or_else(|| {
+                        ToolExecutionOutput::err(name.clone(), "Parallel tool execution panicked.")
+                    });
+                    emit_tool_result(
+                        call_id,
+                        name,
+                        result,
+                        &cwd,
+                        config.trace.as_ref(),
+                        &mut history,
+                        &tx,
+                    );
+                }
+                idx = batch_end;
+                continue;
+            }
+
+            let (call_id, name, arguments) = &tool_calls[idx];
+            idx += 1;
+
             let _ = tx.send(AgentUiEvent::ToolStarted {
                 id: call_id.clone(),
                 name: name.clone(),
                 target: summarize_tool_target(name, arguments),
             });
+
+            // Per-turn duplicate call guard & sliding-window doom-loop detection.
+            let sig = tool_call_signature(name, arguments);
+            let same_turn_count = {
+                let entry = turn_sig_counts.entry(sig).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            if same_turn_count > 2 || loop_detector.record_and_check(sig) {
+                let schema_hint = format_tool_schema_hint(&registry, name);
+                let nudge = format!(
+                    "Loop guard triggered: `{name}` was called repeatedly with the same arguments without making progress. Do NOT repeat this call — change strategy, fix the arguments{schema_hint}, or report the blocker to the user."
+                );
+                let _ = tx.send(AgentUiEvent::StatusNotice(format!(
+                    "Loop guard paused repeated `{name}` call"
+                )));
+                emit_tool_result(
+                    call_id,
+                    name,
+                    ToolExecutionOutput::err(format!("{name} (loop guard)"), nudge),
+                    &cwd,
+                    config.trace.as_ref(),
+                    &mut history,
+                    &tx,
+                );
+                continue;
+            }
+
+            if !config.is_subagent && !config.hooks.pre_tool_use.is_empty() {
+                let hook_cfg = config.hooks.clone();
+                let cwd_h = cwd.clone();
+                let name_h = name.clone();
+                let target_h = summarize_tool_target(name, arguments);
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::hooks::run_pre_tool_hooks(&hook_cfg, &cwd_h, &name_h, &target_h)
+                })
+                .await
+                .unwrap_or(crate::hooks::HookOutcome::Continue);
+                if let crate::hooks::HookOutcome::Blocked(reason) = outcome {
+                    emit_tool_result(
+                        call_id,
+                        name,
+                        ToolExecutionOutput::err(
+                            format!("{name} blocked by hook"),
+                            format!("Blocked by PreToolUse hook: {reason}"),
+                        ),
+                        &cwd,
+                        config.trace.as_ref(),
+                        &mut history,
+                        &tx,
+                    );
+                    continue;
+                }
+            }
+
+            if name == "todowrite" {
+                let out = exec_todowrite(&mut todos, arguments);
+                if !out.is_error {
+                    let _ = tx.send(AgentUiEvent::TodosUpdated(todos.clone()));
+                }
+                emit_tool_result(
+                    call_id,
+                    name,
+                    out,
+                    &cwd,
+                    config.trace.as_ref(),
+                    &mut history,
+                    &tx,
+                );
+                continue;
+            }
+            if name == "todoread" {
+                let body = format_todo_list(&todos);
+                emit_tool_result(
+                    call_id,
+                    name,
+                    ToolExecutionOutput::ok("todoread", body, None),
+                    &cwd,
+                    config.trace.as_ref(),
+                    &mut history,
+                    &tx,
+                );
+                continue;
+            }
+            if name == "task" {
+                let out = if config.is_subagent {
+                    ToolExecutionOutput::err(
+                        "task",
+                        "Subagents cannot spawn nested `task` subagents.",
+                    )
+                } else {
+                    let sub_prompt = arguments
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if sub_prompt.is_empty() {
+                        ToolExecutionOutput::err("task", "Missing required string `prompt`.")
+                    } else {
+                        let role = arguments
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .unwrap_or("explore");
+                        let label = arguments
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_else(|| {
+                                let preview: String = sub_prompt.chars().take(36).collect();
+                                preview
+                            });
+                        let sub_steps = arguments
+                            .get("max_steps")
+                            .and_then(Value::as_u64)
+                            .map(|n| (n as usize).clamp(1, 12))
+                            .unwrap_or(8);
+                        let use_worktree = role.eq_ignore_ascii_case("general")
+                            && arguments
+                                .get("worktree")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                        let (sub_cwd, created_worktree) = if use_worktree {
+                            match create_temp_worktree(&cwd, call_id) {
+                                Some(wt) => (wt.clone(), Some(wt)),
+                                None => (cwd.clone(), None),
+                            }
+                        } else {
+                            (cwd.clone(), None)
+                        };
+                        let mut sub_out = run_subagent(
+                            call_id,
+                            role,
+                            label,
+                            Arc::clone(&provider),
+                            sub_cwd.clone(),
+                            &config,
+                            Arc::clone(&policy),
+                            Arc::clone(&services),
+                            sub_prompt,
+                            sub_steps,
+                            &tx,
+                            cancel_rx.clone(),
+                        )
+                        .await;
+                        if let Some(wt) = created_worktree {
+                            let summary = cleanup_temp_worktree(&cwd, &wt);
+                            if !summary.is_empty() {
+                                sub_out.output.push_str(&format!("\n\n[worktree] {summary}"));
+                            }
+                        }
+                        sub_out
+                    }
+                };
+                emit_tool_result(
+                    call_id,
+                    name,
+                    out,
+                    &cwd,
+                    config.trace.as_ref(),
+                    &mut history,
+                    &tx,
+                );
+                continue;
+            }
 
             if name == TOOL_SEARCH_NAME {
                 let query = arguments
@@ -377,7 +779,7 @@ pub async fn run_agent_loop(
             }
 
             let decision = {
-                let guard = policy.lock().expect("policy mutex poisoned");
+                let guard = policy.lock().unwrap_or_else(|e| e.into_inner());
                 guard.evaluate_with_hint(
                     &cwd,
                     name,
@@ -473,38 +875,517 @@ pub async fn run_agent_loop(
                 }
             };
 
-            let Some(result) = outcome else {
-                emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
+            let Some(mut result) = outcome else {
+                emit_cancelled_tool_results(&tool_calls[idx - 1..], &mut history, &tx);
                 let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                 return;
             };
 
-            let _ = tx.send(AgentUiEvent::ToolFinished {
-                id: call_id.clone(),
-                name: name.clone(),
-                summary: result.summary.clone(),
-                output: result.output.clone(),
-                diff: result.diff.clone(),
-                is_error: result.is_error,
-            });
-
-            let mut tool_msg = Message::tool_result(call_id.clone(), result.output, result.is_error);
-            if let Some(img) = result.image {
-                tool_msg.content.push(ContentBlock::Image {
-                    media_type: img.media_type,
-                    data_base64: img.data_base64,
-                    label: Some(img.label),
-                });
+            // Attach expected JSON schema keys when an MCP tool call fails so smaller models self-correct.
+            if result.is_error && name.starts_with("mcp__") {
+                let hint = format_tool_schema_hint(&registry, name);
+                if !hint.is_empty() {
+                    result.output.push_str(&format!("\nExpected args{hint}"));
+                }
             }
-            history.push(tool_msg.clone());
-            let _ = tx.send(AgentUiEvent::MessageProduced(tool_msg));
+
+            if !config.is_subagent && !config.hooks.post_tool_use.is_empty() {
+                let hook_cfg = config.hooks.clone();
+                let cwd_h = cwd.clone();
+                let name_h = name.clone();
+                let target_h = summarize_tool_target(name, arguments);
+                let is_err = result.is_error;
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::hooks::run_post_tool_hooks(&hook_cfg, &cwd_h, &name_h, &target_h, is_err)
+                })
+                .await;
+            }
+            if !path_rules.is_empty()
+                && matches!(name.as_str(), "read_file" | "edit_file" | "write_file")
+                && let Some(p) = arguments.get("path").and_then(Value::as_str)
+            {
+                let mut extra = Vec::new();
+                for rule in crate::rules::matching_rules(&path_rules, p) {
+                    if injected_rules.insert(rule.source.clone()) {
+                        extra.push(format!(
+                            "<rule source=\"{}\">\n{}\n</rule>",
+                            rule.source, rule.body
+                        ));
+                    }
+                }
+                if !extra.is_empty() {
+                    result.output.push_str(&format!("\n\n{}", extra.join("\n")));
+                }
+            }
+
+            emit_tool_result(
+                call_id,
+                name,
+                result,
+                &cwd,
+                config.trace.as_ref(),
+                &mut history,
+                &tx,
+            );
         }
     }
 
+    run_stop_hook(&config, &cwd).await;
     let _ = tx.send(AgentUiEvent::Failed(format!(
         "Agent reached the step limit ({} steps).",
         config.max_steps
     )));
+}
+
+fn infer_context_window(model: &str) -> u64 {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("gpt-4.1") || lower.contains("gemini-2") || lower.contains("gemini-3") {
+        1_000_000
+    } else if lower.contains("claude") || lower.contains("sonnet") || lower.contains("opus") {
+        200_000
+    } else if lower.contains("8b") || lower.contains("7b") || lower.contains("mini") {
+        32_000
+    } else if lower.contains("30b") || lower.contains("32b") || lower.contains("qwen") {
+        128_000
+    } else {
+        DEFAULT_CONTEXT_WINDOW
+    }
+}
+
+async fn run_pre_compact_hook(config: &AgentConfig, cwd: &PathBuf) {
+    if !config.is_subagent && !config.hooks.pre_compact.is_empty() {
+        let cmds = config.hooks.pre_compact.clone();
+        let cwd_h = cwd.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::hooks::run_event_hooks(&cmds, "pre_compact", &cwd_h)
+        })
+        .await;
+    }
+}
+
+async fn run_stop_hook(config: &AgentConfig, cwd: &PathBuf) {
+    if !config.is_subagent && !config.hooks.stop.is_empty() {
+        let cmds = config.hooks.stop.clone();
+        let cwd_h = cwd.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::hooks::run_event_hooks(&cmds, "stop", &cwd_h)
+        })
+        .await;
+    }
+}
+
+fn emit_tool_result(
+    call_id: &str,
+    name: &str,
+    result: ToolExecutionOutput,
+    cwd: &PathBuf,
+    trace: Option<&crate::trace::TraceWriter>,
+    history: &mut Vec<Message>,
+    tx: &mpsc::UnboundedSender<AgentUiEvent>,
+) {
+    let (final_output, _spilled) = crate::sandbox::spill_or_truncate_output(
+        cwd,
+        call_id,
+        &result.output,
+        crate::sandbox::DEFAULT_SPILL_THRESHOLD_BYTES,
+    );
+    if let Some(tw) = trace {
+        tw.record(crate::trace::TraceSpan {
+            timestamp_ms: 0,
+            session_id: String::new(),
+            kind: "tool".into(),
+            name: name.to_string(),
+            duration_ms: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 0,
+            is_error: result.is_error,
+            detail: result.summary.clone(),
+        });
+    }
+    let _ = tx.send(AgentUiEvent::ToolFinished {
+        id: call_id.to_string(),
+        name: name.to_string(),
+        summary: result.summary.clone(),
+        output: final_output.clone(),
+        diff: result.diff.clone(),
+        is_error: result.is_error,
+    });
+
+    let mut tool_msg = Message::tool_result(call_id.to_string(), final_output, result.is_error);
+    if let Some(img) = result.image {
+        tool_msg.content.push(ContentBlock::Image {
+            media_type: img.media_type,
+            data_base64: img.data_base64,
+            label: Some(img.label),
+        });
+    }
+    history.push(tool_msg.clone());
+    let _ = tx.send(AgentUiEvent::MessageProduced(tool_msg));
+}
+
+fn create_temp_worktree(cwd: &PathBuf, call_id: &str) -> Option<PathBuf> {
+    let safe_id: String = call_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let wt_dir = cwd.join(".g-code").join("worktrees").join(safe_id);
+    if let Some(parent) = wt_dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["worktree", "add", "--detach"])
+        .arg(&wt_dir)
+        .status()
+        .ok()?;
+    if status.success() {
+        Some(wt_dir)
+    } else {
+        None
+    }
+}
+
+fn cleanup_temp_worktree(cwd: &PathBuf, wt_dir: &PathBuf) -> String {
+    let diff_stat = std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt_dir)
+        .args(["status", "--short"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["worktree", "remove", "--force"])
+        .arg(wt_dir)
+        .status();
+    if diff_stat.is_empty() {
+        "clean worktree removed".into()
+    } else {
+        format!("worktree removed; changed files:\n{diff_stat}")
+    }
+}
+
+fn is_parallel_read_only_subagent(args: &Value) -> bool {
+    matches!(
+        args.get("role")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        None | Some("" | "explore" | "review" | "plan")
+    )
+}
+
+fn is_parallel_safe_read_tool(name: &str, args: &Value) -> bool {
+    matches!(
+        name,
+        "read_file" | "list_files" | "grep" | "lsp" | "web_search" | "load_skill"
+    ) || (name == "service"
+        && matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("logs" | "list")
+        ))
+}
+
+fn tool_call_signature(name: &str, args: &Value) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in name.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= b':' as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    let canon = canonical_json_string(args);
+    for b in canon.as_bytes() {
+        if !b.is_ascii_whitespace() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+fn canonical_json_string(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{k}:{}", canonical_json_string(&map[k])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(canonical_json_string).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+struct LoopDetector {
+    recent: std::collections::VecDeque<u64>,
+}
+
+impl LoopDetector {
+    fn new() -> Self {
+        Self {
+            recent: std::collections::VecDeque::with_capacity(10),
+        }
+    }
+
+    fn record(&mut self, sig: u64) {
+        if self.recent.len() >= 10 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(sig);
+    }
+
+    fn record_and_check(&mut self, sig: u64) -> bool {
+        self.record(sig);
+        let len = self.recent.len();
+        // 3 identical consecutive calls (A, A, A).
+        if len >= 3
+            && self.recent[len - 1] == self.recent[len - 2]
+            && self.recent[len - 2] == self.recent[len - 3]
+        {
+            return true;
+        }
+        // 2-step cycle repeated 3 times (A, B, A, B, A, B).
+        if len >= 6
+            && self.recent[len - 1] == self.recent[len - 3]
+            && self.recent[len - 3] == self.recent[len - 5]
+            && self.recent[len - 2] == self.recent[len - 4]
+            && self.recent[len - 4] == self.recent[len - 6]
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn format_tool_schema_hint(registry: &ToolRegistry, name: &str) -> String {
+    let Some(def) = registry.tool_definition(name) else {
+        return String::new();
+    };
+    let req: Vec<&str> = def
+        .parameters
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let props: Vec<&str> = def
+        .parameters
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if req.is_empty() && props.is_empty() {
+        String::new()
+    } else if req.is_empty() {
+        format!(" (properties: {})", props.join(", "))
+    } else {
+        format!(
+            " (required: [{}]; properties: [{}])",
+            req.join(", "),
+            props.join(", ")
+        )
+    }
+}
+
+fn is_transient_provider_error(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::HttpStatus { status, .. } => {
+            matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+        }
+        ProviderError::Transport(_) => true,
+        _ => false,
+    }
+}
+
+async fn stream_chat_with_retry(
+    provider: &dyn LlmProvider,
+    req: &CompletionRequest,
+    tx: &mpsc::UnboundedSender<AgentUiEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<Result<crate::provider::ProviderStream, ProviderError>> {
+    const BACKOFF_MS: [u64; 3] = [600, 1500, 3000];
+    let mut attempt = 0usize;
+    loop {
+        let res = tokio::select! {
+            res = provider.stream_chat(req.clone()) => res,
+            _ = wait_for_cancel(cancel_rx) => return None,
+        };
+        match res {
+            Ok(s) => return Some(Ok(s)),
+            Err(err) if is_transient_provider_error(&err) && attempt < BACKOFF_MS.len() => {
+                let delay_ms = BACKOFF_MS[attempt];
+                attempt += 1;
+                let _ = tx.send(AgentUiEvent::StatusNotice(format!(
+                    "Transient provider error — retrying in {}ms ({attempt}/{})…",
+                    delay_ms,
+                    BACKOFF_MS.len()
+                )));
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                    _ = wait_for_cancel(cancel_rx) => return None,
+                }
+            }
+            Err(err) => return Some(Err(err)),
+        }
+    }
+}
+
+fn run_subagent<'a>(
+    call_id: &'a str,
+    role: &'a str,
+    label: String,
+    provider: Arc<dyn LlmProvider>,
+    cwd: PathBuf,
+    parent_cfg: &'a AgentConfig,
+    parent_policy: Arc<Mutex<PolicyEngine>>,
+    services: Arc<ServiceManager>,
+    prompt: &'a str,
+    max_steps: usize,
+    parent_tx: &'a mpsc::UnboundedSender<AgentUiEvent>,
+    cancel_rx: watch::Receiver<bool>,
+) -> crate::provider::BoxFuture<'a, ToolExecutionOutput> {
+    Box::pin(async move {
+    let norm_role = match role.trim().to_ascii_lowercase().as_str() {
+        "review" => "review",
+        "plan" => "plan",
+        "general" => "general",
+        _ => "explore",
+    };
+    let role_prompt = match norm_role {
+        "review" => "You are a concise read-only code review subagent. Audit observed code for bugs, edge cases, regressions, and security issues. Return prioritized findings with file paths and line numbers.",
+        "plan" => "You are a concise read-only planning subagent. Inspect the codebase and return a crisp, ordered implementation plan with exact file paths and verification steps.",
+        "general" => "You are a focused subagent worker. Complete the delegated subtask cleanly and return a concise summary of changes and verification results.",
+        _ => "You are a concise read-only research subagent. Use read_file, list_files, grep, web_search, and web_fetch to gather observed facts and return a tight summary with exact file paths and line numbers.",
+    };
+    let mut sub_cfg = AgentConfig::new(
+        parent_cfg.model.clone(),
+        format!("{role_prompt}\n\nWorkspace: {}", cwd.display()),
+    );
+    sub_cfg.max_steps = max_steps;
+    sub_cfg.global_skills_dir = parent_cfg.global_skills_dir.clone();
+    sub_cfg.http_pool = parent_cfg.http_pool.clone();
+    sub_cfg.web_search = parent_cfg.web_search.clone();
+    sub_cfg.mcp_manager = if norm_role == "general" {
+        parent_cfg.mcp_manager.clone()
+    } else {
+        None
+    };
+    sub_cfg.is_subagent = true;
+
+    let sub_policy = if norm_role == "general" {
+        parent_policy
+    } else {
+        let mut p = PolicyEngine::new(crate::policy::PermissionMode::Ask);
+        p.read_only_sandbox = true;
+        Arc::new(Mutex::new(p))
+    };
+
+    let mut snap = SubagentSnapshot {
+        id: call_id.to_string(),
+        role: norm_role.to_string(),
+        label: label.clone(),
+        step: 0,
+        max_steps,
+        running: true,
+        is_error: false,
+        last_tool: String::new(),
+        summary: "starting...".into(),
+    };
+    let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap.clone()));
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let sub_history = vec![Message::user(prompt)];
+    let mut loop_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        Box::pin(run_agent_loop(
+        provider,
+        cwd,
+        sub_cfg,
+        sub_history,
+        sub_policy,
+        services,
+        sub_tx,
+        cancel_rx,
+    ));
+
+    let mut final_text = String::new();
+    let mut error_msg: Option<String> = None;
+    let mut loop_done = false;
+    while !loop_done {
+        tokio::select! {
+            _ = &mut loop_fut => {
+                loop_done = true;
+            }
+            ev = sub_rx.recv() => {
+                let Some(ev) = ev else { break; };
+                match ev {
+                    AgentUiEvent::TextDelta(d) => final_text.push_str(&d),
+                    AgentUiEvent::ToolStarted { name, target, .. } => {
+                        snap.step = (snap.step + 1).min(max_steps);
+                        snap.last_tool = if target.is_empty() { name } else { format!("{name} {target}") };
+                        snap.summary = format!("running {}", snap.last_tool);
+                        let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap.clone()));
+                    }
+                    AgentUiEvent::ApprovalNeeded(req) => {
+                        // Forward approval requests from `general` subagents to the user.
+                        let _ = parent_tx.send(AgentUiEvent::ApprovalNeeded(req));
+                    }
+                    AgentUiEvent::Failed(e) => error_msg = Some(e),
+                    AgentUiEvent::Cancelled { .. } => error_msg = Some("Subagent cancelled.".into()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    while let Ok(ev) = sub_rx.try_recv() {
+        match ev {
+            AgentUiEvent::TextDelta(d) => final_text.push_str(&d),
+            AgentUiEvent::Failed(e) => error_msg = Some(e),
+            AgentUiEvent::Cancelled { .. } => error_msg = Some("Subagent cancelled.".into()),
+            _ => {}
+        }
+    }
+
+    snap.running = false;
+    if let Some(err) = error_msg {
+        snap.is_error = true;
+        snap.summary = err.chars().take(120).collect();
+        let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap));
+        ToolExecutionOutput::err(
+            format!("task [{norm_role}] {label}"),
+            format!("Subagent stopped: {err}\n{final_text}"),
+        )
+    } else if final_text.trim().is_empty() {
+        snap.summary = "done (empty summary)".into();
+        let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap));
+        ToolExecutionOutput::ok(
+            format!("task [{norm_role}] {label}"),
+            "Subagent finished with no summary text.",
+            None,
+        )
+    } else {
+        let trimmed = final_text.trim();
+        snap.summary = trimmed.lines().next().unwrap_or("").chars().take(120).collect();
+        let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap));
+        ToolExecutionOutput::ok(format!("task [{norm_role}] {label}"), trimmed, None)
+    }
+    })
 }
 
 fn is_context_overflow_error(err: &ProviderError) -> bool {
@@ -1063,5 +1944,24 @@ mod tests {
         assert!(out.is_error);
         assert!(out.output.contains("not connected"));
         let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn loop_detector_catches_repeated_and_cyclic_calls() {
+        let mut det = LoopDetector::new();
+        let a = tool_call_signature("mcp__browse__execute", &json!({ "command": "x" }));
+        let b = tool_call_signature("mcp__browse__status", &json!({}));
+
+        assert!(!det.record_and_check(a));
+        assert!(!det.record_and_check(a));
+        assert!(det.record_and_check(a)); // 3rd identical call triggers!
+
+        let mut cyc = LoopDetector::new();
+        assert!(!cyc.record_and_check(a));
+        assert!(!cyc.record_and_check(b));
+        assert!(!cyc.record_and_check(a));
+        assert!(!cyc.record_and_check(b));
+        assert!(!cyc.record_and_check(a));
+        assert!(cyc.record_and_check(b)); // A-B-A-B-A-B cycle triggers!
     }
 }

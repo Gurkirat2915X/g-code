@@ -6,6 +6,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::{PermissionRules, RuleAction};
+use crate::patch::patch_target_paths;
 use crate::tools::{extract_path_arg, preview_tool_diff, resolve_workspace_path};
 
 /// User-selectable permission tier controlling which agent tools run automatically.
@@ -78,6 +80,9 @@ pub enum PolicyDecision {
 pub struct PolicyEngine {
     pub mode: PermissionMode,
     session_allowed: HashSet<String>,
+    rules: PermissionRules,
+    /// When `true`, forces read-only sandboxing (used by `task` subagent).
+    pub read_only_sandbox: bool,
 }
 
 impl PolicyEngine {
@@ -85,7 +90,13 @@ impl PolicyEngine {
         Self {
             mode,
             session_allowed: HashSet::new(),
+            rules: PermissionRules::new(),
+            read_only_sandbox: false,
         }
+    }
+
+    pub fn set_rules(&mut self, rules: PermissionRules) {
+        self.rules = rules;
     }
 
     pub fn set_mode(&mut self, mode: PermissionMode) {
@@ -117,11 +128,52 @@ impl PolicyEngine {
         args: &Value,
         read_only_hint: Option<bool>,
     ) -> PolicyDecision {
-        if self.mode == PermissionMode::Yolo {
+        if matches!(
+            tool_name,
+            "tool_search" | "load_skill" | "web_search" | "todowrite" | "todoread" | "memory"
+        ) {
             return PolicyDecision::Allow;
         }
 
-        if matches!(tool_name, "tool_search" | "load_skill" | "web_search") {
+        if self.read_only_sandbox {
+            let safe_read = matches!(
+                tool_name,
+                "read_file" | "list_files" | "grep" | "lsp" | "web_fetch"
+            ) || (tool_name == "service"
+                && matches!(
+                    args.get("action").and_then(Value::as_str),
+                    Some("logs" | "list")
+                ));
+            if safe_read {
+                return PolicyDecision::Allow;
+            }
+            return PolicyDecision::Deny(format!(
+                "Read-only subagent cannot execute `{tool_name}`."
+            ));
+        }
+
+        // OpenCode-style granular `[permissions.<namespace>]` rules from config.toml.
+        if let Some(decision) = evaluate_permission_rules(&self.rules, cwd, tool_name, args) {
+            match decision {
+                RuleAction::Allow => return PolicyDecision::Allow,
+                RuleAction::Deny => {
+                    return PolicyDecision::Deny(format!(
+                        "Blocked by `[permissions]` rule in config.toml for `{tool_name}`."
+                    ));
+                }
+                RuleAction::Ask => {
+                    let label = summarize_rule_target(tool_name, args);
+                    return PolicyDecision::AskUser(ApprovalPreview {
+                        tool_name: tool_name.to_string(),
+                        summary: format!("Rule requires approval: {tool_name} ({label})"),
+                        detail: preview_tool_diff(cwd, tool_name, args),
+                        session_key: format!("rule:{tool_name}:{label}"),
+                    });
+                }
+            }
+        }
+
+        if self.mode == PermissionMode::Yolo {
             return PolicyDecision::Allow;
         }
 
@@ -133,18 +185,23 @@ impl PolicyEngine {
             return PolicyDecision::Allow;
         }
 
-        let is_read_only = matches!(tool_name, "read_file" | "list_files" | "grep")
+        let is_read_only = matches!(tool_name, "read_file" | "list_files" | "grep" | "lsp")
             || (tool_name == "service"
                 && matches!(
                     args.get("action").and_then(Value::as_str),
                     Some("logs" | "list")
                 ));
-        let is_workspace_write = matches!(tool_name, "write_file" | "edit_file");
+        let is_workspace_write = matches!(tool_name, "write_file" | "edit_file" | "apply_patch");
 
         let path_info = if tool_name == "service" {
             args.get("cwd")
                 .and_then(Value::as_str)
                 .map(|p| resolve_workspace_path(cwd, p))
+        } else if tool_name == "apply_patch" {
+            patch_target_paths(args)
+                .into_iter()
+                .map(|p| resolve_workspace_path(cwd, &p))
+                .find(|rp| !rp.inside_workspace)
         } else {
             extract_path_arg(args).map(|p| resolve_workspace_path(cwd, p))
         };
@@ -500,6 +557,141 @@ mod tests {
 
         let _ = fs::remove_dir_all(&cwd);
     }
+
+    #[test]
+    fn granular_permission_rules_and_read_only_sandbox_work() {
+        let cwd = temp_dir("rules");
+        let mut engine = PolicyEngine::new(PermissionMode::Auto);
+        let mut rules = PermissionRules::new();
+        let mut edit_rules = std::collections::BTreeMap::new();
+        edit_rules.insert("*".into(), RuleAction::Allow);
+        edit_rules.insert(".env*".into(), RuleAction::Ask);
+        edit_rules.insert("*.lock".into(), RuleAction::Deny);
+        rules.insert("edit".into(), edit_rules);
+        engine.set_rules(rules);
+
+        assert_eq!(
+            engine.evaluate(&cwd, "write_file", &json!({"path": "src/main.rs", "content": ""})),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate(&cwd, "write_file", &json!({"path": ".env.local", "content": ""})),
+            PolicyDecision::AskUser(_)
+        ));
+        assert!(matches!(
+            engine.evaluate(&cwd, "write_file", &json!({"path": "Cargo.lock", "content": ""})),
+            PolicyDecision::Deny(_)
+        ));
+
+        engine.read_only_sandbox = true;
+        assert_eq!(
+            engine.evaluate(&cwd, "read_file", &json!({"path": "Cargo.toml"})),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate(&cwd, "run_command", &json!({"command": "echo hi"})),
+            PolicyDecision::Deny(_)
+        ));
+
+        let _ = fs::remove_dir_all(&cwd);
+    }
+}
+
+fn summarize_rule_target(tool_name: &str, args: &Value) -> String {
+    match tool_name {
+        "run_command" => args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "web_fetch" => args
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "apply_patch" => patch_target_paths(args).join(", "),
+        _ => extract_path_arg(args).unwrap_or("").to_string(),
+    }
+}
+
+fn evaluate_permission_rules(
+    rules: &PermissionRules,
+    cwd: &Path,
+    tool_name: &str,
+    args: &Value,
+) -> Option<RuleAction> {
+    if rules.is_empty() {
+        return None;
+    }
+    let namespace = match tool_name {
+        "write_file" | "edit_file" | "apply_patch" => "edit",
+        "read_file" | "list_files" | "grep" => "read",
+        other => other,
+    };
+    let table = rules.get(namespace).or_else(|| rules.get(tool_name))?;
+    let targets: Vec<String> = if tool_name == "apply_patch" {
+        patch_target_paths(args)
+            .into_iter()
+            .map(|p| resolve_workspace_path(cwd, &p).display)
+            .collect()
+    } else if matches!(
+        tool_name,
+        "read_file" | "list_files" | "grep" | "write_file" | "edit_file"
+    ) {
+        extract_path_arg(args)
+            .map(|p| vec![resolve_workspace_path(cwd, p).display])
+            .unwrap_or_else(|| vec![".".into()])
+    } else {
+        vec![summarize_rule_target(tool_name, args)]
+    };
+
+    let mut matched: Option<RuleAction> = None;
+    for target in targets {
+        let norm = target.replace('\\', "/");
+        for (pattern, action) in table {
+            if glob_match_rule(pattern, &norm) {
+                matched = Some(*action);
+            }
+        }
+    }
+    matched
+}
+
+pub(crate) fn glob_match_rule(pattern: &str, value: &str) -> bool {
+    let pat = pattern.replace('\\', "/").to_ascii_lowercase();
+    let val = value.to_ascii_lowercase();
+    if pat == "*" || pat == "**" {
+        return true;
+    }
+    // Simple recursive wildcard matcher supporting `*` and `?`.
+    fn inner(p: &[u8], v: &[u8]) -> bool {
+        let (mut pi, mut vi) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_vi = 0usize;
+        while vi < v.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == v[vi]) {
+                pi += 1;
+                vi += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                while pi < p.len() && p[pi] == b'*' {
+                    pi += 1;
+                }
+                star_pi = Some(pi);
+                star_vi = vi;
+            } else if let Some(sp) = star_pi {
+                star_vi += 1;
+                vi = star_vi;
+                pi = sp;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+    inner(pat.as_bytes(), val.as_bytes())
 }
 
 /// Classifies a shell command into a safe session-grant prefix (`cmd:...`) or an exact risky key.

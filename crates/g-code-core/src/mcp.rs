@@ -15,7 +15,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{RwLock, mpsc};
 
 use crate::config::{
     AppConfig, McpServerConfig, McpTrustStore, expand_env_vars, load_workspace_mcp_servers,
@@ -130,7 +130,7 @@ pub fn browser_mcp_presets() -> Vec<McpPreset> {
             install_hint: browse_install,
             server_config: McpServerConfig {
                 command: Some("browse".into()),
-                args: vec!["mcp".into()],
+                args: vec!["mcp".into(), "--tools".into(), "plain".into()],
                 ..McpServerConfig::default()
             },
         },
@@ -197,11 +197,31 @@ struct ManagedServer {
     client: Option<Arc<RunningService<RoleClient, ()>>>,
 }
 
+#[derive(Default)]
+struct McpState {
+    servers: BTreeMap<String, ManagedServer>,
+    tool_index: HashMap<String, (String, String, bool)>, // qualified -> (server, raw, read_only)
+}
+
+impl McpState {
+    fn rebuild_tool_index(&mut self) {
+        self.tool_index.clear();
+        for (server_name, srv) in &self.servers {
+            for t in &srv.tools {
+                let auto_read = srv.config.auto_allow || t.read_only_hint;
+                self.tool_index.insert(
+                    t.qualified_name.clone(),
+                    (server_name.clone(), t.raw_name.clone(), auto_read),
+                );
+            }
+        }
+    }
+}
+
 /// Manages active `rmcp` client connections and dispatches `mcp__<server>__<tool>` calls.
 #[derive(Default)]
 pub struct McpManager {
-    servers: RwLock<BTreeMap<String, ManagedServer>>,
-    tool_index: RwLock<HashMap<String, (String, String, bool)>>, // qualified -> (server, raw, read_only)
+    state: RwLock<McpState>,
 }
 
 impl std::fmt::Debug for McpManager {
@@ -240,8 +260,9 @@ impl McpManager {
 
         let mut to_connect: Vec<(String, McpServerSource, McpServerConfig)> = Vec::new();
         {
-            let mut guard = self.servers.write().await;
-            guard.clear();
+            let mut guard = self.state.write().await;
+            guard.servers.clear();
+            guard.tool_index.clear();
             for (name, source, cfg) in combined {
                 let status = if !cfg.enabled {
                     McpServerStatus::Disabled
@@ -254,7 +275,7 @@ impl McpManager {
                     to_connect.push((name.clone(), source, cfg.clone()));
                     McpServerStatus::Connecting
                 };
-                guard.insert(
+                guard.servers.insert(
                     name,
                     ManagedServer {
                         source,
@@ -286,8 +307,8 @@ impl McpManager {
 
         let mut to_connect = Vec::new();
         {
-            let mut guard = self.servers.write().await;
-            for (name, srv) in guard.iter_mut() {
+            let mut guard = self.state.write().await;
+            for (name, srv) in guard.servers.iter_mut() {
                 if srv.status == McpServerStatus::NeedsTrust && srv.config.enabled {
                     srv.status = McpServerStatus::Connecting;
                     to_connect.push((name.clone(), srv.source, srv.config.clone()));
@@ -308,8 +329,8 @@ impl McpManager {
         trust: &McpTrustStore,
     ) -> Option<McpServerStatus> {
         let spec = {
-            let mut guard = self.servers.write().await;
-            let srv = guard.get_mut(name)?;
+            let mut guard = self.state.write().await;
+            let srv = guard.servers.get_mut(name)?;
             if !srv.config.enabled {
                 srv.status = McpServerStatus::Disabled;
                 return Some(srv.status.clone());
@@ -329,8 +350,8 @@ impl McpManager {
             (name.to_string(), srv.source, srv.config.clone())
         };
         self.connect_batch(cwd, dotenv, vec![spec]).await;
-        let guard = self.servers.read().await;
-        guard.get(name).map(|s| s.status.clone())
+        let guard = self.state.read().await;
+        guard.servers.get(name).map(|s| s.status.clone())
     }
 
     async fn connect_batch(
@@ -340,7 +361,7 @@ impl McpManager {
         specs: Vec<(String, McpServerSource, McpServerConfig)>,
     ) {
         if specs.is_empty() {
-            self.rebuild_tool_index().await;
+            self.state.write().await.rebuild_tool_index();
             return;
         }
         let mut handles = Vec::with_capacity(specs.len());
@@ -353,12 +374,15 @@ impl McpManager {
             }));
         }
 
+        let mut outcomes = Vec::with_capacity(handles.len());
         for handle in handles {
-            let Ok((name, outcome)) = handle.await else {
-                continue;
-            };
-            let mut guard = self.servers.write().await;
-            if let Some(srv) = guard.get_mut(&name) {
+            if let Ok(item) = handle.await {
+                outcomes.push(item);
+            }
+        }
+        let mut guard = self.state.write().await;
+        for (name, outcome) in outcomes {
+            if let Some(srv) = guard.servers.get_mut(&name) {
                 match outcome {
                     Ok((client, tools)) => {
                         srv.status = McpServerStatus::Connected {
@@ -375,28 +399,14 @@ impl McpManager {
                 }
             }
         }
-        self.rebuild_tool_index().await;
-    }
-
-    async fn rebuild_tool_index(&self) {
-        let servers = self.servers.read().await;
-        let mut index = self.tool_index.write().await;
-        index.clear();
-        for (server_name, srv) in servers.iter() {
-            for t in &srv.tools {
-                let auto_read = srv.config.auto_allow || t.read_only_hint;
-                index.insert(
-                    t.qualified_name.clone(),
-                    (server_name.clone(), t.raw_name.clone(), auto_read),
-                );
-            }
-        }
+        guard.rebuild_tool_index();
     }
 
     /// Returns snapshots for `/mcp` UI and CLI diagnostics.
     pub async fn snapshots(&self) -> Vec<McpServerSnapshot> {
-        let guard = self.servers.read().await;
+        let guard = self.state.read().await;
         guard
+            .servers
             .iter()
             .map(|(name, srv)| McpServerSnapshot {
                 name: name.clone(),
@@ -411,9 +421,9 @@ impl McpManager {
 
     /// Returns deferred tool registrations for `ToolRegistry` / `tool_search`.
     pub async fn deferred_tools(&self) -> Vec<DeferredTool> {
-        let guard = self.servers.read().await;
+        let guard = self.state.read().await;
         let mut out = Vec::new();
-        for (server_name, srv) in guard.iter() {
+        for (server_name, srv) in guard.servers.iter() {
             for t in &srv.tools {
                 let mut keywords = vec![server_name.clone(), t.raw_name.clone()];
                 for word in t.raw_name.split(['_', '-', '.']) {
@@ -442,22 +452,22 @@ impl McpManager {
 
     /// Returns `true` if `qualified_name` is handled by an active MCP connection.
     pub async fn owns_tool(&self, qualified_name: &str) -> bool {
-        self.tool_index.read().await.contains_key(qualified_name)
+        self.state.read().await.tool_index.contains_key(qualified_name)
     }
 
     /// Executes an MCP tool call and maps `rmcp::model::CallToolResult` into `ToolExecutionOutput`.
     pub async fn call_tool(&self, qualified_name: &str, args: Value) -> ToolExecutionOutput {
-        let target = self.tool_index.read().await.get(qualified_name).cloned();
-        let Some((server_name, raw_name, _)) = target else {
-            return ToolExecutionOutput::err(
-                qualified_name,
-                format!("MCP tool `{qualified_name}` is not connected."),
-            );
-        };
-
-        let client = {
-            let guard = self.servers.read().await;
-            guard.get(&server_name).and_then(|s| s.client.clone())
+        // Single lock lookup for both tool metadata and active client handle.
+        let (server_name, raw_name, client) = {
+            let guard = self.state.read().await;
+            let Some((srv_name, raw, _)) = guard.tool_index.get(qualified_name) else {
+                return ToolExecutionOutput::err(
+                    qualified_name,
+                    format!("MCP tool `{qualified_name}` is not connected."),
+                );
+            };
+            let cli = guard.servers.get(srv_name).and_then(|s| s.client.clone());
+            (srv_name.clone(), raw.clone(), cli)
         };
         let Some(client) = client else {
             return ToolExecutionOutput::err(
@@ -547,9 +557,9 @@ impl McpManager {
     /// Gracefully shuts down all connected child/HTTP MCP sessions.
     pub async fn shutdown_all(&self) {
         let clients: Vec<Arc<RunningService<RoleClient, ()>>> = {
-            let mut guard = self.servers.write().await;
+            let mut guard = self.state.write().await;
             let mut out = Vec::new();
-            for srv in guard.values_mut() {
+            for srv in guard.servers.values_mut() {
                 if let Some(c) = srv.client.take() {
                     out.push(c);
                 }
@@ -557,6 +567,7 @@ impl McpManager {
                     srv.status = McpServerStatus::Disconnected;
                 }
             }
+            guard.tool_index.clear();
             out
         };
         for client in clients {
@@ -564,7 +575,6 @@ impl McpManager {
                 let _ = owned.cancel().await;
             }
         }
-        self.tool_index.write().await.clear();
     }
 }
 
@@ -610,17 +620,12 @@ async fn connect_one_server(
             .spawn()
             .map_err(|e| format!("spawn `{expanded_cmd}` failed: {e}"))?;
 
-        let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (stderr_tx, mut stderr_rx) = mpsc::channel::<String>(16);
         if let Some(stderr) = stderr_opt {
-            let tail_ref = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let mut g = tail_ref.lock().await;
-                    if g.len() >= 12 {
-                        g.remove(0);
-                    }
-                    g.push(line);
+                    let _ = stderr_tx.try_send(line);
                 }
             });
         }
@@ -628,7 +633,14 @@ async fn connect_one_server(
         let service = match tokio::time::timeout(MCP_CONNECT_TIMEOUT, ().serve(transport)).await {
             Ok(Ok(s)) => Arc::new(s),
             Ok(Err(e)) => {
-                let tail = stderr_tail.lock().await.join(" | ");
+                let mut tail_lines = Vec::new();
+                while let Ok(line) = stderr_rx.try_recv() {
+                    if tail_lines.len() >= 12 {
+                        tail_lines.remove(0);
+                    }
+                    tail_lines.push(line);
+                }
+                let tail = tail_lines.join(" | ");
                 return Err(if tail.is_empty() {
                     format!("handshake failed: {e}")
                 } else {
@@ -796,7 +808,7 @@ mod tests {
         assert_eq!(presets[0].server_config.command.as_deref(), Some("npx"));
         assert_eq!(presets[1].id, "browse");
         assert_eq!(presets[1].server_config.command.as_deref(), Some("browse"));
-        assert_eq!(presets[1].server_config.args, vec!["mcp"]);
+        assert_eq!(presets[1].server_config.args, vec!["mcp", "--tools", "plain"]);
         assert_eq!(presets[2].id, "chrome-devtools");
     }
 }

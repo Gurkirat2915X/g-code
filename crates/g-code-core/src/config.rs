@@ -489,6 +489,18 @@ impl Default for SoundSettings {
     }
 }
 
+/// Action returned by a granular `[permissions.<tool>]` rule in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// OpenCode-style granular per-tool permission rules (`tool -> pattern -> allow|ask|deny`).
+pub type PermissionRules = BTreeMap<String, BTreeMap<String, RuleAction>>;
+
 /// Top-level configuration loaded from `config.toml` with built-in provider defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -499,6 +511,9 @@ pub struct AppConfig {
     pub mcp: McpConfig,
     pub web_search: WebSearchSettings,
     pub sound: SoundSettings,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub permissions: PermissionRules,
+    pub hooks: crate::hooks::HookConfig,
 }
 
 impl Default for AppConfig {
@@ -561,6 +576,8 @@ impl Default for AppConfig {
             mcp: McpConfig::default(),
             web_search: WebSearchSettings::default(),
             sound: SoundSettings::default(),
+            permissions: BTreeMap::new(),
+            hooks: crate::hooks::HookConfig::default(),
         }
     }
 }
@@ -641,6 +658,8 @@ impl AppConfig {
             web_search: WebSearchSettings,
             #[serde(default)]
             sound: SoundSettings,
+            #[serde(default)]
+            permissions: PermissionRules,
         }
 
         let parsed: PartialConfig = toml::from_str(input)?;
@@ -658,6 +677,7 @@ impl AppConfig {
         config.mcp = parsed.mcp;
         config.web_search = parsed.web_search;
         config.sound = parsed.sound;
+        config.permissions = parsed.permissions;
 
         Ok(config)
     }
@@ -953,6 +973,30 @@ complete_file = "C:/sounds/done.wav"
         assert_eq!(
             cfg.sound.complete_file.as_deref(),
             Some("C:/sounds/done.wav")
+        );
+    }
+
+    #[test]
+    fn permission_rules_roundtrip_in_toml_config() {
+        let cfg = AppConfig::from_toml_str(
+            r#"
+[permissions.edit]
+"*" = "allow"
+".env*" = "ask"
+"**/*.lock" = "deny"
+
+[permissions.run_command]
+"git status*" = "allow"
+"git push*" = "ask"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.permissions["edit"]["*"], RuleAction::Allow);
+        assert_eq!(cfg.permissions["edit"][".env*"], RuleAction::Ask);
+        assert_eq!(cfg.permissions["edit"]["**/*.lock"], RuleAction::Deny);
+        assert_eq!(
+            cfg.permissions["run_command"]["git status*"],
+            RuleAction::Allow
         );
     }
 }

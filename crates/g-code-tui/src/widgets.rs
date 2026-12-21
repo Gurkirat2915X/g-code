@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Centralized color and typography tokens shared across all TUI views.
+/// Centralized 24-bit color and typography tokens shared across all TUI views.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub accent: Color,
@@ -19,38 +19,48 @@ pub struct Theme {
     pub text: Color,
     pub text_dim: Color,
     pub muted: Color,
+    pub surface: Color,
+    pub diff_add_bg: Color,
+    pub diff_del_bg: Color,
     pub badge_fg: Color,
 }
 
 impl Default for Theme {
+    /// Tokyo Night Storm-inspired high-contrast palette.
     fn default() -> Self {
         Self {
-            accent: Color::Cyan,
-            accent_soft: Color::LightCyan,
-            success: Color::Green,
-            warning: Color::Yellow,
-            error: Color::Red,
-            text: Color::White,
-            text_dim: Color::Gray,
-            muted: Color::DarkGray,
-            badge_fg: Color::Black,
+            accent: Color::Rgb(122, 162, 247),      // #7aa2f7 cornflower blue
+            accent_soft: Color::Rgb(125, 207, 255), // #7dcfff sky cyan
+            success: Color::Rgb(158, 206, 106),     // #9ece6a sage green
+            warning: Color::Rgb(224, 175, 104),     // #e0af68 warm amber
+            error: Color::Rgb(247, 118, 142),       // #f7768e coral rose
+            text: Color::Rgb(192, 202, 245),        // #c0caf5 periwinkle white
+            text_dim: Color::Rgb(154, 165, 206),    // #9aa5ce soft slate
+            muted: Color::Rgb(86, 95, 137),         // #565f89 comment gray
+            surface: Color::Rgb(31, 35, 53),        // #1f2335 elevated surface
+            diff_add_bg: Color::Rgb(28, 45, 38),    // #1c2d26 subtle green tint
+            diff_del_bg: Color::Rgb(51, 30, 38),    // #331e26 subtle rose tint
+            badge_fg: Color::Rgb(22, 22, 30),       // #16161e deep obsidian
         }
     }
 }
 
 impl Theme {
-    /// Stealth magenta/charcoal palette used when Secret Mode (`--secret` / `/secret`) is active.
+    /// Stealth Plum / Catppuccin Mocha palette used when Secret Mode (`--secret` / `/secret`) is active.
     pub fn secret() -> Self {
         Self {
-            accent: Color::Magenta,
-            accent_soft: Color::LightMagenta,
-            success: Color::LightCyan,
-            warning: Color::LightYellow,
-            error: Color::Red,
-            text: Color::White,
-            text_dim: Color::Gray,
-            muted: Color::DarkGray,
-            badge_fg: Color::Black,
+            accent: Color::Rgb(203, 166, 247),      // #cba6f7 mauve
+            accent_soft: Color::Rgb(245, 194, 231), // #f5c2e7 soft pink
+            success: Color::Rgb(148, 226, 213),     // #94e2d5 teal
+            warning: Color::Rgb(249, 226, 175),     // #f9e2af peach gold
+            error: Color::Rgb(243, 139, 168),       // #f38ba8 rose red
+            text: Color::Rgb(205, 214, 244),        // #cdd6f4 soft text
+            text_dim: Color::Rgb(166, 173, 200),    // #a6adc8 subtext
+            muted: Color::Rgb(108, 112, 134),       // #6c7086 overlay
+            surface: Color::Rgb(36, 27, 47),        // #241b2f plum surface
+            diff_add_bg: Color::Rgb(26, 45, 43),    // #1a2d2b teal tint
+            diff_del_bg: Color::Rgb(52, 29, 41),    // #341d29 rose tint
+            badge_fg: Color::Rgb(24, 24, 37),       // #181825 crust
         }
     }
 
@@ -81,6 +91,13 @@ impl Theme {
         Style::default()
             .fg(self.badge_fg)
             .bg(self.warning)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn pill_error(&self) -> Style {
+        Style::default()
+            .fg(self.badge_fg)
+            .bg(self.error)
             .add_modifier(Modifier::BOLD)
     }
 

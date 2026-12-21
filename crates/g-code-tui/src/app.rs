@@ -13,11 +13,11 @@ use g_code_core::storage::unix_now_secs;
 use g_code_core::{
     AgentUiEvent, AppConfig, AppPaths, ApprovalDecision, ApprovalPreview, AuthStore, ContentBlock,
     EncodedImage, McpManager, McpTrustStore, Message, PermissionMode, PolicyEngine, ProviderEvent,
-    ProviderProfile, Role, ServiceManager, SessionStore, SkillCatalog, SoundEvent, StopReason,
-    StreamAccumulator, TokenUsage, build_agent_system_prompt_with_extras, encode_image_file,
-    estimate_history_tokens, load_global_instructions, load_last_release_notes,
-    play_sound_for_event, play_sound_force, summarize_tool_target, take_pending_release_notes,
-    unquote_dragged_path,
+    ProviderProfile, Role, ServiceManager, SessionStore, SkillCatalog, SnapshotStore, SoundEvent,
+    StopReason, StreamAccumulator, SubagentSnapshot, TodoItem, TokenUsage,
+    build_agent_system_prompt_with_extras, encode_image_file, estimate_history_tokens,
+    format_todo_list, load_global_instructions, load_last_release_notes, play_sound_for_event,
+    play_sound_force, summarize_tool_target, take_pending_release_notes, unquote_dragged_path,
 };
 
 use crate::help::{HelpModalState, ScreenContext};
@@ -28,6 +28,7 @@ use crate::services_ui::ServicesModalState;
 use crate::sessions::SessionPickerState;
 use crate::setup::{SetupMode, SetupWizardState};
 use crate::skills_ui::SkillsModalState;
+use crate::subagents_ui::SubagentsModalState;
 use crate::widgets::TextInput;
 
 /// Number of recent transcript entries rendered initially when resuming long sessions.
@@ -60,6 +61,11 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/whatsnew", "Show What's New release notes for this version"),
     ("/secret", "Toggle Secret Mode (stealth theme, no saving)"),
     ("/sound", "Toggle notification sounds (/sound [on|off|test|status])"),
+    ("/undo", "Undo last turn and restore files from shadow git snapshot"),
+    ("/redo", "Redo an undone turn and restore snapshot"),
+    ("/todos", "Show the agent's tracked session todo list"),
+    ("/agents", "Inspect running & recent child subagents"),
+    ("/review", "Run an independent read-only critic review on git diff"),
     ("/thinking", "Expand or minimize thinking blocks (Ctrl+T)"),
     ("/clear", "Clear current chat (Ctrl+L)"),
     (
@@ -302,6 +308,14 @@ impl UsageTokenCache {
     }
 }
 
+/// Saved turn + shadow-git tree checkpoint for `/undo` and `/redo`.
+#[derive(Debug, Clone)]
+pub struct UndoCheckpoint {
+    pub tree_sha: Option<String>,
+    pub history: Vec<Message>,
+    pub entries: Vec<ChatEntry>,
+}
+
 /// UI and conversation state backed by optional JSONL session persistence.
 #[derive(Debug)]
 pub struct AppState {
@@ -350,6 +364,12 @@ pub struct AppState {
     pub mcp_modal: McpModalState,
     pub pending_images: Vec<EncodedImage>,
     pub release_notes: ReleaseNotesModalState,
+    pub snapshots: SnapshotStore,
+    pub undo_stack: Vec<UndoCheckpoint>,
+    pub redo_stack: Vec<UndoCheckpoint>,
+    pub todos: Vec<TodoItem>,
+    pub subagents: Vec<SubagentSnapshot>,
+    pub subagents_modal: SubagentsModalState,
     pub hitboxes: UiHitboxes,
     pub(crate) render_cache: Vec<Option<CachedEntryRender>>,
     pub(crate) usage_cache: UsageTokenCache,
@@ -422,6 +442,10 @@ impl AppState {
             skills.format_system_prompt_xml().as_deref(),
         );
 
+        let mut initial_policy = PolicyEngine::new(opts.permission_mode);
+        initial_policy.set_rules(config.permissions.clone());
+        let snapshots = SnapshotStore::new(paths.data_dir.join("snapshots"));
+
         Self {
             config,
             dotenv,
@@ -452,7 +476,7 @@ impl AppState {
             last_stop: None,
             usage_open: false,
             permission_mode: opts.permission_mode,
-            policy: Arc::new(Mutex::new(PolicyEngine::new(opts.permission_mode))),
+            policy: Arc::new(Mutex::new(initial_policy)),
             pending_approval: None,
             command_selected_idx: 0,
             status_notice,
@@ -468,6 +492,12 @@ impl AppState {
             mcp_modal: McpModalState::default(),
             pending_images: Vec::new(),
             release_notes,
+            snapshots,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            todos: Vec::new(),
+            subagents: Vec::new(),
+            subagents_modal: SubagentsModalState::default(),
             hitboxes: UiHitboxes::default(),
             render_cache: Vec::new(),
             usage_cache: UsageTokenCache::default(),
@@ -771,6 +801,21 @@ impl AppState {
                         }),
                     }
                 }
+                self.todos = loaded.todos;
+                self.undo_stack = loaded
+                    .checkpoints
+                    .into_iter()
+                    .map(|(tree_sha, history_len, entries_len)| UndoCheckpoint {
+                        tree_sha,
+                        history: self.history.iter().take(history_len).cloned().collect(),
+                        entries: restored_entries
+                            .iter()
+                            .take(entries_len)
+                            .cloned()
+                            .collect(),
+                    })
+                    .collect();
+                self.redo_stack.clear();
                 if restored_entries.len() > HISTORY_PAGE_SIZE {
                     let keep_start = restored_entries.len() - HISTORY_PAGE_SIZE;
                     self.entries = restored_entries.split_off(keep_start);
@@ -1022,6 +1067,9 @@ impl AppState {
         self.entries.clear();
         self.hidden_older_entries.clear();
         self.pending_images.clear();
+        self.todos.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.persisted_turn_count = 0;
         self.render_cache.clear();
         self.usage_cache.invalidate_entries();
@@ -1190,6 +1238,28 @@ impl AppState {
             for (rect, cmd) in &self.hitboxes.footer_actions {
                 if rect.contains(pos) && *cmd == "/help" {
                     self.help.toggle(ScreenContext::SetupWizard);
+                    return Some(ClickAction::Redraw);
+                }
+            }
+            return None;
+        }
+
+        if self.subagents_modal.open {
+            if self
+                .subagents_modal
+                .close_rect
+                .is_some_and(|r| r.contains(pos))
+                || self
+                    .subagents_modal
+                    .modal_rect
+                    .is_some_and(|m| !m.contains(pos))
+            {
+                self.subagents_modal.close();
+                return Some(ClickAction::Redraw);
+            }
+            for (rect, idx) in &self.subagents_modal.row_rects {
+                if rect.contains(pos) {
+                    self.subagents_modal.selected_idx = *idx;
                     return Some(ClickAction::Redraw);
                 }
             }
@@ -1749,6 +1819,24 @@ impl AppState {
             }
         }
 
+        if !cfg!(test) && !self.secret_mode {
+            let tree_sha = self.snapshots.capture(Path::new(&self.current_cwd));
+            if self.undo_stack.len() >= 20 {
+                self.undo_stack.remove(0);
+            }
+            let history_len = self.history.len();
+            let entries_len = self.entries.len();
+            if let (Some(store), Some(id)) = (&self.session_store, &self.active_session_id) {
+                let _ = store.append_checkpoint(id, tree_sha.clone(), history_len, entries_len);
+            }
+            self.undo_stack.push(UndoCheckpoint {
+                tree_sha,
+                history: self.history.clone(),
+                entries: self.entries.clone(),
+            });
+            self.redo_stack.clear();
+        }
+
         self.history.push(wire_msg);
         self.entries.push(ChatEntry {
             role: ChatRole::User,
@@ -1893,6 +1981,24 @@ impl AppState {
                     card.diff = diff;
                 }
                 play_sound_for_event(&self.config.sound, SoundEvent::Tool);
+            }
+            AgentUiEvent::SubagentUpdated(snap) => {
+                if let Some(existing) = self.subagents.iter_mut().find(|s| s.id == snap.id) {
+                    *existing = snap;
+                } else {
+                    self.subagents.push(snap);
+                    if self.subagents.len() > 40 {
+                        self.subagents.remove(0);
+                    }
+                }
+            }
+            AgentUiEvent::TodosUpdated(list) => {
+                if !self.secret_mode
+                    && let (Some(store), Some(id)) = (&self.session_store, &self.active_session_id)
+                {
+                    let _ = store.append_todos(id, &list);
+                }
+                self.todos = list;
             }
             AgentUiEvent::MessageProduced(msg) => {
                 let is_tool = msg.role == Role::Tool;
@@ -2129,6 +2235,29 @@ impl AppState {
             "/thinking" => self.toggle_thinking(),
             "/secret" => self.toggle_secret_mode(),
             "/sound" => self.handle_sound_command(arg),
+            "/undo" => self.handle_undo_command(),
+            "/redo" => self.handle_redo_command(),
+            "/todos" => {
+                let text = format_todo_list(&self.todos);
+                self.push_system(text);
+            }
+            "/agents" | "/subagents" => self.subagents_modal.open_modal(),
+            "/review" => {
+                let focus = if arg.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Focus especially on: {arg}.")
+                };
+                let display = if arg.is_empty() {
+                    "/review".to_string()
+                } else {
+                    format!("/review {arg}")
+                };
+                let prompt = format!(
+                    "Use the `task` tool with role `review` to perform an independent read-only code review of the current `git diff` (and untracked changes if relevant). Report prioritized bugs, edge cases, regressions, or security risks with exact file paths and line numbers.{focus}"
+                );
+                return self.submit_user_prompt(display, prompt);
+            }
             "/normal" => {
                 if self.secret_mode {
                     self.toggle_secret_mode();
@@ -2186,6 +2315,64 @@ impl AppState {
             }
         }
         None
+    }
+
+    fn handle_undo_command(&mut self) {
+        let Some(prev) = self.undo_stack.pop() else {
+            self.push_system("Nothing to undo.");
+            return;
+        };
+        let current_tree = if !cfg!(test) && !self.secret_mode {
+            self.snapshots.capture(Path::new(&self.current_cwd))
+        } else {
+            None
+        };
+        self.redo_stack.push(UndoCheckpoint {
+            tree_sha: current_tree,
+            history: self.history.clone(),
+            entries: self.entries.clone(),
+        });
+        let mut msg = "Undid last turn.".to_string();
+        if let Some(sha) = prev.tree_sha.as_deref() {
+            match self.snapshots.restore_tree(Path::new(&self.current_cwd), sha) {
+                Ok(()) => msg.push_str(" Workspace files restored from snapshot."),
+                Err(err) => msg.push_str(&format!(" (snapshot restore warning: {err})")),
+            }
+        }
+        self.history = prev.history;
+        self.entries = prev.entries;
+        self.render_cache.clear();
+        self.usage_cache.invalidate_entries();
+        self.push_system(msg);
+    }
+
+    fn handle_redo_command(&mut self) {
+        let Some(next) = self.redo_stack.pop() else {
+            self.push_system("Nothing to redo.");
+            return;
+        };
+        let current_tree = if !cfg!(test) && !self.secret_mode {
+            self.snapshots.capture(Path::new(&self.current_cwd))
+        } else {
+            None
+        };
+        self.undo_stack.push(UndoCheckpoint {
+            tree_sha: current_tree,
+            history: self.history.clone(),
+            entries: self.entries.clone(),
+        });
+        let mut msg = "Redid turn.".to_string();
+        if let Some(sha) = next.tree_sha.as_deref() {
+            match self.snapshots.restore_tree(Path::new(&self.current_cwd), sha) {
+                Ok(()) => msg.push_str(" Workspace files restored."),
+                Err(err) => msg.push_str(&format!(" (snapshot restore warning: {err})")),
+            }
+        }
+        self.history = next.history;
+        self.entries = next.entries;
+        self.render_cache.clear();
+        self.usage_cache.invalidate_entries();
+        self.push_system(msg);
     }
 
     fn handle_sound_command(&mut self, arg: &str) {

@@ -145,6 +145,10 @@ pub fn build_agent_system_prompt_with_extras(
     env_lines.push("</environment>".to_string());
     sections.push(env_lines.join("\n"));
 
+    if let Some(repo_map) = crate::repomap::build_repo_map(cwd, crate::repomap::MAX_REPO_MAP_BYTES) {
+        sections.push(format!("<repo_map>\n{repo_map}\n</repo_map>"));
+    }
+
     if let Some(global_md) = global_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(format!(
             "<global_instructions>\n{global_md}\n</global_instructions>"
@@ -154,6 +158,12 @@ pub fn build_agent_system_prompt_with_extras(
     if let Some((source, project_md)) = load_workspace_instructions(cwd) {
         sections.push(format!(
             "<workspace_instructions source=\"{source}\">\n{project_md}\n</workspace_instructions>"
+        ));
+    }
+
+    if let Some(memory_md) = crate::memory::load_project_memory(cwd) {
+        sections.push(format!(
+            "<project_memory>\n{memory_md}\n</project_memory>"
         ));
     }
 

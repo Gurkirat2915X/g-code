@@ -83,6 +83,14 @@ impl ToolRegistry {
             .map(|&idx| self.deferred[idx].read_only_hint)
     }
 
+    /// Looks up the JSON tool definition for `name` (core or deferred).
+    pub fn tool_definition(&self, name: &str) -> Option<&ToolDefinition> {
+        self.core_tools
+            .iter()
+            .find(|t| t.name == name)
+            .or_else(|| self.deferred_by_name.get(name).map(|&idx| &self.deferred[idx].definition))
+    }
+
     /// Returns the source label (e.g. `"mcp:github"`) for a deferred tool if known.
     pub fn source_label(&self, name: &str) -> Option<&str> {
         self.deferred_by_name
@@ -208,7 +216,21 @@ impl ToolRegistry {
             } else {
                 "already active"
             };
-            lines.push(format!("- `{name}` [{source}] ({status}): {desc}"));
+            let req_hint = self.deferred[idx]
+                .definition
+                .parameters
+                .get("required")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    let keys: Vec<&str> = arr.iter().filter_map(|k| k.as_str()).collect();
+                    if keys.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [required: {}]", keys.join(", "))
+                    }
+                })
+                .unwrap_or_default();
+            lines.push(format!("- `{name}` [{source}] ({status}){req_hint}: {desc}"));
         }
 
         (lines.join("\n"), newly_activated)

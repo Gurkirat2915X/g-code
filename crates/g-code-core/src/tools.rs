@@ -92,7 +92,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "path": { "type": "string", "description": "File path relative to workspace root or absolute." },
                     "start_line": { "type": "integer", "minimum": 1, "description": "1-based start line (default 1)." },
-                    "end_line": { "type": "integer", "minimum": 1, "description": "1-based inclusive end line (default start + 199)." }
+                    "end_line": { "type": "integer", "minimum": 1, "description": "1-based inclusive end line (default start + 199)." },
+                    "hashlines": { "type": "boolean", "description": "Prefix lines with short content-hash anchors (`12:a3|...`) for stale-safe `hashline_edits` in `edit_file` (default false)." }
                 },
                 "required": ["path"]
             }),
@@ -162,6 +163,21 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                                 "replace_all": { "type": "boolean" }
                             },
                             "required": ["target", "replacement"]
+                        }
+                    },
+                    "hashline_edits": {
+                        "type": "array",
+                        "description": "Optional stale-safe anchored edits using `LINE:HASH` tags from `read_file(..., hashlines: true)`.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "start_line": { "type": "integer", "minimum": 1 },
+                                "start_hash": { "type": "string" },
+                                "end_line": { "type": "integer", "minimum": 1 },
+                                "end_hash": { "type": "string" },
+                                "replacement": { "type": "string" }
+                            },
+                            "required": ["start_line", "start_hash", "replacement"]
                         }
                     }
                 },
@@ -243,6 +259,43 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
     ];
     defs.extend(crate::web::web_tool_definitions());
+    defs.push(crate::patch::apply_patch_definition());
+    defs.extend(crate::todo::todo_tool_definitions());
+    defs.push(crate::lsp::lsp_tool_definition());
+    defs.push(crate::memory::memory_tool_definition());
+    defs.push(ToolDefinition {
+        name: "task".into(),
+        description: "Delegate a focused subtask to an isolated subagent so exploration or review does not bloat the main context window. Roles: `explore` (default, read-only), `review` (read-only audit), `plan` (read-only design), `general` (isolated worker following parent permissions).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "Clear goal and expected summary format for the subagent."
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["explore", "review", "plan", "general"],
+                    "description": "Subagent specialization (default: explore)."
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Short 2-4 word display label shown in the /agents inspector."
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12,
+                    "description": "Maximum subagent steps (default 8, max 12)."
+                },
+                "worktree": {
+                    "type": "boolean",
+                    "description": "If true with role `general`, run in an isolated detached git worktree and report changed files on completion."
+                }
+            },
+            "required": ["prompt"]
+        }),
+    });
     defs
 }
 
@@ -344,6 +397,23 @@ pub fn summarize_tool_target(name: &str, args: &Value) -> String {
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default()
+            .to_string(),
+        "lsp" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("symbols");
+            let path = extract_path_arg(args).unwrap_or_default();
+            if path.is_empty() {
+                action.to_string()
+            } else {
+                format!("{action} {path}")
+            }
+        }
+        "memory" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("read")
             .to_string(),
         _ => extract_path_arg(args).unwrap_or_default().to_string(),
     }
@@ -478,8 +548,11 @@ pub async fn execute_tool_with_runtime(
         "read_file" => exec_read_file(&cwd_owned, &args_owned),
         "list_files" => exec_list_files(&cwd_owned, &args_owned),
         "grep" => exec_grep(&cwd_owned, &args_owned),
+        "lsp" => crate::lsp::exec_lsp(&cwd_owned, &args_owned),
+        "memory" => crate::memory::exec_memory(&cwd_owned, &args_owned),
         "write_file" => exec_write_file(&cwd_owned, &args_owned),
         "edit_file" => exec_edit_file(&cwd_owned, &args_owned),
+        "apply_patch" => crate::patch::exec_apply_patch(&cwd_owned, &args_owned),
         "load_skill" => exec_load_skill(&cwd_owned, skills_dir_owned.as_deref(), &args_owned),
         other => ToolExecutionOutput::err(
             format!("unknown tool `{other}`"),
@@ -583,7 +656,19 @@ fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
     let end = requested_end
         .min(total_lines)
         .min(start + MAX_READ_LINES - 1);
-    let mut out = format!("{} (lines {start}-{end} of {total_lines})\n", rp.display,);
+    let use_hashlines = args
+        .get("hashlines")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut out = if use_hashlines {
+        format!(
+            "{} (lines {start}-{end} of {total_lines}) #hashline:{}\n",
+            rp.display,
+            crate::hashline::file_tag(&text)
+        )
+    } else {
+        format!("{} (lines {start}-{end} of {total_lines})\n", rp.display)
+    };
     let mut bytes_used = out.len();
     let mut last_line_shown = start.saturating_sub(1);
     let mut hit_byte_limit = false;
@@ -594,7 +679,15 @@ fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         .skip(start - 1)
         .take(end - start + 1)
     {
-        let row = format!("{:>4} | {line}\n", idx + 1);
+        let row = if use_hashlines {
+            format!(
+                "{}:{}|{line}\n",
+                idx + 1,
+                crate::hashline::line_hash(line)
+            )
+        } else {
+            format!("{:>4} | {line}\n", idx + 1)
+        };
         if bytes_used + row.len() > MAX_READ_BYTES {
             if last_line_shown < start {
                 // Guarantee forward progress when a single line exceeds MAX_READ_BYTES.
@@ -989,10 +1082,11 @@ fn exec_write_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
     let diff = build_unified_diff(&rp.display, &old, content);
     let verb = if existed { "updated" } else { "created" };
     let line_count = content.lines().count();
+    let diag = crate::diagnostics::run_quick_diagnostics(cwd, &rp.resolved).unwrap_or_default();
     ToolExecutionOutput::ok(
         format!("write_file {} ({verb}, {line_count} lines)", rp.display),
         format!(
-            "Wrote {} ({} bytes, {line_count} lines).",
+            "Wrote {} ({} bytes, {line_count} lines).{diag}",
             rp.display,
             content.len()
         ),
@@ -1020,11 +1114,6 @@ fn exec_edit_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
             ),
         );
     }
-    let specs = match parse_edit_specs(args) {
-        Ok(specs) => specs,
-        Err(err) => return ToolExecutionOutput::err("edit_file", err),
-    };
-
     let old = match fs::read_to_string(&rp.resolved) {
         Ok(s) => s,
         Err(err) => {
@@ -1035,10 +1124,57 @@ fn exec_edit_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         }
     };
 
-    let updated = match apply_edits_preserving_crlf(&old, &specs) {
-        Ok(next) => next,
-        Err(err) => {
-            return ToolExecutionOutput::err(format!("edit_file {}", rp.display), err);
+    let (updated, edit_count) = if let Some(raw_hl) = args.get("hashline_edits").and_then(Value::as_array) {
+        let mut hl_edits = Vec::with_capacity(raw_hl.len());
+        for item in raw_hl {
+            let Some(start_line) = item.get("start_line").and_then(Value::as_u64) else {
+                return ToolExecutionOutput::err(
+                    format!("edit_file {}", rp.display),
+                    "Each `hashline_edits` entry requires integer `start_line`.",
+                );
+            };
+            let end_line = item
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .unwrap_or(start_line);
+            let Some(start_hash) = item.get("start_hash").and_then(Value::as_str) else {
+                return ToolExecutionOutput::err(
+                    format!("edit_file {}", rp.display),
+                    "Each `hashline_edits` entry requires string `start_hash`.",
+                );
+            };
+            let end_hash = item
+                .get("end_hash")
+                .and_then(Value::as_str)
+                .unwrap_or(start_hash);
+            let replacement = item
+                .get("replacement")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            hl_edits.push(crate::hashline::HashlineEdit {
+                start_line: start_line as usize,
+                start_hash: start_hash.to_string(),
+                end_line: end_line as usize,
+                end_hash: end_hash.to_string(),
+                replacement: replacement.to_string(),
+            });
+        }
+        let count = hl_edits.len();
+        match crate::hashline::apply_hashline_edits(&old, &hl_edits) {
+            Ok(next) => (next, count),
+            Err(err) => return ToolExecutionOutput::err(format!("edit_file {}", rp.display), err),
+        }
+    } else {
+        let specs = match parse_edit_specs(args) {
+            Ok(specs) => specs,
+            Err(err) => return ToolExecutionOutput::err("edit_file", err),
+        };
+        let count = specs.len();
+        match apply_edits_preserving_crlf(&old, &specs) {
+            Ok(next) => (next, count),
+            Err(err) => {
+                return ToolExecutionOutput::err(format!("edit_file {}", rp.display), err);
+            }
         }
     };
 
@@ -1050,14 +1186,15 @@ fn exec_edit_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
     }
 
     let diff = build_unified_diff(&rp.display, &old, &updated);
-    let count_note = if specs.len() > 1 {
-        format!(" ({} edits)", specs.len())
+    let count_note = if edit_count > 1 {
+        format!(" ({edit_count} edits)")
     } else {
         String::new()
     };
+    let diag = crate::diagnostics::run_quick_diagnostics(cwd, &rp.resolved).unwrap_or_default();
     ToolExecutionOutput::ok(
         format!("edit_file {}{count_note}", rp.display),
-        format!("Applied edit{count_note} to {}.\n\n{diff}", rp.display),
+        format!("Applied edit{count_note} to {}.\n\n{diff}{diag}", rp.display),
         Some(diff),
     )
 }
@@ -1610,7 +1747,11 @@ fn format_start_outcome(
     }
 }
 
-/// Applies single or multi-hunk replacements safely across CRLF or LF files, preserving original line endings.
+/// Applies single or multi-hunk replacements safely across CRLF or LF files with tiered fallback matching:
+/// 1. Exact match (CRLF-normalized)
+/// 2. Line-trimmed / indentation-tolerant match (re-applies original base indentation)
+/// 3. Unique high-similarity sliding-window match (>= 90%)
+/// On failure, includes the closest matching lines from the file to aid immediate recovery.
 fn apply_edits_preserving_crlf(raw_old: &str, specs: &[EditSpec]) -> Result<String, String> {
     let uses_crlf = raw_old.contains("\r\n");
     let old_lf = if uses_crlf {
@@ -1626,22 +1767,52 @@ fn apply_edits_preserving_crlf(raw_old: &str, specs: &[EditSpec]) -> Result<Stri
         if target_lf.is_empty() {
             return Err(format!("Edit #{idx}: `target` must not be empty."));
         }
-        let matches: Vec<(usize, usize)> = old_lf
+        let exact_matches: Vec<(usize, usize)> = old_lf
             .match_indices(&target_lf)
             .map(|(start, _)| (start, start + target_lf.len()))
             .collect();
-        if matches.is_empty() {
-            return Err(format!("Target text was not found in file (edit #{idx})."));
+        if !exact_matches.is_empty() {
+            if exact_matches.len() > 1 && !spec.replace_all {
+                return Err(format!(
+                    "Target text matched {} times (edit #{idx}); provide more surrounding context or pass replace_all: true.",
+                    exact_matches.len()
+                ));
+            }
+            for (start, end) in exact_matches {
+                spans.push((start, end, replacement_lf.clone()));
+            }
+            continue;
         }
-        if matches.len() > 1 && !spec.replace_all {
+
+        // Tier 2: Line-trimmed / indentation-tolerant match.
+        let trimmed_matches = find_line_trimmed_matches(&old_lf, &target_lf);
+        if trimmed_matches.len() == 1 || (trimmed_matches.len() > 1 && spec.replace_all) {
+            for (start, end, matched_indent) in trimmed_matches {
+                let reindented = reindent_replacement(&replacement_lf, &target_lf, &matched_indent);
+                spans.push((start, end, reindented));
+            }
+            continue;
+        }
+        if trimmed_matches.len() > 1 {
             return Err(format!(
-                "Target text matched {} times (edit #{idx}); provide more surrounding context or pass replace_all: true.",
-                matches.len()
+                "Target text matched {} times ignoring whitespace (edit #{idx}); provide more surrounding context or pass replace_all: true.",
+                trimmed_matches.len()
             ));
         }
-        for (start, end) in matches {
-            spans.push((start, end, replacement_lf.clone()));
+
+        // Tier 3: Unique high-similarity sliding-window match (>= 90%).
+        if !spec.replace_all
+            && let Some((start, end, score)) = find_unique_fuzzy_match(&old_lf, &target_lf, 0.90)
+        {
+            let _ = score;
+            spans.push((start, end, replacement_lf));
+            continue;
         }
+
+        let hint = closest_lines_diagnostic(&old_lf, &target_lf);
+        return Err(format!(
+            "Target text was not found in file (edit #{idx}).{hint}"
+        ));
     }
 
     spans.sort_by_key(|(start, end, _)| (*start, *end));
@@ -1665,6 +1836,182 @@ fn apply_edits_preserving_crlf(raw_old: &str, specs: &[EditSpec]) -> Result<Stri
     } else {
         Ok(out_lf)
     }
+}
+
+/// Splits `text` into `(byte_start, byte_end_without_nl, line_slice)` entries.
+fn line_spans(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for part in text.split('\n') {
+        out.push((offset, offset + part.len(), part));
+        offset += part.len() + 1;
+    }
+    out
+}
+
+fn leading_ws(line: &str) -> &str {
+    let end = line
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace())
+        .map(|(i, _)| i)
+        .unwrap_or(line.len());
+    &line[..end]
+}
+
+fn find_line_trimmed_matches(old_lf: &str, target_lf: &str) -> Vec<(usize, usize, String)> {
+    let old_lines = line_spans(old_lf);
+    let target_trimmed: Vec<&str> = target_lf.split('\n').map(str::trim).collect();
+    // Avoid trivial single empty-line fuzzy matches.
+    if target_trimmed.is_empty() || target_trimmed.iter().all(|l| l.is_empty()) {
+        return Vec::new();
+    }
+    let k = target_trimmed.len();
+    if k > old_lines.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut i = 0usize;
+    while i + k <= old_lines.len() {
+        let mut ok = true;
+        for j in 0..k {
+            if old_lines[i + j].2.trim() != target_trimmed[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let start = old_lines[i].0;
+            let end = old_lines[i + k - 1].1;
+            let base_indent = old_lines[i..i + k]
+                .iter()
+                .find(|(_, _, l)| !l.trim().is_empty())
+                .map(|(_, _, l)| leading_ws(l).to_string())
+                .unwrap_or_default();
+            matches.push((start, end, base_indent));
+            i += k;
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
+fn reindent_replacement(replacement_lf: &str, target_lf: &str, matched_indent: &str) -> String {
+    let target_indent = target_lf
+        .split('\n')
+        .find(|l| !l.trim().is_empty())
+        .map(leading_ws)
+        .unwrap_or("");
+    if target_indent == matched_indent {
+        return replacement_lf.to_string();
+    }
+    replacement_lf
+        .split('\n')
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else if let Some(rest) = line.strip_prefix(target_indent) {
+                format!("{matched_indent}{rest}")
+            } else {
+                format!("{matched_indent}{}", line.trim_start())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn bigram_dice_similarity(a: &str, b: &str) -> f64 {
+    let a_norm: String = a.split_whitespace().collect::<Vec<_>>().join(" ");
+    let b_norm: String = b.split_whitespace().collect::<Vec<_>>().join(" ");
+    if a_norm == b_norm {
+        return 1.0;
+    }
+    let a_chars: Vec<char> = a_norm.chars().collect();
+    let b_chars: Vec<char> = b_norm.chars().collect();
+    if a_chars.len() < 2 || b_chars.len() < 2 {
+        return 0.0;
+    }
+    let mut a_counts = std::collections::HashMap::with_capacity(a_chars.len());
+    for pair in a_chars.windows(2) {
+        *a_counts.entry((pair[0], pair[1])).or_insert(0usize) += 1;
+    }
+    let mut overlap = 0usize;
+    for pair in b_chars.windows(2) {
+        if let Some(c) = a_counts.get_mut(&(pair[0], pair[1]))
+            && *c > 0
+        {
+            *c -= 1;
+            overlap += 1;
+        }
+    }
+    let total = (a_chars.len() - 1) + (b_chars.len() - 1);
+    (2.0 * overlap as f64) / total as f64
+}
+
+fn find_unique_fuzzy_match(
+    old_lf: &str,
+    target_lf: &str,
+    threshold: f64,
+) -> Option<(usize, usize, f64)> {
+    let old_lines = line_spans(old_lf);
+    let target_lines: Vec<&str> = target_lf.split('\n').collect();
+    let k = target_lines.len();
+    if k == 0 || k > old_lines.len() || target_lf.trim().len() < 12 {
+        return None;
+    }
+    let mut best: Option<(usize, usize, f64)> = None;
+    let mut second_score = 0.0f64;
+    for i in 0..=old_lines.len() - k {
+        let start = old_lines[i].0;
+        let end = old_lines[i + k - 1].1;
+        let score = bigram_dice_similarity(&old_lf[start..end], target_lf);
+        if score > best.map(|b| b.2).unwrap_or(0.0) {
+            second_score = best.map(|b| b.2).unwrap_or(0.0);
+            best = Some((start, end, score));
+        } else if score > second_score {
+            second_score = score;
+        }
+    }
+    let (s, e, top) = best?;
+    if top >= threshold && (top - second_score) >= 0.03 {
+        Some((s, e, top))
+    } else {
+        None
+    }
+}
+
+fn closest_lines_diagnostic(old_lf: &str, target_lf: &str) -> String {
+    let old_lines = line_spans(old_lf);
+    if old_lines.is_empty() {
+        return " File is empty.".into();
+    }
+    let k = target_lf.split('\n').count().max(1).min(old_lines.len());
+    let mut best_i = 0usize;
+    let mut best_score = -1.0f64;
+    for i in 0..=old_lines.len() - k {
+        let start = old_lines[i].0;
+        let end = old_lines[i + k - 1].1;
+        let score = bigram_dice_similarity(&old_lf[start..end], target_lf);
+        if score > best_score {
+            best_score = score;
+            best_i = i;
+        }
+    }
+    if best_score < 0.25 {
+        return String::new();
+    }
+    let ctx_start = best_i.saturating_sub(1);
+    let ctx_end = (best_i + k + 1).min(old_lines.len());
+    let mut out = format!(
+        "\nClosest lines in file (L{}-L{}, {:.0}% similar):\n",
+        ctx_start + 1,
+        ctx_end,
+        best_score * 100.0
+    );
+    for idx in ctx_start..ctx_end.min(ctx_start + 12) {
+        out.push_str(&format!("{:>4} | {}\n", idx + 1, old_lines[idx].2));
+    }
+    out.trim_end().to_string()
 }
 
 /// Generates a compact line-oriented unified diff splitting separate hunks cleanly.
@@ -2301,6 +2648,32 @@ mod tests {
         assert!(dir_read.output.contains("list_files"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_file_fuzzy_matches_indentation_and_reports_closest_lines() {
+        let src = "fn demo() {\n    let count = 10;\n    println!(\"{count}\");\n}\n";
+        let reindented = apply_edits_preserving_crlf(
+            src,
+            &[EditSpec {
+                target: "let count = 10;\nprintln!(\"{count}\");".into(),
+                replacement: "let count = 20;\nprintln!(\"{count}\");".into(),
+                replace_all: false,
+            }],
+        )
+        .expect("line-trimmed indentation fallback should match");
+        assert!(reindented.contains("    let count = 20;"));
+
+        let err = apply_edits_preserving_crlf(
+            src,
+            &[EditSpec {
+                target: "let count = 999;\ncompletely_different_call();".into(),
+                replacement: "nope".into(),
+                replace_all: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("Closest lines"), "got: {err}");
     }
 
     #[tokio::test]

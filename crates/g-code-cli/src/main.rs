@@ -40,6 +40,15 @@ enum CliAction {
         target: String,
         prompt: String,
     },
+    Exec {
+        target: Option<String>,
+        prompt: String,
+        json_output: bool,
+        max_steps: Option<usize>,
+        verify_cmd: Option<String>,
+        trace_path: Option<String>,
+        permission_mode: PermissionMode,
+    },
 }
 
 fn parse_args(args: &[String]) -> CliAction {
@@ -66,6 +75,7 @@ fn parse_args(args: &[String]) -> CliAction {
         "install" => return CliAction::Install,
         "uninstall" => return CliAction::Uninstall,
         "setup" => return CliAction::Setup,
+        "exec" => return parse_exec_args(&args[1..]),
         _ => {}
     }
 
@@ -275,6 +285,30 @@ async fn main() {
         CliAction::OneShot { target, prompt } => {
             run_one_shot(&config, &dotenv, &auth, &target, prompt).await;
         }
+        CliAction::Exec {
+            target,
+            prompt,
+            json_output,
+            max_steps,
+            verify_cmd,
+            trace_path,
+            permission_mode,
+        } => {
+            let code = run_exec_mode(
+                &config,
+                &dotenv,
+                &auth,
+                target.as_deref(),
+                prompt,
+                json_output,
+                max_steps,
+                verify_cmd.as_deref(),
+                trace_path.as_deref(),
+                permission_mode,
+            )
+            .await;
+            std::process::exit(code);
+        }
         CliAction::Help
         | CliAction::Version
         | CliAction::InvalidArg(_)
@@ -282,6 +316,238 @@ async fn main() {
         | CliAction::Uninstall
         | CliAction::Update => {}
     }
+}
+
+fn parse_exec_args(args: &[String]) -> CliAction {
+    let mut target: Option<String> = None;
+    let mut json_output = false;
+    let mut max_steps: Option<usize> = None;
+    let mut verify_cmd: Option<String> = None;
+    let mut trace_path: Option<String> = None;
+    let mut permission_mode = PermissionMode::Auto;
+    let mut prompt_parts: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_output = true,
+            "--ask" => permission_mode = PermissionMode::Ask,
+            "--auto" => permission_mode = PermissionMode::Auto,
+            "--yolo" => permission_mode = PermissionMode::Yolo,
+            "--model" | "-m" => {
+                if let Some(val) = args.get(i + 1) {
+                    target = Some(val.clone());
+                    i += 1;
+                }
+            }
+            "--max-steps" => {
+                if let Some(val) = args.get(i + 1) {
+                    max_steps = val.parse::<usize>().ok();
+                    i += 1;
+                }
+            }
+            "--verify" => {
+                if let Some(val) = args.get(i + 1) {
+                    verify_cmd = Some(val.clone());
+                    i += 1;
+                }
+            }
+            "--trace" => {
+                if let Some(val) = args.get(i + 1) {
+                    trace_path = Some(val.clone());
+                    i += 1;
+                }
+            }
+            other => prompt_parts.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let prompt = prompt_parts.join(" ").trim().to_string();
+    if prompt.is_empty() {
+        return CliAction::InvalidArg("exec requires a prompt".to_string());
+    }
+    CliAction::Exec {
+        target,
+        prompt,
+        json_output,
+        max_steps,
+        verify_cmd,
+        trace_path,
+        permission_mode,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_exec_mode(
+    config: &AppConfig,
+    dotenv: &std::collections::BTreeMap<String, String>,
+    auth: &AuthStore,
+    target: Option<&str>,
+    prompt: String,
+    json_output: bool,
+    max_steps: Option<usize>,
+    verify_cmd: Option<&str>,
+    trace_path: Option<&str>,
+    permission_mode: PermissionMode,
+) -> i32 {
+    use std::sync::{Arc, Mutex};
+    use g_code_core::{
+        AgentConfig, AgentUiEvent, ApprovalDecision, PolicyEngine, ServiceManager, TraceWriter,
+        build_agent_system_prompt, run_agent_loop,
+    };
+
+    let (name, profile, model) = match config.resolve_target(target) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Configuration error: {err}");
+            return 1;
+        }
+    };
+    let (api_key, _) = match profile.resolve_api_key_with_sources(name, dotenv, auth) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("{err} (run `g-code setup` to configure)");
+            return 1;
+        }
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let pool = HttpPool::new();
+    let provider: Arc<dyn g_code_core::LlmProvider> =
+        Arc::from(build_provider(name, &pool, profile.clone(), api_key));
+    let mut agent_cfg = AgentConfig::new(model, build_agent_system_prompt(&cwd));
+    agent_cfg.max_steps = max_steps.unwrap_or(config.max_steps);
+    agent_cfg.http_pool = Some(pool);
+    agent_cfg.web_search =
+        g_code_core::WebSearchConfig::resolve_with_settings(&config.web_search, dotenv, auth);
+    agent_cfg.hooks = config.hooks.clone();
+    if let Some(tp) = trace_path {
+        agent_cfg.trace = Some(TraceWriter::new(std::path::PathBuf::from(tp), "exec"));
+    }
+
+    let mut policy_engine = PolicyEngine::new(permission_mode);
+    policy_engine.set_rules(config.permissions.clone());
+    let policy = Arc::new(Mutex::new(policy_engine));
+    let services = Arc::new(ServiceManager::new());
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let history = vec![Message::user(prompt)];
+    let loop_task = tokio::spawn(run_agent_loop(
+        provider,
+        cwd.clone(),
+        agent_cfg,
+        history,
+        policy,
+        services,
+        tx,
+        cancel_rx,
+    ));
+
+    let mut exit_code = 0i32;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentUiEvent::TextDelta(t) => {
+                if json_output {
+                    println!("{{\"type\":\"text_delta\",\"text\":\"{}\"}}", json_escape(&t));
+                } else {
+                    print!("{t}");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            AgentUiEvent::ToolStarted { id, name, target } => {
+                if json_output {
+                    println!(
+                        "{{\"type\":\"tool_start\",\"id\":\"{}\",\"name\":\"{}\",\"target\":\"{}\"}}",
+                        json_escape(&id),
+                        json_escape(&name),
+                        json_escape(&target)
+                    );
+                }
+            }
+            AgentUiEvent::ToolFinished {
+                id,
+                name,
+                summary,
+                is_error,
+                ..
+            } => {
+                if json_output {
+                    println!(
+                        "{{\"type\":\"tool_end\",\"id\":\"{}\",\"name\":\"{}\",\"summary\":\"{}\",\"is_error\":{is_error}}}",
+                        json_escape(&id),
+                        json_escape(&name),
+                        json_escape(&summary)
+                    );
+                }
+            }
+            AgentUiEvent::ApprovalNeeded(req) => {
+                let decision = if permission_mode == PermissionMode::Yolo {
+                    ApprovalDecision::AllowOnce
+                } else {
+                    ApprovalDecision::Deny("Headless exec mode denies unapproved actions (use --yolo if intended).".into())
+                };
+                let _ = req.reply_tx.send(decision);
+            }
+            AgentUiEvent::Failed(err) => {
+                exit_code = 1;
+                if json_output {
+                    println!("{{\"type\":\"error\",\"error\":\"{}\"}}", json_escape(&err));
+                } else {
+                    eprintln!("\nError: {err}");
+                }
+            }
+            AgentUiEvent::Completed { steps, .. } => {
+                if json_output {
+                    println!("{{\"type\":\"done\",\"steps\":{steps}}}");
+                } else {
+                    println!();
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = loop_task.await;
+
+    if exit_code == 0
+        && let Some(cmd) = verify_cmd
+    {
+        let status = if cfg!(windows) {
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+                .current_dir(&cwd)
+                .status()
+        } else {
+            std::process::Command::new("sh")
+                .args(["-c", cmd])
+                .current_dir(&cwd)
+                .status()
+        };
+        match status {
+            Ok(s) if s.success() => {}
+            _ => {
+                eprintln!("Verification command failed: {cmd}");
+                exit_code = 1;
+            }
+        }
+    }
+    exit_code
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 async fn run_one_shot(

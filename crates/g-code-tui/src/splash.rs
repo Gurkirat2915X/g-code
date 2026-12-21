@@ -90,14 +90,14 @@ impl SplashState {
         lines.push(Line::from(Span::styled(
             visible_subtitle,
             Style::default()
-                .fg(Color::Gray)
+                .fg(Color::Rgb(154, 165, 206))
                 .add_modifier(Modifier::BOLD),
         )));
 
         if self.frame >= 20 {
             lines.push(Line::from(Span::styled(
                 self.profile_label.clone(),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(Color::Rgb(86, 95, 137)),
             )));
         } else {
             lines.push(Line::default());
@@ -110,10 +110,12 @@ impl SplashState {
 
 fn render_sweep_row(row: &str, row_idx: usize, sweep_col: usize) -> Line<'static> {
     let mut spans = Vec::new();
-    let base_color = if row_idx < 3 {
-        Color::Cyan
+    let base_color = if row_idx < 2 {
+        Color::Rgb(122, 162, 247) // #7aa2f7 cornflower blue
+    } else if row_idx < 4 {
+        Color::Rgb(125, 207, 255) // #7dcfff sky cyan
     } else {
-        Color::LightCyan
+        Color::Rgb(154, 165, 206) // #9aa5ce soft slate
     };
 
     for (col, ch) in row.chars().enumerate() {
@@ -123,7 +125,7 @@ fn render_sweep_row(row: &str, row_idx: usize, sweep_col: usize) -> Line<'static
             spans.push(Span::styled(
                 ch.to_string(),
                 Style::default()
-                    .fg(Color::White)
+                    .fg(Color::Rgb(224, 232, 255))
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
@@ -149,7 +151,7 @@ fn render_skip_hint(frame: &mut Frame, area: Rect) {
     let hint_area = Rect::new(area.x, area.y + area.height - 2, area.width, 1);
     let hint = Paragraph::new(Line::from(Span::styled(
         "press any key to skip",
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(Color::Rgb(86, 95, 137)),
     )))
     .alignment(Alignment::Center);
     frame.render_widget(hint, hint_area);

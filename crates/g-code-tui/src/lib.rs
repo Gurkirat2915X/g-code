@@ -12,6 +12,7 @@ pub mod sessions;
 pub mod setup;
 pub mod skills_ui;
 pub mod splash;
+pub mod subagents_ui;
 pub mod ui;
 pub mod usage;
 pub mod widgets;
@@ -107,6 +108,61 @@ enum UpdateEvent {
     },
 }
 
+/// Dedicated OS writer thread adapter so blocking Windows ConPTY stdout flushes
+/// never stall the main tokio input/state event loop.
+struct ChannelStdout {
+    buf: Vec<u8>,
+    tx: std::sync::mpsc::SyncSender<RenderMsg>,
+}
+
+enum RenderMsg {
+    Chunk(Vec<u8>),
+    Flush,
+}
+
+impl ChannelStdout {
+    fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RenderMsg>(32);
+        std::thread::Builder::new()
+            .name("g-code-render-out".into())
+            .spawn(move || {
+                let mut out = io::stdout();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        RenderMsg::Chunk(bytes) => {
+                            let _ = out.write_all(&bytes);
+                        }
+                        RenderMsg::Flush => {
+                            let _ = out.flush();
+                        }
+                    }
+                }
+                let _ = out.flush();
+            })
+            .expect("spawn render writer thread");
+        Self {
+            buf: Vec::with_capacity(16 * 1024),
+            tx,
+        }
+    }
+}
+
+impl io::Write for ChannelStdout {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            let _ = self.tx.send(RenderMsg::Chunk(chunk));
+        }
+        let _ = self.tx.send(RenderMsg::Flush);
+        Ok(())
+    }
+}
+
 /// Launches the opening `G-CODE` splash animation followed by the interactive Chat TUI.
 pub async fn run_tui(
     config: AppConfig,
@@ -129,7 +185,7 @@ pub async fn run_tui(
         stdout.flush()?;
         let _guard = TerminalGuard;
 
-        let backend = CrosstermBackend::new(stdout);
+        let backend = CrosstermBackend::new(ChannelStdout::spawn());
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
 
@@ -198,7 +254,7 @@ pub async fn run_tui(
         terminal.draw(|frame| ui::render(frame, &mut state))?;
         let mut dirty_render = false;
         let mut last_draw = tokio::time::Instant::now();
-        let mut spinner_tick = tokio::time::interval(Duration::from_millis(80));
+        let mut spinner_tick = tokio::time::interval(Duration::from_millis(55));
         spinner_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut frame_flush = tokio::time::interval(Duration::from_millis(33));
         frame_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -208,6 +264,8 @@ pub async fn run_tui(
 
         loop {
             let is_loading = state.is_streaming
+                || state.entries.is_empty()
+                || state.subagents.iter().any(|s| s.running)
                 || (state.services_modal.open && state.services.running_count() > 0)
                 || (state.picker.open
                     && matches!(
@@ -495,7 +553,7 @@ pub async fn run_tui(
                 }
                 _ = spinner_tick.tick(), if is_loading => {
                     state.tick();
-                    if last_draw.elapsed() >= Duration::from_millis(65) {
+                    if last_draw.elapsed() >= Duration::from_millis(33) {
                         terminal.draw(|frame| ui::render(frame, &mut state))?;
                         dirty_render = false;
                         last_draw = tokio::time::Instant::now();
@@ -524,7 +582,7 @@ pub async fn run_tui(
 }
 
 async fn run_splash_intro(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<ChannelStdout>>,
     term_rx: &mut mpsc::UnboundedReceiver<Event>,
     state: &AppState,
 ) -> Result<bool, io::Error> {
@@ -875,6 +933,15 @@ async fn handle_key_event(
         return handle_skills_key(key, ctrl, state);
     }
 
+    if state.subagents_modal.open {
+        match key.code {
+            KeyCode::Esc => state.subagents_modal.close(),
+            KeyCode::Up => state.subagents_modal.move_up(),
+            KeyCode::Down => state.subagents_modal.move_down(state.subagents.len()),
+            _ => {}
+        }
+        return false;
+    }
     if state.mcp_modal.open {
         return handle_mcp_key(key, ctrl, state, mcp_tx).await;
     }
@@ -1253,6 +1320,7 @@ async fn submit_and_start_agent(
             let policy = Arc::clone(&state.policy);
             let services = Arc::clone(&state.services);
             let mcp = Arc::clone(&state.mcp);
+            let todos = state.todos.clone();
             let config_dir = state.paths.config_dir.clone();
             let skills_dir = state.paths.skills_dir();
             let web_search = WebSearchConfig::resolve_with_settings(
@@ -1284,6 +1352,7 @@ async fn submit_and_start_agent(
                 config.mcp_manager = Some(mcp);
                 config.http_pool = Some(pool);
                 config.web_search = web_search;
+                config.todos = todos;
                 run_agent_loop(
                     provider, cwd, config, history, policy, services, tx, cancel_rx,
                 )
@@ -2103,7 +2172,7 @@ fn build_relaunch_args(state: &AppState) -> Vec<OsString> {
 
 fn apply_downloaded_update_and_prepare_restart(
     state: &mut AppState,
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<ChannelStdout>>,
     release: ReleaseInfo,
     tmp_path: PathBuf,
 ) -> Option<(PathBuf, String, Vec<OsString>)> {

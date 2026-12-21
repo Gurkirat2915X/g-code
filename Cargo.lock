@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "g-code-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "g-code-core",
  "g-code-tui",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "g-code-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "g-code-tui"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -2836,7 +2836,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

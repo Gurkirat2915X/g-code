@@ -340,6 +340,69 @@ pub async fn compact_messages_with_provider(
     })
 }
 
+/// Extracts dense, append-only Observational Memory bullets from older messages so key
+/// tool targets, errors, and user constraints survive repeated context compactions.
+pub fn extract_observations(messages: &[Message], max_items: usize) -> Vec<String> {
+    let mut obs = Vec::new();
+    for msg in messages {
+        if obs.len() >= max_items {
+            break;
+        }
+        match msg.role {
+            Role::User => {
+                let first = msg.text();
+                let line = first.lines().next().unwrap_or("").trim();
+                if !line.is_empty() {
+                    let clip: String = line.chars().take(120).collect();
+                    obs.push(format!("- [user] {clip}"));
+                }
+            }
+            Role::Assistant => {
+                for b in &msg.content {
+                    if obs.len() >= max_items {
+                        break;
+                    }
+                    if let ContentBlock::ToolCall { name, arguments, .. } = b {
+                        let target = crate::tools::summarize_tool_target(name, arguments);
+                        if target.is_empty() {
+                            obs.push(format!("- [tool] {name}"));
+                        } else {
+                            obs.push(format!("- [tool] {name} {target}"));
+                        }
+                    }
+                }
+            }
+            Role::Tool => {
+                for b in &msg.content {
+                    if obs.len() >= max_items {
+                        break;
+                    }
+                    if let ContentBlock::ToolResult {
+                        content,
+                        is_error: true,
+                        ..
+                    } = b
+                    {
+                        let line = content
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(100)
+                            .collect::<String>();
+                        if !line.is_empty() {
+                            obs.push(format!("- [error] {line}"));
+                        }
+                    }
+                }
+            }
+            Role::System => {}
+        }
+    }
+    obs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

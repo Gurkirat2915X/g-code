@@ -27,10 +27,11 @@ use crate::sessions;
 use crate::setup;
 use crate::skills_ui;
 use crate::splash::LOGO_LINES;
+use crate::subagents_ui;
 use crate::usage;
 use crate::widgets::{self, Theme};
 
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_FRAMES: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
 
 /// Renders top status bar, transcript (or empty hero card), command palette, composer, footer, and active overlays.
 pub fn render(frame: &mut Frame, state: &mut AppState) {
@@ -73,6 +74,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         || state.services_modal.open
         || state.skills_modal.open
         || state.mcp_modal.open
+        || state.subagents_modal.open
         || state.pending_approval.is_some();
 
     if !matches.is_empty() && !any_modal {
@@ -168,6 +170,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         mcp_ui::render_mcp_modal(frame, &mut state.mcp_modal, &theme, &mut state.hitboxes);
     }
 
+    if state.subagents_modal.open {
+        subagents_ui::render_subagents_modal(
+            frame,
+            &mut state.subagents_modal,
+            &state.subagents,
+            &theme,
+        );
+    }
+
     if let Some(pending) = &state.pending_approval {
         approval::render_approval_modal(frame, pending, &theme, &mut state.hitboxes);
     }
@@ -188,42 +199,41 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
     };
 
     let brand = if state.secret_mode {
-        " G-CODE · SECRET "
+        " g-code · secret "
     } else {
-        " G-CODE "
+        " g-code "
     };
     let brand_w = brand.chars().count() as u16;
     state.hitboxes.secret_badge = Some(Rect::new(area.x, area.y, brand_w, 1));
 
-    let version_text = format!(" v{}", env!("CARGO_PKG_VERSION"));
-    let version_w = version_text.chars().count() as u16;
-
-    let model_text = format!("{}:{}", state.active_profile, state.active_model);
-    let status_text = format!("{spinner} {}", state.status_notice);
-    let mode_text = format!("[Mode: {}]", state.permission_mode.label());
-    let mode_color = match state.permission_mode {
-        PermissionMode::Ask => theme.accent_soft,
-        PermissionMode::Auto => theme.warning,
-        PermissionMode::Yolo => theme.error,
+    let mode_text = format!(" {} ", state.permission_mode.label());
+    let mode_w = mode_text.chars().count() as u16;
+    let mode_style = match state.permission_mode {
+        PermissionMode::Ask => theme.pill_active(),
+        PermissionMode::Auto => theme.pill_warning(),
+        PermissionMode::Yolo => theme.pill_error(),
     };
+    let version_text = format!("v{} ", env!("CARGO_PKG_VERSION"));
+    let version_w = version_text.chars().count() as u16;
+    let right_w = (mode_w + 1 + version_w).min(area.width);
+    let bg_style = Style::default().bg(theme.surface);
 
     let top_row = Rect::new(area.x, area.y, area.width, 1);
     let header_cols = Layout::horizontal([
         Constraint::Min(1),
-        Constraint::Length(version_w.min(area.width)),
+        Constraint::Length(right_w),
     ])
     .split(top_row);
     let avail_end = header_cols[0].x + header_cols[0].width;
 
-    let mode_x = area.x + brand_w + 2;
-    let mode_w = mode_text.chars().count() as u16;
-    if mode_x < avail_end {
-        state.hitboxes.mode_badge =
-            Some(Rect::new(mode_x, area.y, mode_w.min(avail_end - mode_x), 1));
-    }
+    // Right-aligned compact mode pill hitbox
+    let mode_x = header_cols[1].x;
+    state.hitboxes.mode_badge = Some(Rect::new(mode_x, area.y, mode_w.min(header_cols[1].width), 1));
 
-    let model_x = mode_x + mode_w + 2;
-    let model_w = model_text.chars().count() as u16;
+    // Left: brand + clean model name (+ live badges ONLY when active)
+    let model_name = &state.active_model;
+    let model_x = area.x + brand_w + 2;
+    let model_w = model_name.chars().count() as u16;
     if model_x < avail_end {
         state.hitboxes.model_badge = Some(Rect::new(
             model_x,
@@ -234,57 +244,161 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
     }
 
     let running_svcs = state.services.running_count();
+    let running_subs = state.subagents.iter().filter(|s| s.running).count();
     let mut bar_spans = vec![
         Span::styled(brand, theme.pill_active()),
-        Span::raw("  "),
-        Span::styled(mode_text, theme.title_bold(mode_color)),
-        Span::raw("  "),
-        Span::styled(model_text, theme.title_bold(theme.text)),
+        Span::styled("  ", bg_style),
+        Span::styled(
+            model_name.clone(),
+            Style::default().fg(theme.text).bg(theme.surface),
+        ),
     ];
+    let mut next_x = model_x + model_w;
     if running_svcs > 0 {
-        let svc_text = format!(" ⚙ {running_svcs} svc ");
-        let svc_x = model_x + model_w + 2;
+        let svc_text = format!(" ⚙ {running_svcs} ");
+        let svc_x = next_x + 2;
         let svc_w = svc_text.chars().count() as u16;
-        let avail_end = header_cols[0].x + header_cols[0].width;
         if svc_x < avail_end {
             state.hitboxes.services_badge =
                 Some(Rect::new(svc_x, area.y, svc_w.min(avail_end - svc_x), 1));
         }
-        bar_spans.push(Span::raw("  "));
+        bar_spans.push(Span::styled("  ", bg_style));
         bar_spans.push(Span::styled(svc_text, theme.pill_success()));
+        next_x = svc_x + svc_w;
     }
-    bar_spans.push(Span::raw("  "));
-    bar_spans.push(Span::styled(status_text, Style::default().fg(status_color)));
-    let bar = Line::from(bar_spans);
+    if running_subs > 0 {
+        let pulse_frames = ["●○○", "○●○", "○○●", "○●○"];
+        let pulse = pulse_frames[state.tick_count % pulse_frames.len()];
+        let sub_text = format!(" ⚡ {running_subs} {pulse} ");
+        bar_spans.push(Span::styled("  ", bg_style));
+        bar_spans.push(Span::styled(sub_text, theme.pill_active()));
+    }
+    let _ = next_x;
+    if state.is_streaming {
+        bar_spans.push(Span::styled("  ", bg_style));
+        bar_spans.push(Span::styled(
+            format!("{spinner} {}", state.status_notice),
+            Style::default().fg(status_color).bg(theme.surface),
+        ));
+    }
 
-    frame.render_widget(Paragraph::new(bar), header_cols[0]);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
+    let right_line = Line::from(vec![
+        Span::styled(mode_text, mode_style),
+        Span::styled(" ", bg_style),
+        Span::styled(
             version_text,
-            theme.title_bold(theme.accent_soft),
-        ))),
-        header_cols[1],
-    );
+            Style::default().fg(theme.muted).bg(theme.surface),
+        ),
+    ]);
+
+    frame.render_widget(Paragraph::new(Line::from(bar_spans)).style(bg_style), header_cols[0]);
+    frame.render_widget(Paragraph::new(right_line).style(bg_style), header_cols[1]);
 
     if area.height > 1 {
         let cwd_row = Rect::new(area.x, area.y + 1, area.width, 1);
-        let prefix = " dir  ";
-        let max_path = (area.width as usize).saturating_sub(prefix.len() + 1);
+        let max_path = (area.width as usize).saturating_sub(3);
         let cwd_display = truncate_path_middle(&state.current_cwd, max_path);
         let cwd_line = Line::from(vec![
-            Span::styled(prefix, Style::default().fg(theme.muted)),
-            Span::styled(cwd_display, Style::default().fg(theme.text_dim)),
+            Span::raw(" "),
+            Span::styled(cwd_display, Style::default().fg(theme.muted)),
         ]);
         frame.render_widget(Paragraph::new(cwd_line), cwd_row);
     }
 
     if area.height > 2 {
         let div_row = Rect::new(area.x, area.y + 2, area.width, 1);
-        frame.render_widget(
-            Paragraph::new(widgets::divider_line(area.width, theme)),
-            div_row,
-        );
+        if state.is_streaming {
+            frame.render_widget(
+                Paragraph::new(animated_progress_bar(area.width, state.tick_count, theme)),
+                div_row,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(widgets::divider_line(area.width, theme)),
+                div_row,
+            );
+        }
     }
+}
+
+fn animated_progress_bar(width: u16, tick: usize, theme: &Theme) -> Line<'static> {
+    let w = width as usize;
+    if w == 0 {
+        return Line::default();
+    }
+    let seg = (w / 5).clamp(4, 14);
+    let pos = tick % w.max(1);
+    let mut spans = Vec::with_capacity(w.min(3));
+    let mut buf = String::with_capacity(w);
+    let mut cur_active = false;
+    for i in 0..w {
+        let dist = (i + w - pos) % w;
+        let is_active = dist < seg;
+        if i == 0 {
+            cur_active = is_active;
+        } else if is_active != cur_active {
+            let color = if cur_active {
+                theme.accent_soft
+            } else {
+                theme.muted
+            };
+            spans.push(Span::styled(
+                std::mem::take(&mut buf),
+                Style::default().fg(color),
+            ));
+            cur_active = is_active;
+        }
+        buf.push(if is_active { '━' } else { '─' });
+    }
+    if !buf.is_empty() {
+        let color = if cur_active {
+            theme.accent_soft
+        } else {
+            theme.muted
+        };
+        spans.push(Span::styled(buf, Style::default().fg(color)));
+    }
+    Line::from(spans)
+}
+
+fn shimmer_logo_line(row: &str, row_idx: usize, tick: usize, theme: &Theme) -> Line<'static> {
+    let chars: Vec<char> = row.chars().collect();
+    let len = chars.len().max(1);
+    let wave_pos = (tick + row_idx * 2) % (len + 12);
+    let base_color = if row_idx < 2 {
+        theme.accent
+    } else if row_idx < 4 {
+        theme.accent_soft
+    } else {
+        theme.text_dim
+    };
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut cur_bright = false;
+    for (i, ch) in chars.into_iter().enumerate() {
+        let bright = i + 2 >= wave_pos && i <= wave_pos + 2 && ch != ' ';
+        if i == 0 {
+            cur_bright = bright;
+        } else if bright != cur_bright {
+            let style = if cur_bright {
+                theme.title_bold(theme.text)
+            } else {
+                theme.title_bold(base_color)
+            };
+            spans.push(Span::styled(std::mem::take(&mut buf), style));
+            cur_bright = bright;
+        }
+        buf.push(ch);
+    }
+    if !buf.is_empty() {
+        let style = if cur_bright {
+            theme.title_bold(theme.text)
+        } else {
+            theme.title_bold(base_color)
+        };
+        spans.push(Span::styled(buf, style));
+    }
+    Line::from(spans)
 }
 
 fn truncate_path_middle(path: &str, max_chars: usize) -> String {
@@ -309,7 +423,7 @@ fn truncate_path_middle(path: &str, max_chars: usize) -> String {
 fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let vertical = Layout::vertical([
         Constraint::Fill(1),
-        Constraint::Length(13),
+        Constraint::Length(17),
         Constraint::Fill(1),
     ])
     .split(area);
@@ -317,24 +431,16 @@ fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: 
     let mut lines: Vec<Line<'static>> = LOGO_LINES
         .iter()
         .enumerate()
-        .map(|(idx, row)| {
-            let color = if idx < 3 {
-                theme.accent
-            } else {
-                theme.accent_soft
-            };
-            Line::from(Span::styled((*row).to_string(), theme.title_bold(color)))
-        })
+        .map(|(idx, row)| shimmer_logo_line(row, idx, state.tick_count, theme))
         .collect();
 
+    lines.push(Line::from(Span::styled(
+        "native rust coding agent harness · fast · lean · extensible",
+        Style::default()
+            .fg(theme.muted)
+            .add_modifier(Modifier::ITALIC),
+    )));
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled("Active model: ", Style::default().fg(theme.muted)),
-        Span::styled(
-            format!("{}:{}", state.active_profile, state.active_model),
-            theme.title_bold(theme.text),
-        ),
-    ]));
 
     let (mode_color, mode_desc) = match state.permission_mode {
         PermissionMode::Ask => (
@@ -347,30 +453,75 @@ fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: 
         ),
         PermissionMode::Yolo => (theme.error, "all workspace tools & shell auto-approved"),
     };
-    lines.push(Line::from(vec![
-        Span::styled("Permission mode: ", Style::default().fg(theme.muted)),
-        Span::styled(state.permission_mode.label(), theme.title_bold(mode_color)),
-        Span::styled(
-            format!(" — {mode_desc} (/ask · /auto · /yolo)"),
-            Style::default().fg(theme.text_dim),
-        ),
-    ]));
 
-    let sub = if state.secret_mode {
-        "Secret Mode active — stealth theme enabled, not saved (Ctrl+P or /normal to exit)"
+    let card_w = area.width.saturating_sub(6).min(78).max(36);
+    let card_x = area.x + area.width.saturating_sub(card_w) / 2;
+    let card_h = 6u16.min(vertical[1].height);
+    let hero_lines = vertical[1].height.saturating_sub(card_h);
+    let hero_rect = Rect::new(vertical[1].x, vertical[1].y, vertical[1].width, hero_lines);
+    let card_rect = Rect::new(card_x, vertical[1].y + hero_lines, card_w, card_h);
+
+    frame.render_widget(widgets::centered_paragraph(lines), hero_rect);
+
+    let card_title = if state.secret_mode {
+        " Secret Mode · Not Saved "
     } else {
-        "Type a prompt below, Ctrl+H for Options, or Ctrl+S to resume a saved chat"
+        " Ready "
     };
-    lines.push(Line::from(Span::styled(
-        sub,
-        Style::default().fg(if state.secret_mode {
-            theme.accent_soft
-        } else {
-            theme.text_dim
-        }),
-    )));
+    let card_block = Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme.muted))
+        .style(Style::default().bg(theme.surface))
+        .title(Span::styled(card_title, theme.title_bold(theme.accent)))
+        .padding(Padding::horizontal(1));
 
-    frame.render_widget(widgets::centered_paragraph(lines), vertical[1]);
+    let card_body = vec![
+        Line::from(vec![
+            Span::styled("Model  ", Style::default().fg(theme.muted)),
+            Span::styled(
+                format!("{}:{}", state.active_profile, state.active_model),
+                theme.title_bold(theme.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Mode   ", Style::default().fg(theme.muted)),
+            Span::styled(
+                format!(" {} ", state.permission_mode.label()),
+                match state.permission_mode {
+                    PermissionMode::Ask => theme.pill_active(),
+                    PermissionMode::Auto => theme.pill_warning(),
+                    PermissionMode::Yolo => theme.pill_error(),
+                },
+            ),
+            Span::styled(
+                format!("  {mode_desc}"),
+                Style::default().fg(mode_color),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Keys   ", Style::default().fg(theme.muted)),
+            Span::styled("/", theme.title_bold(theme.accent_soft)),
+            Span::styled(" cmds  ", Style::default().fg(theme.text_dim)),
+            Span::styled("Ctrl+K", theme.title_bold(theme.accent_soft)),
+            Span::styled(" models  ", Style::default().fg(theme.text_dim)),
+            Span::styled("Ctrl+S", theme.title_bold(theme.accent_soft)),
+            Span::styled(" chats  ", Style::default().fg(theme.text_dim)),
+            Span::styled("Ctrl+H", theme.title_bold(theme.accent_soft)),
+            Span::styled(" options", Style::default().fg(theme.text_dim)),
+        ]),
+        Line::from(vec![
+            Span::styled("Power  ", Style::default().fg(theme.muted)),
+            Span::styled("/review", theme.title_bold(theme.success)),
+            Span::styled(" critic  ", Style::default().fg(theme.text_dim)),
+            Span::styled("/agents", theme.title_bold(theme.success)),
+            Span::styled(" subagents  ", Style::default().fg(theme.text_dim)),
+            Span::styled("/services", theme.title_bold(theme.success)),
+            Span::styled(" dev servers", Style::default().fg(theme.text_dim)),
+        ]),
+    ];
+
+    frame.render_widget(Paragraph::new(card_body).block(card_block), card_rect);
 }
 
 fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
@@ -684,8 +835,12 @@ fn render_entry_lines(
     match entry.role {
         ChatRole::User => {
             lines.push(Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(theme.accent)),
-                Span::styled("You", theme.title_bold(theme.accent)),
+                Span::styled("▎ ", Style::default().fg(theme.accent).bg(theme.surface)),
+                Span::styled(
+                    "You",
+                    theme.title_bold(theme.accent).bg(theme.surface),
+                ),
+                Span::styled(" ", Style::default().bg(theme.surface)),
             ]));
             for raw in entry.content.split('\n') {
                 lines.push(Line::from(vec![
@@ -873,11 +1028,23 @@ fn render_entry_lines(
                     Style::default().fg(theme.muted),
                 )));
             } else if !entry.content.is_empty() {
-                lines.extend(markdown::render_markdown_with_width(
+                let mut md_lines = markdown::render_markdown_with_width(
                     &entry.content,
                     Style::default(),
                     md_width,
-                ));
+                );
+                if is_active && let Some(last) = md_lines.last_mut() {
+                    let cursor_glyph = if (spinner.as_bytes().first().copied().unwrap_or(0) & 1) == 0 {
+                        " ▍"
+                    } else {
+                        "  "
+                    };
+                    last.spans.push(Span::styled(
+                        cursor_glyph,
+                        Style::default().fg(theme.accent_soft),
+                    ));
+                }
+                lines.extend(md_lines);
             }
         }
         ChatRole::System => {
@@ -1074,7 +1241,12 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &
         Line::from(spans)
     };
 
-    let block = widgets::rounded_panel(None, border_color, 1);
+    let block = Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.surface))
+        .padding(Padding::horizontal(1));
     frame.render_widget(Paragraph::new(line).block(block), area);
 
     let cursor_col = prefix_len + cursor_col_abs.saturating_sub(h_scroll);
@@ -1299,7 +1471,7 @@ mod tests {
         term.draw(|f| render(f, &mut state)).unwrap();
         let buf = term.backend().buffer();
         let top_line: String = (0..98).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(top_line.contains("[Mode: Auto]"), "got: {top_line}");
+        assert!(top_line.contains(" Auto "), "got: {top_line}");
 
         let mode_rect = state.hitboxes.mode_badge.expect("mode badge hitbox");
         state.handle_left_click(mode_rect.x, mode_rect.y);
@@ -1338,7 +1510,7 @@ mod tests {
         term.draw(|f| render(f, &mut state)).unwrap();
         let buf = term.backend().buffer();
         let top_line: String = (0..110).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(top_line.contains("⚙ 1 svc"), "got: {top_line}");
+        assert!(top_line.contains("⚙ 1"), "got: {top_line}");
 
         let badge = state
             .hitboxes

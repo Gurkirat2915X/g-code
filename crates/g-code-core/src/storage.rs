@@ -50,6 +50,20 @@ pub enum SessionRecord {
         #[serde(default)]
         kept_from_turn_idx: usize,
     },
+    TodosUpdated {
+        timestamp: u64,
+        #[serde(default)]
+        todos: Vec<crate::todo::TodoItem>,
+    },
+    Checkpoint {
+        timestamp: u64,
+        #[serde(default)]
+        tree_sha: Option<String>,
+        #[serde(default)]
+        history_len: usize,
+        #[serde(default)]
+        entries_len: usize,
+    },
 }
 
 /// Compact summary shown in the Session Picker list.
@@ -82,6 +96,8 @@ pub struct LoadedSession {
     pub current_model: String,
     pub turns: Vec<RestoredTurn>,
     pub compacted: Option<(String, usize)>,
+    pub todos: Vec<crate::todo::TodoItem>,
+    pub checkpoints: Vec<(Option<String>, usize, usize)>,
 }
 
 impl LoadedSession {
@@ -212,6 +228,44 @@ impl SessionStore {
         Ok(now)
     }
 
+    /// Persists the current agent todo checklist snapshot for session resume.
+    pub fn append_todos(
+        &self,
+        session_id: &str,
+        todos: &[crate::todo::TodoItem],
+    ) -> io::Result<u64> {
+        let now = unix_now_secs();
+        self.append_record(
+            session_id,
+            &SessionRecord::TodosUpdated {
+                timestamp: now,
+                todos: todos.to_vec(),
+            },
+        )?;
+        Ok(now)
+    }
+
+    /// Persists an `/undo` checkpoint so git-snapshot restoration survives restart.
+    pub fn append_checkpoint(
+        &self,
+        session_id: &str,
+        tree_sha: Option<String>,
+        history_len: usize,
+        entries_len: usize,
+    ) -> io::Result<u64> {
+        let now = unix_now_secs();
+        self.append_record(
+            session_id,
+            &SessionRecord::Checkpoint {
+                timestamp: now,
+                tree_sha,
+                history_len,
+                entries_len,
+            },
+        )?;
+        Ok(now)
+    }
+
     /// Appends a rich canonical [`Message`] (including tool calls or tool results) to a session.
     pub fn append_message(&self, session_id: &str, msg: &Message) -> io::Result<u64> {
         let has_tools = msg.content.iter().any(|b| {
@@ -277,6 +331,8 @@ impl SessionStore {
         let mut current_model = String::new();
         let mut turns = Vec::new();
         let mut compacted: Option<(String, usize)> = None;
+        let mut todos: Vec<crate::todo::TodoItem> = Vec::new();
+        let mut checkpoints: Vec<(Option<String>, usize, usize)> = Vec::new();
 
         for line_res in reader.lines() {
             let line = line_res?;
@@ -332,6 +388,29 @@ impl SessionStore {
                     }
                     compacted = Some((summary, kept_from_turn_idx));
                 }
+                SessionRecord::TodosUpdated {
+                    timestamp,
+                    todos: next_todos,
+                } => {
+                    if let Some(m) = &mut meta {
+                        m.updated_at = m.updated_at.max(timestamp);
+                    }
+                    todos = next_todos;
+                }
+                SessionRecord::Checkpoint {
+                    timestamp,
+                    tree_sha,
+                    history_len,
+                    entries_len,
+                } => {
+                    if let Some(m) = &mut meta {
+                        m.updated_at = m.updated_at.max(timestamp);
+                    }
+                    checkpoints.push((tree_sha, history_len, entries_len));
+                    if checkpoints.len() > 20 {
+                        checkpoints.remove(0);
+                    }
+                }
             }
         }
 
@@ -348,6 +427,8 @@ impl SessionStore {
             current_model,
             turns,
             compacted,
+            todos,
+            checkpoints,
         })
     }
 
@@ -441,6 +522,12 @@ enum LightSessionLine {
     Compacted {
         timestamp: u64,
     },
+    TodosUpdated {
+        timestamp: u64,
+    },
+    Checkpoint {
+        timestamp: u64,
+    },
 }
 
 fn extract_turn_timestamp_fast(trimmed: &str) -> Option<u64> {
@@ -509,7 +596,9 @@ fn load_session_summary(path: &Path) -> io::Result<SessionSummary> {
                 current_profile = profile;
                 current_model = model;
             }
-            LightSessionLine::Compacted { timestamp } => {
+            LightSessionLine::Compacted { timestamp }
+            | LightSessionLine::TodosUpdated { timestamp }
+            | LightSessionLine::Checkpoint { timestamp } => {
                 if let Some(m) = &mut meta {
                     m.updated_at = m.updated_at.max(timestamp);
                 }
@@ -727,6 +816,38 @@ mod tests {
             .find(|s| s.id == meta.id)
             .unwrap();
         assert_eq!(summary.turn_count, 4);
+
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn roundtrips_todos_and_checkpoints_without_inflating_turn_count() {
+        let store = temp_store("todos_checkpoints");
+        let meta = store
+            .create_session("Track todos", "/work", "anthropic", "claude-sonnet-4-6")
+            .unwrap();
+        store.append_turn(&meta.id, Role::User, "", "start").unwrap();
+        let todos = vec![crate::todo::TodoItem {
+            id: "1".into(),
+            content: "Add cache breakpoints".into(),
+            status: crate::todo::TodoStatus::Completed,
+        }];
+        store.append_todos(&meta.id, &todos).unwrap();
+        store
+            .append_checkpoint(&meta.id, Some("abc123def".into()), 1, 1)
+            .unwrap();
+
+        let loaded = store.load_session(&meta.id).unwrap();
+        assert_eq!(loaded.todos, todos);
+        assert_eq!(loaded.checkpoints, vec![(Some("abc123def".into()), 1, 1)]);
+
+        let summary = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == meta.id)
+            .unwrap();
+        assert_eq!(summary.turn_count, 1);
 
         let _ = fs::remove_dir_all(store.dir());
     }
