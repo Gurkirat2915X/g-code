@@ -952,6 +952,10 @@ async fn handle_terminal_event(
                         trigger_gspace_install(idx, state, http_pool, mcp_tx, gspace_tx);
                         (false, true)
                     }
+                    Some(ClickAction::GSpaceUninstall(idx)) => {
+                        trigger_gspace_uninstall(idx, state, mcp_tx);
+                        (false, true)
+                    }
                     Some(ClickAction::RemoveQueued(idx)) => {
                         state.queued_prompts.remove(idx);
                         (false, true)
@@ -1117,9 +1121,21 @@ async fn handle_key_event(
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => state.gspace_modal.close(),
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                state.gspace_modal.selected_idx =
+                    state.gspace_modal.selected_idx.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                let max = gspace_ui::GSPACE_MODULES.len().saturating_sub(1);
+                state.gspace_modal.selected_idx = (state.gspace_modal.selected_idx + 1).min(max);
+            }
             KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('I') => {
                 let idx = state.gspace_modal.selected_idx;
                 trigger_gspace_install(idx, state, http_pool, mcp_tx, gspace_tx);
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                let idx = state.gspace_modal.selected_idx;
+                trigger_gspace_uninstall(idx, state, mcp_tx);
             }
             _ => {}
         }
@@ -1922,6 +1938,82 @@ async fn perform_mcp_modal_action(
     }
 }
 
+#[cfg(windows)]
+fn desktop_shortcut_path(name: &str) -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    Some(PathBuf::from(profile).join("Desktop").join(format!("{name}.lnk")))
+}
+
+#[cfg(windows)]
+fn create_desktop_shortcut(name: &str, exe_path: &std::path::Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let Some(lnk) = desktop_shortcut_path(name) else {
+        return false;
+    };
+    let target = exe_path.to_string_lossy().replace('\'', "''");
+    let lnk_str = lnk.to_string_lossy().replace('\'', "''");
+    let work_dir = exe_path
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let script = format!(
+        "$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk_str}');\
+         $s.TargetPath='{target}';\
+         $s.WorkingDirectory='{work_dir}';\
+         $s.IconLocation='{target},0';\
+         $s.Save()"
+    );
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn create_desktop_shortcut(_name: &str, _exe_path: &std::path::Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn remove_desktop_shortcut(name: &str) {
+    if let Some(lnk) = desktop_shortcut_path(name) {
+        let _ = std::fs::remove_file(lnk);
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_desktop_shortcut(_name: &str) {}
+
+fn trigger_gspace_uninstall(
+    module_idx: usize,
+    state: &mut AppState,
+    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+) {
+    let Some(spec) = gspace_ui::GSPACE_MODULES.get(module_idx) else {
+        return;
+    };
+    let dir = state.paths.gspace_module_dir(spec.name);
+    if dir.exists()
+        && let Err(err) = std::fs::remove_dir_all(&dir)
+    {
+        state.push_system_notice(format!("Failed uninstalling `{}`: {err}", spec.name));
+        return;
+    }
+    if spec.is_mcp && state.config.mcp.servers.remove(spec.name).is_some() {
+        let _ = state.config.save_to_path(&state.paths.config_file());
+        spawn_mcp_configure(state, mcp_tx);
+    }
+    if spec.name == "g-hub" {
+        remove_desktop_shortcut("g-hub");
+    }
+    state.push_system_notice(format!("Uninstalled `{}` from g-space.", spec.name));
+}
+
 fn enable_gmodule_mcp(
     module_name: &str,
     bin_path: &std::path::Path,
@@ -1929,8 +2021,12 @@ fn enable_gmodule_mcp(
     mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
 ) -> Result<(), String> {
     if module_name == "g-hub" {
+        let bin_owned = bin_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let _ = create_desktop_shortcut("g-hub", &bin_owned);
+        });
         state.push_system_notice(format!(
-            "Installed `g-hub` desktop app ({}). Launch it anytime.",
+            "Installed `g-hub` desktop app ({}) and created Desktop shortcut.",
             bin_path.display()
         ));
         return Ok(());

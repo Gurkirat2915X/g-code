@@ -6,9 +6,13 @@ A fast, lightweight autonomous AI coding agent & terminal workspace written in *
 
 ---
 
-## Highlights (`v0.4.0`)
+## Highlights (`v0.4.4`)
 
-- **Tokyo Night Storm UI Overhaul & Smooth 30 fps Animations:** 24-bit RGB palette (plus **Stealth Plum / Catppuccin Mocha** for `--secret`), minimalist top bar (`g-code` + model on left; mode pill + version on right), elevated **Ready** welcome card, tinted GitHub-style diffs, welcome logo shimmer wave, sweeping streaming progress bar, organic thinking spinner (`· ✢ ✳ ✶ ✻ ✽`), subagent pulse dots, blinking cursor (`▍`), and a dedicated `g-code-render-out` OS writer thread (`ChannelStdout`) for smooth non-blocking Windows ConPTY rendering.
+- **Localhost Daemon (`g-code serve`) & Decoupled `g-hub` Desktop App (~3.66 MB):**
+  - Run `g-code serve [--port N]` to expose a zero-new-dependency `127.0.0.1` HTTP/1.1 + SSE daemon with ephemeral port + bearer token (`<data_dir>/server.json`).
+  - **`g-hub.exe`** (Tauri v2 + React + TypeScript + Bun) connects directly to `g-code serve` with zero compile-time coupling to `g-code-core`, matching the TUI's deep-space design (`G-HUB` boot splash, blocky `G-CHAT` / `G-CODE` logos, shooting stars, `GSpaceOverlay` animations, full zero-dependency GFM Markdown tables/lists/links).
+- **`/g-space` Store & Auto-Update:** One-click cosmic install, `✕ Uninstall` (`d` / click), real `manifest.json` version tracking, and silent startup auto-update for **`g-code-browser`** and **`g-hub`** (creates a Windows Desktop shortcut automatically; launch anytime with **`/g-hub`**).
+- **Deep-Space UI, Simple Chat Mode & Harness Upgrades:** Edge-to-edge nebula + twinkling stars + shooting stars (3s boot splash & Ready screen), `/chat` & `/code` modes, framed scrollable thinking card, redesigned `/usage` modal, interactive Antigravity-style queue strip, `/checkpoints` rollback modal, async background subagents + split-pane live `/agents` inspector, `System32` shadow-git protection, and `CREATE_NO_WINDOW` across all Windows subprocesses.
 - **Cutting-Edge Harness Upgrade (Zero Extra Bloat, ~6 MB Binary):**
   - **Parallel Read-Only Subagents (`task`) & `/agents` Modal:** Run `explore`, `review`, and `plan` subagents concurrently in a `JoinSet`, or isolate write-capable `general` workers in detached **`git worktree`** checkouts (`worktree: true`).
   - **Independent Critic `/review` Flow:** One-command read-only audit of `git diff` with prioritized findings (per `arXiv:2610.34577`).

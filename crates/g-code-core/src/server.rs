@@ -521,6 +521,9 @@ impl DaemonState {
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        if let Ok(mut map) = self.pending_approvals.lock() {
+            map.clear();
+        }
         if let Ok(mut slot) = self.cancel_tx.lock() {
             if let Some(prev) = slot.take() {
                 let _ = prev.send(true);
@@ -647,6 +650,9 @@ impl DaemonState {
                 if let Some(payload) = mapped {
                     state_ev.emit(payload);
                 }
+            }
+            if let Ok(mut map) = state_ev.pending_approvals.lock() {
+                map.clear();
             }
             let _ = state_run;
         });
@@ -914,6 +920,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
             Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
         },
         ("POST", "/v1/cancel") => {
+            if let Ok(mut map) = state.pending_approvals.lock() {
+                map.clear();
+            }
             if let Ok(guard) = state.cancel_tx.lock()
                 && let Some(tx) = guard.as_ref()
             {

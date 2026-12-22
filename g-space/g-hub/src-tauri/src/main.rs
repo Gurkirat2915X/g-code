@@ -30,6 +30,7 @@ struct ServerInfo {
 struct DaemonClient {
     http: reqwest::Client,
     active: Mutex<Option<ServerInfo>>,
+    connect_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for DaemonClient {
@@ -41,6 +42,7 @@ impl Default for DaemonClient {
         Self {
             http,
             active: Mutex::new(None),
+            connect_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -171,6 +173,14 @@ impl DaemonClient {
             return Ok(info);
         }
 
+        // Serialize cold-start so SSE forwarder and get_hub_state never spawn two daemons.
+        let _guard = self.connect_lock.lock().await;
+        if let Some(info) = self.active.lock().ok().and_then(|g| g.clone())
+            && check_health(&self.http, &info).await
+        {
+            return Ok(info);
+        }
+
         if let Some(info) = read_server_info()
             && check_health(&self.http, &info).await
         {
@@ -270,12 +280,13 @@ fn spawn_sse_forwarder(app: AppHandle, client: Arc<DaemonClient>) {
                 continue;
             }
 
-            let mut buf = String::new();
+            // Buffer raw bytes until `\n\n` (ASCII) so multi-byte UTF-8 chars never split mid-chunk.
+            let mut buf: Vec<u8> = Vec::new();
             while let Ok(Some(chunk)) = resp.chunk().await {
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = buf.find("\n\n") {
-                    let frame = buf[..pos].to_string();
-                    buf.drain(..pos + 2);
+                buf.extend_from_slice(&chunk);
+                while let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+                    let frame_bytes = buf.drain(..pos + 2).collect::<Vec<u8>>();
+                    let frame = String::from_utf8_lossy(&frame_bytes);
                     for line in frame.lines() {
                         if let Some(data) = line.strip_prefix("data: ")
                             && let Ok(val) = serde_json::from_str::<Value>(data)

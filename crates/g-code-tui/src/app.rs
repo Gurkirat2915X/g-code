@@ -48,6 +48,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "Resume or manage saved chats (Ctrl+S)"),
     ("/services", "Inspect, restart, or stop background services"),
     ("/g-space", "Browse g-space optional modules & install paths"),
+    ("/g-hub", "Launch g-hub desktop app if installed"),
     ("/usage", "Show 200k context & token breakdown (Ctrl+U)"),
     ("/ask", "Permission mode: Ask before writes & shell"),
     (
@@ -201,6 +202,7 @@ pub enum ClickAction {
     SkillsAction(&'static str),
     McpAction(&'static str),
     GSpaceInstall(usize),
+    GSpaceUninstall(usize),
     SendQueuedNow(usize),
     RemoveQueued(usize),
     RollbackCheckpoint(usize),
@@ -1336,6 +1338,11 @@ impl AppState {
                 }
                 return None;
             }
+            for (rect, idx) in &self.gspace_modal.uninstall_btn_rects {
+                if rect.contains(pos) {
+                    return Some(ClickAction::GSpaceUninstall(*idx));
+                }
+            }
             for (rect, idx) in &self.gspace_modal.install_btn_rects {
                 if rect.contains(pos) {
                     return Some(ClickAction::GSpaceInstall(*idx));
@@ -1857,6 +1864,7 @@ impl AppState {
                     | "/thinking"
                     | "/agents"
                     | "/g-space"
+                    | "/g-hub"
                     | "/modules"
                     | "/checkpoints"
                     | "/rollback"
@@ -2502,6 +2510,33 @@ impl AppState {
             "/mcp" => return Some(SubmitAction::OpenMcp),
             "/services" => self.services_modal.open_modal(),
             "/g-space" | "/modules" => self.gspace_modal.open_modal(),
+            "/g-hub" => {
+                let bin = self.paths.gspace_module_bin("g-hub");
+                if bin.exists() {
+                    let mut cmd = std::process::Command::new(&bin);
+                    cmd.stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    match cmd.spawn() {
+                        Ok(_) => self.push_system_notice(format!(
+                            "Launched `g-hub` ({}).",
+                            bin.display()
+                        )),
+                        Err(err) => self.push_system_notice(format!(
+                            "Failed launching `g-hub`: {err}"
+                        )),
+                    }
+                } else {
+                    self.push_system_notice(
+                        "`g-hub` is not installed yet — run `/g-space` to install it.",
+                    );
+                }
+            }
             "/setup" => {
                 self.setup.open_with(&self.config, false);
                 return Some(SubmitAction::OpenSetup);

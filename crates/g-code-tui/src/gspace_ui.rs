@@ -16,6 +16,7 @@ pub struct GModuleSpec {
     pub version: &'static str,
     pub icon: &'static str,
     pub accent_rgb: (u8, u8, u8),
+    pub is_mcp: bool,
     pub summary: &'static str,
 }
 
@@ -26,6 +27,7 @@ pub const GSPACE_MODULES: &[GModuleSpec] = &[
         version: "0.1.0",
         icon: "◎",
         accent_rgb: (125, 207, 255),
+        is_mcp: true,
         summary: "Lets the agent open websites, click buttons, check console errors, and take screenshots.",
     },
     GModuleSpec {
@@ -33,6 +35,7 @@ pub const GSPACE_MODULES: &[GModuleSpec] = &[
         version: "0.1.0",
         icon: "◈",
         accent_rgb: (187, 154, 247),
+        is_mcp: false,
         summary: "Desktop GUI app for g-code (Chat, g-code, g-space) that connects to `g-code serve`.",
     },
 ];
@@ -55,6 +58,7 @@ pub struct GSpaceModalState {
     pub installing: Option<GSpaceInstallState>,
     pub modal_rect: Option<Rect>,
     pub install_btn_rects: Vec<(Rect, usize)>,
+    pub uninstall_btn_rects: Vec<(Rect, usize)>,
 }
 
 impl GSpaceModalState {
@@ -68,6 +72,7 @@ impl GSpaceModalState {
         self.installing = None;
         self.modal_rect = None;
         self.install_btn_rects.clear();
+        self.uninstall_btn_rects.clear();
     }
 
     pub fn begin_install(&mut self, module_idx: usize, tick_count: usize) -> Option<&'static GModuleSpec> {
@@ -106,6 +111,7 @@ pub fn render_gspace_modal(
     theme: &Theme,
 ) {
     modal.install_btn_rects.clear();
+    modal.uninstall_btn_rects.clear();
     modal.modal_rect = None;
 
     if let Some(inst) = modal.installing.clone() {
@@ -194,7 +200,8 @@ pub fn render_gspace_modal(
         let (r, g, b) = m.accent_rgb;
         let icon_color = Color::Rgb(r, g, b);
 
-        let (btn_label, btn_style) = if installed && mcp_enabled {
+        let selected = idx == modal.selected_idx;
+        let (btn_label, btn_style) = if installed && (!m.is_mcp || mcp_enabled) {
             (
                 format!(" ✓ Installed {pulse} "),
                 Style::default()
@@ -202,7 +209,7 @@ pub fn render_gspace_modal(
                     .bg(Color::Rgb(115, 218, 202))
                     .add_modifier(Modifier::BOLD),
             )
-        } else if installed {
+        } else if installed && m.is_mcp {
             (
                 " ⚡ Enable MCP ".to_string(),
                 Style::default()
@@ -220,7 +227,17 @@ pub fn render_gspace_modal(
             )
         };
 
+        let marker = if selected { "▸ " } else { "  " };
+        let display_version = g_code_core::load_gmodule_manifest(paths, m.name)
+            .map(|man| man.tag.trim_start_matches('v').to_string())
+            .unwrap_or_else(|| m.version.to_string());
         let header_line = Line::from(vec![
+            Span::styled(
+                marker,
+                Style::default()
+                    .fg(Color::Rgb(125, 207, 255))
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!(" {} ", m.icon),
                 Style::default()
@@ -235,7 +252,7 @@ pub fn render_gspace_modal(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("v{}", m.version),
+                format!("v{display_version}"),
                 Style::default().fg(Color::Rgb(140, 150, 195)),
             ),
         ]);
@@ -245,8 +262,29 @@ pub fn render_gspace_modal(
         );
 
         let btn_w = btn_label.chars().count() as u16;
-        if list_area.width > btn_w + 4 {
-            let btn_rect = Rect::new(list_area.x + list_area.width - btn_w, y, btn_w, 1);
+        let uninstall_label = " ✕ Uninstall ";
+        let uninstall_w = uninstall_label.chars().count() as u16;
+        let mut right_edge = list_area.x + list_area.width;
+
+        if installed && list_area.width > btn_w + uninstall_w + 8 {
+            right_edge = right_edge.saturating_sub(uninstall_w);
+            let un_rect = Rect::new(right_edge, y, uninstall_w, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    uninstall_label,
+                    Style::default()
+                        .fg(Color::Rgb(247, 118, 142))
+                        .bg(Color::Rgb(42, 24, 34))
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                un_rect,
+            );
+            modal.uninstall_btn_rects.push((un_rect, idx));
+            right_edge = right_edge.saturating_sub(1);
+        }
+
+        if list_area.width > btn_w + 6 {
+            let btn_rect = Rect::new(right_edge.saturating_sub(btn_w), y, btn_w, 1);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(btn_label, btn_style))),
                 btn_rect,
@@ -282,15 +320,26 @@ pub fn render_gspace_modal(
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
-                "Enter / i",
+                "↑/↓",
                 Style::default()
                     .fg(Color::Rgb(125, 207, 255))
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(" Select · ", Style::default().fg(Color::Rgb(140, 150, 195))),
             Span::styled(
-                " Install & enable · ",
-                Style::default().fg(Color::Rgb(140, 150, 195)),
+                "Enter/i",
+                Style::default()
+                    .fg(Color::Rgb(125, 207, 255))
+                    .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(" Install · ", Style::default().fg(Color::Rgb(140, 150, 195))),
+            Span::styled(
+                "d",
+                Style::default()
+                    .fg(Color::Rgb(247, 118, 142))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Uninstall · ", Style::default().fg(Color::Rgb(140, 150, 195))),
             Span::styled(
                 "Esc",
                 Style::default()
@@ -370,20 +419,20 @@ pub fn render_gspace_installing_fullscreen(
             } else if space_hash(mid_x, y.wrapping_add(419)) % 120 == 0 {
                 let c = star_color(col, row, tick);
                 let ch = match space_hash(mid_x, y.wrapping_add(73)) % 3 {
-                    0 => '*',
-                    1 => '+',
-                    _ => '·',
+                    0 => "*",
+                    1 => "+",
+                    _ => "·",
                 };
-                spans.push(Span::styled(ch.to_string(), Style::default().fg(c).bg(bg)));
+                spans.push(Span::styled(ch, Style::default().fg(c).bg(bg)));
             } else if space_hash(far_x, y.wrapping_add(17)) % 55 == 0 {
                 let lum = 95 + (space_hash(far_x, y) % 75) as u8;
                 let ch = if space_hash(far_x, y.wrapping_add(31)) % 2 == 0 {
-                    '.'
+                    "."
                 } else {
-                    '·'
+                    "·"
                 };
                 spans.push(Span::styled(
-                    ch.to_string(),
+                    ch,
                     Style::default()
                         .fg(Color::Rgb(lum, lum.saturating_add(8), lum.saturating_add(28)))
                         .bg(bg),
@@ -510,11 +559,16 @@ pub fn render_gspace_installing_fullscreen(
         GSpaceInstallStage::Downloading { asset_name, .. } => format!("Downloading {asset_name}"),
         _ => format!("Downloading {}", inst.module_name),
     };
+    let final_step_label = if inst.module_name == "g-hub" {
+        "Creating Desktop shortcut"
+    } else {
+        "Enabling MCP server"
+    };
     let steps = [
         ("◎", "Connecting to GitHub"),
         ("↓", download_detail.as_str()),
         ("◈", "Installing to g-space"),
-        ("✦", "Enabling MCP server"),
+        ("✦", final_step_label),
     ];
     for (idx, (icon, label)) in steps.iter().enumerate() {
         let (marker, color) = if is_done || (failed_msg.is_none() && idx < active_step) {
