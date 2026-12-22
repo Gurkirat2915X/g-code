@@ -368,6 +368,36 @@ async fn delete_session(
 }
 
 #[tauri::command]
+async fn pick_folder() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let out = tokio::task::spawn_blocking(|| {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; \
+                $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                $d.Description = 'Select workspace folder'; \
+                $d.ShowNewFolderButton = $true; \
+                if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }";
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Sta", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.output()
+        })
+        .await
+        .map_err(|e| format!("Folder picker failed: {e}"))?
+        .map_err(|e| format!("Could not launch folder picker: {e}"))?;
+        let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok((!selected.is_empty()).then_some(selected));
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
 async fn set_workspace(
     client: State<'_, Arc<DaemonClient>>,
     cwd: String,
@@ -554,6 +584,7 @@ fn main() {
             get_hub_state,
             load_session,
             delete_session,
+            pick_folder,
             set_workspace,
             rollback_checkpoint,
             new_session,

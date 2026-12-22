@@ -868,14 +868,18 @@ impl DaemonState {
     }
 
     async fn uninstall_module(&self, module_name: &str) -> Result<(), String> {
+        // Disconnect running MCP child first so Windows releases the lock on `<name>.exe`.
+        let mut config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
+        config.mcp.servers.remove(module_name);
+        let _ = config.save_to_path(&self.paths.config_file());
+        self.mcp.shutdown_all().await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
         let dir = self.paths.gspace_module_dir(module_name);
         if dir.exists() {
             fs::remove_dir_all(&dir)
                 .map_err(|e| format!("Failed removing `{module_name}`: {e}"))?;
         }
-        let mut config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
-        config.mcp.servers.remove(module_name);
-        let _ = config.save_to_path(&self.paths.config_file());
         let cwd = self
             .active_cwd
             .lock()

@@ -132,7 +132,9 @@ export default function GSpaceOverlay({
           </h2>
           <p className="mt-1 font-mono-code text-[11.5px] text-text-muted">
             {error
-              ? "Check network or GitHub release status"
+              ? isInstall
+                ? "Check network or GitHub release status"
+                : "Close any running instance and try again"
               : done
                 ? isInstall
                   ? "Ready to use across G-HUB & g-code TUI"

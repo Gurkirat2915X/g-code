@@ -125,6 +125,11 @@ export async function deleteHubSession(sessionId: string): Promise<void> {
   await invoke("delete_session", { sessionId });
 }
 
+export async function pickHubFolder(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string | null>("pick_folder");
+}
+
 export async function setHubWorkspace(cwd: string): Promise<string> {
   return invoke<string>("set_workspace", { cwd });
 }

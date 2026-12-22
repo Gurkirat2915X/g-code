@@ -27,7 +27,7 @@ import GSpaceOverlay, { type GSpaceOpMode } from "./GSpaceOverlay";
 import Markdown from "./Markdown";
 import Modals from "./Modals";
 import { SLASH_COMMANDS, useHubStore, type HubSection } from "./store";
-import type { HubPromptImage } from "./bridge";
+import { pickHubFolder, type HubPromptImage } from "./bridge";
 
 const NAV_ITEMS: { id: HubSection; label: string; icon: typeof MessageSquare }[] = [
   { id: "chat", label: "Chat", icon: MessageSquare },
@@ -72,6 +72,13 @@ function formatCompact(n: number): string {
     return k >= 100 || k % 1 === 0 ? `${Math.round(k)}k` : `${k.toFixed(1)}k`;
   }
   return String(n);
+}
+
+function formatSessionTitle(raw: string): string {
+  const cleaned = raw.replace(/\s+/g, " ").replace(/^["'`]+|["'`]+$/g, "").trim();
+  if (!cleaned) return "New conversation";
+  const capped = cleaned.length > 42 ? `${cleaned.slice(0, 41).trimEnd()}…` : cleaned;
+  return capped.charAt(0).toUpperCase() + capped.slice(1);
 }
 
 export default function App() {
@@ -238,7 +245,7 @@ export default function App() {
   const shortModel = model.includes("/") ? model.split("/").pop()! : model;
   const folderName = workspaceCwd.split(/[/\\]/).filter(Boolean).pop() || workspaceCwd;
   const filteredSessions = sessions.filter((s) =>
-    section === "chat" ? s.mode === "chat" : s.mode === "code"
+    section === "chat" ? !s.cwd || s.mode === "chat" : s.mode === "code"
   );
   const starters = section === "chat" ? CHAT_STARTERS : CODE_STARTERS;
   const ctxPct = Math.min(100, Math.round((usedTokens / Math.max(1, contextWindow)) * 100));
@@ -623,7 +630,7 @@ export default function App() {
                                 className="min-w-0 flex-1 truncate text-left"
                                 title={s.title}
                               >
-                                {s.title}
+                                {formatSessionTitle(s.title)}
                               </button>
                               <button
                                 onClick={() => void removeSession(s.id)}
@@ -658,7 +665,7 @@ export default function App() {
                     className="min-w-0 flex-1 truncate text-left"
                     title={s.title}
                   >
-                    {s.title}
+                    {formatSessionTitle(s.title)}
                   </button>
                   <button
                     onClick={() => void removeSession(s.id)}
@@ -759,9 +766,9 @@ export default function App() {
 
         {section === "gspace" ? (
           <div className="relative z-10 flex-1 overflow-y-auto px-8 py-10">
-            <div className="mx-auto max-w-[780px]">
+            <div className="mx-auto flex max-w-[780px] flex-col">
               {/* Cosmic Store Header Banner */}
-              <div className="relative overflow-hidden rounded-2xl border border-border bg-gradient-to-br from-surface/95 via-chrome/90 to-[#1a1533]/85 p-6 backdrop-blur-md">
+              <div className="relative shrink-0 overflow-hidden rounded-2xl border border-border bg-gradient-to-br from-surface/95 via-chrome/90 to-[#1a1533]/85 p-6 backdrop-blur-md">
                 <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-violet/15 blur-3xl" />
                 <div className="pointer-events-none absolute -bottom-10 left-10 h-32 w-32 rounded-full bg-cyan/10 blur-2xl" />
                 <div className="relative flex flex-wrap items-center justify-between gap-4">
@@ -803,7 +810,7 @@ export default function App() {
                 {modules.map((m) => (
                   <div
                     key={m.name}
-                    className="group relative flex flex-wrap items-center justify-between gap-5 overflow-hidden rounded-2xl border border-border bg-surface/85 px-5 py-4.5 backdrop-blur-sm transition hover:border-cyan/35 hover:bg-surface"
+                    className="group relative flex shrink-0 flex-wrap items-center justify-between gap-5 overflow-hidden rounded-2xl border border-border bg-surface/85 px-5 py-4.5 backdrop-blur-sm transition hover:border-cyan/35 hover:bg-surface sm:flex-nowrap"
                   >
                     <div className="flex min-w-0 items-start gap-4">
                       <div className="mt-0.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-cyan/30 bg-gradient-to-br from-cyan/15 to-violet/10 text-cyan shadow-[0_0_16px_rgba(125,207,255,0.12)]">
@@ -1193,12 +1200,31 @@ export default function App() {
             <h2 className="text-[14px] font-semibold text-text">
               Open Workspace Folder
             </h2>
-            <input
-              value={workspaceInput}
-              onChange={(e) => setWorkspaceInput(e.target.value)}
-              placeholder="C:\Github\my-project"
-              className="mt-3 w-full rounded-lg border border-border bg-chrome px-3 py-2 font-mono-code text-[12.5px] text-text outline-none focus:border-cyan/50"
-            />
+            <div className="mt-3 flex gap-2">
+              <input
+                value={workspaceInput}
+                onChange={(e) => setWorkspaceInput(e.target.value)}
+                placeholder="C:\Github\my-project"
+                className="min-w-0 flex-1 rounded-lg border border-border bg-chrome px-3 py-2 font-mono-code text-[12.5px] text-text outline-none focus:border-cyan/50"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const picked = await pickHubFolder();
+                    if (picked) {
+                      setWorkspaceInput(picked);
+                      setWorkspaceError("");
+                    }
+                  } catch (err) {
+                    setWorkspaceError(String(err));
+                  }
+                }}
+                className="shrink-0 rounded-lg border border-cyan/35 bg-cyan/10 px-3 py-2 text-[12px] font-semibold text-cyan transition hover:bg-cyan/20"
+              >
+                Browse…
+              </button>
+            </div>
             {workspaceError && (
               <p className="mt-2 text-[12px] text-rose">{workspaceError}</p>
             )}
