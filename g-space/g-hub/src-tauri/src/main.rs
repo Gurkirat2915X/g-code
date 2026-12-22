@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +32,7 @@ struct DaemonClient {
     http: reqwest::Client,
     active: Mutex<Option<ServerInfo>>,
     connect_lock: tokio::sync::Mutex<()>,
+    spawned_by_us: AtomicBool,
 }
 
 impl Default for DaemonClient {
@@ -43,6 +45,7 @@ impl Default for DaemonClient {
             http,
             active: Mutex::new(None),
             connect_lock: tokio::sync::Mutex::new(()),
+            spawned_by_us: AtomicBool::new(false),
         }
     }
 }
@@ -191,6 +194,7 @@ impl DaemonClient {
         }
 
         spawn_daemon()?;
+        self.spawned_by_us.store(true, Ordering::SeqCst);
         for _ in 0..50 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some(info) = read_server_info()
@@ -456,8 +460,9 @@ async fn send_prompt(
 fn main() {
     let client = Arc::new(DaemonClient::default());
     let sse_client = Arc::clone(&client);
+    let exit_client = Arc::clone(&client);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(client)
         .setup(move |app| {
             spawn_sse_forwarder(app.handle().clone(), sse_client);
@@ -477,6 +482,26 @@ fn main() {
             auto_update_gspace_modules,
             send_prompt,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running g-hub");
+        .build(tauri::generate_context!())
+        .expect("error while building g-hub");
+
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::Exit = event
+            && exit_client.spawned_by_us.load(Ordering::SeqCst)
+            && let Some(info) = exit_client.active.lock().ok().and_then(|g| g.clone())
+        {
+            let url = format!("{}/v1/shutdown", info.url.trim_end_matches('/'));
+            let token = info.token;
+            let http = exit_client.http.clone();
+            let _ = tauri::async_runtime::block_on(async move {
+                let _ = http
+                    .post(&url)
+                    .timeout(Duration::from_millis(750))
+                    .bearer_auth(&token)
+                    .json(&json!({}))
+                    .send()
+                    .await;
+            });
+        }
+    });
 }

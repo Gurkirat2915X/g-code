@@ -102,13 +102,30 @@ pub fn remove_from_path_value(existing: &str, dir: &Path) -> String {
         .join(";")
 }
 
-/// Removes leftover `*.old` binaries from a prior in-place self-update.
+/// Removes leftover `*.old*` binaries from prior in-place self-updates.
 pub fn cleanup_stale_old_binary(paths: &AppPaths) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = fs::remove_file(sibling_with_suffix(&exe, ".old"));
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.to_path_buf());
     }
-    let installed_old = sibling_with_suffix(&paths.install_dir.join(exe_filename()), ".old");
-    let _ = fs::remove_file(installed_old);
+    if !dirs.iter().any(|d| d == &paths.install_dir) {
+        dirs.push(paths.install_dir.clone());
+    }
+    let exe_name = exe_filename();
+    let old_prefix = format!("{exe_name}.old");
+    for dir in dirs {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&old_prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
 }
 
 /// Prompts once on standalone Windows first-boot if the binary is not already running from its installed path.
@@ -236,9 +253,16 @@ pub fn swap_running_exe(target_exe: &Path, new_binary_src: &Path) -> io::Result<
     }
 
     if target_exe.exists() {
-        let old_exe = sibling_with_suffix(target_exe, ".old");
+        let mut old_exe = sibling_with_suffix(target_exe, ".old");
         let _ = fs::remove_file(&old_exe);
-        fs::rename(target_exe, &old_exe)?;
+        if fs::rename(target_exe, &old_exe).is_err() {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            old_exe = sibling_with_suffix(target_exe, &format!(".old.{}.{ms}", std::process::id()));
+            fs::rename(target_exe, &old_exe)?;
+        }
         if let Err(err) = fs::rename(&staged, target_exe) {
             let _ = fs::rename(&old_exe, target_exe);
             let _ = fs::remove_file(&staged);
