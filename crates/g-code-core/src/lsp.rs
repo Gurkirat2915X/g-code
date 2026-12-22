@@ -151,6 +151,11 @@ fn query_stdio_lsp(
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     if bin == "typescript-language-server" {
         cmd.arg("--stdio");
     }

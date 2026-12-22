@@ -239,6 +239,7 @@ pub async fn run_tui(
 
         if !opts.disable_update_check {
             spawn_update_check(&http_pool, &update_tx, false);
+            spawn_gspace_auto_update(&http_pool, state.paths.clone());
         }
 
         let (term_tx, mut term_rx) = mpsc::unbounded_channel();
@@ -1479,6 +1480,7 @@ fn dispatch_submit_action_from_queue(
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let mut agent_cfg = AgentConfig::new(model, system_prompt);
         agent_cfg.max_steps = state.config.max_steps;
+        agent_cfg.chat_only = state.chat_mode;
         agent_cfg.global_skills_dir = Some(state.paths.skills_dir());
         agent_cfg.mcp_manager = Some(Arc::clone(&state.mcp));
         agent_cfg.http_pool = Some(http_pool.clone());
@@ -1926,6 +1928,13 @@ fn enable_gmodule_mcp(
     state: &mut AppState,
     mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
 ) -> Result<(), String> {
+    if module_name == "g-hub" {
+        state.push_system_notice(format!(
+            "Installed `g-hub` desktop app ({}). Launch it anytime.",
+            bin_path.display()
+        ));
+        return Ok(());
+    }
     state.config.mcp.servers.insert(
         module_name.to_string(),
         McpServerConfig {
@@ -1960,8 +1969,13 @@ fn trigger_gspace_install(
     };
     let bin = state.paths.gspace_module_bin(spec.name);
     if bin.exists() {
-        if !state.config.mcp.servers.contains_key(spec.name) {
+        if spec.name != "g-hub" && !state.config.mcp.servers.contains_key(spec.name) {
             let _ = enable_gmodule_mcp(spec.name, &bin, state, mcp_tx);
+        } else if spec.name == "g-hub" {
+            state.push_system_notice(format!(
+                "`g-hub` is already installed at {}.",
+                bin.display()
+            ));
         }
         return;
     }
@@ -2436,6 +2450,19 @@ fn ensure_catalog_loaded(
             .await
             .map_err(|e| e.to_string());
         let _ = tx.send((name_owned, result));
+    });
+}
+
+fn spawn_gspace_auto_update(pool: &HttpPool, paths: AppPaths) {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let _ = g_code_core::auto_update_installed_gmodules(
+            &pool,
+            &paths,
+            &["g-code-browser", "g-hub"],
+            Some(DEFAULT_RELEASE_REPO),
+        )
+        .await;
     });
 }
 

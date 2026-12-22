@@ -81,6 +81,11 @@ fn run_hook_list(cmds: &[String], cwd: &Path, env_pairs: &[(&str, &str)]) -> Hoo
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("powershell");
             c.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
             c
         } else {
             let mut c = Command::new("sh");

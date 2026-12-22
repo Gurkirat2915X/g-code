@@ -20,13 +20,22 @@ pub struct GModuleSpec {
 }
 
 /// Built-in catalog of official `g-space / modules`.
-pub const GSPACE_MODULES: &[GModuleSpec] = &[GModuleSpec {
-    name: "g-code-browser",
-    version: "0.1.0",
-    icon: "◎",
-    accent_rgb: (125, 207, 255),
-    summary: "Lets the agent open websites, click buttons, check console errors, and take screenshots.",
-}];
+pub const GSPACE_MODULES: &[GModuleSpec] = &[
+    GModuleSpec {
+        name: "g-code-browser",
+        version: "0.1.0",
+        icon: "◎",
+        accent_rgb: (125, 207, 255),
+        summary: "Lets the agent open websites, click buttons, check console errors, and take screenshots.",
+    },
+    GModuleSpec {
+        name: "g-hub",
+        version: "0.1.0",
+        icon: "◈",
+        accent_rgb: (187, 154, 247),
+        summary: "Desktop GUI app for g-code (Chat, g-code, g-space) that connects to `g-code serve`.",
+    },
+];
 
 /// Active full-screen install overlay state.
 #[derive(Debug, Clone)]

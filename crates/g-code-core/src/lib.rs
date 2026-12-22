@@ -22,6 +22,7 @@ pub mod provider;
 pub mod repomap;
 pub mod rules;
 pub mod sandbox;
+pub mod server;
 pub mod services;
 pub mod skills;
 pub mod snapshot;
@@ -54,7 +55,9 @@ pub use config::{
 };
 pub use diagnostics::{run_quick_diagnostics, supports_diagnostics_ext};
 pub use gspace::{
-    GSpaceInstallStage, expected_gmodule_asset_names, install_gmodule_from_github,
+    GModuleManifest, GModuleUpdateInfo, GSpaceInstallStage, auto_update_installed_gmodules,
+    check_gmodule_updates, expected_gmodule_asset_names, gmodule_manifest_path,
+    install_gmodule_from_github, load_gmodule_manifest, save_gmodule_manifest,
 };
 pub use hashline::{HashlineEdit, apply_hashline_edits, file_tag, format_hashlines, line_hash};
 pub use hooks::{HookConfig, HookOutcome, run_event_hooks, run_post_tool_hooks, run_pre_tool_hooks};

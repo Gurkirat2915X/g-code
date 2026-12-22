@@ -1,0 +1,151 @@
+@import "tailwindcss";
+
+@theme {
+  /* Matched directly to g-code TUI deep-space Tokyo Night palette */
+  --color-chrome: #090b16;
+  --color-canvas: #0d1020;
+  --color-surface: #13172b;
+  --color-surface-hover: #191f38;
+  --color-surface-active: #202744;
+  --color-border: rgba(162, 172, 212, 0.13);
+  --color-border-strong: rgba(125, 207, 255, 0.34);
+  --color-text: #d2daf8;
+  --color-text-secondary: #9aa5ce;
+  --color-text-muted: #7a86b3;
+  --color-cyan: #7dcfff;
+  --color-violet: #bb9af7;
+  --color-teal: #73daca;
+  --color-gold: #e0af68;
+  --color-rose: #f7768e;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--color-canvas);
+  color: var(--color-text);
+  font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-code {
+  font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+}
+
+::selection {
+  background: rgba(125, 207, 255, 0.24);
+  color: #ffffff;
+}
+
+textarea,
+input {
+  caret-color: var(--color-cyan);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(125, 140, 195, 0.25);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(125, 207, 255, 0.42);
+}
+
+.composer-box {
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.composer-box:focus-within {
+  border-color: rgba(125, 207, 255, 0.48);
+  background: #151a30;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+
+.gcode-ascii-logo {
+  background: linear-gradient(
+    90deg,
+    #7dcfff 0%,
+    #bb9af7 24%,
+    #f7768e 44%,
+    #f2f7ff 50%,
+    #7aa2f7 58%,
+    #7dcfff 78%,
+    #bb9af7 100%
+  );
+  background-size: 260% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: gcode-nebula-wave 5.5s linear infinite;
+}
+
+@keyframes gcode-nebula-wave {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 260% 50%;
+  }
+}
+
+.splash-reveal {
+  clip-path: inset(0 100% 0 0);
+  animation:
+    gcode-nebula-wave 5.5s linear infinite,
+    splash-sweep 700ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes splash-sweep {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+.splash-subtitle {
+  opacity: 0;
+  transform: translateY(4px);
+  animation: splash-fade-up 450ms ease 420ms forwards;
+}
+
+@keyframes splash-fade-up {
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.gspace-indeterminate {
+  background: linear-gradient(90deg, #7dcfff, #bb9af7, #f7768e, #7dcfff);
+  background-size: 200% 100%;
+  animation:
+    gcode-nebula-wave 1.8s linear infinite,
+    gspace-slide 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes gspace-slide {
+  from {
+    transform: translateX(-35%);
+  }
+  to {
+    transform: translateX(85%);
+  }
+}

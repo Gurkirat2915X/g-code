@@ -48,6 +48,8 @@ pub struct AgentConfig {
     pub hooks: crate::hooks::HookConfig,
     pub trace: Option<crate::trace::TraceWriter>,
     pub is_subagent: bool,
+    /// When `true`, restricts the agent to chat-only tools (`web_search`, `web_fetch`, `wait`).
+    pub chat_only: bool,
 }
 
 impl AgentConfig {
@@ -69,6 +71,7 @@ impl AgentConfig {
             hooks: crate::hooks::HookConfig::default(),
             trace: None,
             is_subagent: false,
+            chat_only: false,
         }
     }
 }
@@ -170,7 +173,15 @@ pub async fn run_agent_loop(
     tx: mpsc::UnboundedSender<AgentUiEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let mut registry = ToolRegistry::new(tool_definitions());
+    let base_defs = if config.chat_only {
+        tool_definitions()
+            .into_iter()
+            .filter(|d| is_chat_only_tool(&d.name))
+            .collect()
+    } else {
+        tool_definitions()
+    };
+    let mut registry = ToolRegistry::new(base_defs);
     registry.extend_deferred(config.deferred_tools.clone());
 
     let mut last_input_tokens: u64 = 0;
@@ -728,6 +739,23 @@ pub async fn run_agent_loop(
                 );
                 continue;
             }
+            if config.chat_only && !is_chat_only_tool(name) {
+                emit_tool_result(
+                    call_id,
+                    name,
+                    ToolExecutionOutput::err(
+                        name,
+                        format!(
+                            "Tool `{name}` is disabled in Chat mode. Switch to coding mode with /code."
+                        ),
+                    ),
+                    &cwd,
+                    config.trace.as_ref(),
+                    &mut history,
+                    &tx,
+                );
+                continue;
+            }
             if name == "task_control" {
                 let out = handle_task_control(arguments, &mut bg_subagents).await;
                 emit_tool_result(
@@ -1207,7 +1235,17 @@ fn create_temp_worktree(cwd: &PathBuf, call_id: &str) -> Option<PathBuf> {
     if let Some(parent) = wt_dir.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let status = std::process::Command::new("git")
+    let mut add_cmd = std::process::Command::new("git");
+    add_cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        add_cmd.creation_flags(0x0800_0000);
+    }
+    let status = add_cmd
         .arg("-C")
         .arg(cwd)
         .args(["worktree", "add", "--detach"])
@@ -1222,7 +1260,14 @@ fn create_temp_worktree(cwd: &PathBuf, call_id: &str) -> Option<PathBuf> {
 }
 
 fn cleanup_temp_worktree(cwd: &PathBuf, wt_dir: &PathBuf) -> String {
-    let diff_stat = std::process::Command::new("git")
+    let mut stat_cmd = std::process::Command::new("git");
+    stat_cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        stat_cmd.creation_flags(0x0800_0000);
+    }
+    let diff_stat = stat_cmd
         .arg("-C")
         .arg(wt_dir)
         .args(["status", "--short"])
@@ -1230,7 +1275,17 @@ fn cleanup_temp_worktree(cwd: &PathBuf, wt_dir: &PathBuf) -> String {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    let _ = std::process::Command::new("git")
+    let mut rm_cmd = std::process::Command::new("git");
+    rm_cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        rm_cmd.creation_flags(0x0800_0000);
+    }
+    let _ = rm_cmd
         .arg("-C")
         .arg(cwd)
         .args(["worktree", "remove", "--force"])
@@ -1419,6 +1474,11 @@ async fn handle_task_control(
             format!("Unknown action `{other}`. Use `list`, `output`, or `stop`."),
         ),
     }
+}
+
+/// Returns `true` for tools allowed in lightweight Chat mode (no filesystem or shell access).
+pub fn is_chat_only_tool(name: &str) -> bool {
+    matches!(name, "web_search" | "web_fetch" | "wait")
 }
 
 fn is_parallel_read_only_subagent(args: &Value) -> bool {

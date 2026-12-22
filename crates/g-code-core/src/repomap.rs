@@ -88,7 +88,13 @@ pub fn build_repo_map(root: &Path, max_bytes: usize) -> Option<String> {
 }
 
 fn read_dirty_files(root: &Path) -> Vec<String> {
-    let Ok(output) = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(output) = cmd
         .arg("-C")
         .arg(root)
         .args(["status", "--porcelain=v1"])

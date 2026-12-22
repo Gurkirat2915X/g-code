@@ -63,6 +63,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/image", "Attach an image file (/image <path>, Alt+V, or drag-drop)"),
     ("/whatsnew", "Show What's New release notes for this version"),
     ("/secret", "Toggle Secret Mode (stealth theme, no saving)"),
+    ("/chat", "Switch to simple Chat mode (web/chat tools only)"),
+    ("/code", "Switch back to full g-code coding mode"),
     ("/sound", "Toggle notification sounds (/sound [on|off|test|status])"),
     ("/undo", "Undo last turn and restore files from shadow git snapshot"),
     ("/redo", "Redo an undone turn and restore snapshot"),
@@ -359,6 +361,7 @@ pub struct AppState {
     pub scroll_from_bottom: u16,
     pub max_scroll: u16,
     pub show_thinking: bool,
+    pub chat_mode: bool,
     /// Per-entry scroll offset (lines from top) for expanded thinking blocks; `None` = auto-follow bottom.
     pub thinking_scrolls: std::collections::HashMap<usize, usize>,
     pub is_streaming: bool,
@@ -496,6 +499,7 @@ impl AppState {
             scroll_from_bottom: 0,
             max_scroll: 0,
             show_thinking: false,
+            chat_mode: false,
             thinking_scrolls: std::collections::HashMap::new(),
             is_streaming: false,
             tick_count: 0,
@@ -1856,6 +1860,8 @@ impl AppState {
                     | "/modules"
                     | "/checkpoints"
                     | "/rollback"
+                    | "/chat"
+                    | "/code"
                     | "/skills"
                     | "/mcp"
                     | "/todos"
@@ -2022,7 +2028,7 @@ impl AppState {
             }
         }
 
-        if !cfg!(test) && !self.secret_mode {
+        if !cfg!(test) && !self.secret_mode && !self.chat_mode {
             let tree_sha = self.snapshots.capture(Path::new(&self.current_cwd));
             if self.undo_stack.len() >= 20 {
                 self.undo_stack.remove(0);
@@ -2437,6 +2443,14 @@ impl AppState {
             "/compact" => return self.handle_compact_command(arg),
             "/thinking" => self.toggle_thinking(),
             "/secret" => self.toggle_secret_mode(),
+            "/chat" => {
+                self.chat_mode = true;
+                self.push_system("Switched to Chat mode (restricted to chat/web tools only). Type /code to return.");
+            }
+            "/code" => {
+                self.chat_mode = false;
+                self.push_system("Switched to g-code mode (full coding tools enabled).");
+            }
             "/sound" => self.handle_sound_command(arg),
             "/undo" => self.handle_undo_command(),
             "/checkpoints" | "/rollback" => {

@@ -238,6 +238,8 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
 
     let brand = if state.secret_mode {
         " g-code · secret "
+    } else if state.chat_mode {
+        " ✦ g-code · chat "
     } else {
         " ✦ g-code "
     };

@@ -31,7 +31,13 @@ pub fn run_quick_diagnostics(workspace_cwd: &Path, edited_path: &Path) -> Option
         _ => return None,
     };
 
-    let output = Command::new(program)
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .args(&args)
         .current_dir(workspace_cwd)
         .output()

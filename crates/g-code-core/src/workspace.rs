@@ -175,7 +175,13 @@ pub fn build_agent_system_prompt_with_extras(
 }
 
 fn read_git_status(cwd: &Path) -> (Option<String>, usize) {
-    let Ok(output) = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(output) = cmd
         .arg("-C")
         .arg(cwd)
         .args(["status", "--short", "-b", "--porcelain=v1"])

@@ -3,7 +3,57 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+fn silent_git() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn is_unsafe_system_dir(workspace_cwd: &Path) -> bool {
+    let lower = workspace_cwd
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Skip bare drive roots (e.g. C:) and Windows / Program Files trees
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            return true;
+        }
+        if trimmed == "c:\\windows"
+            || trimmed.starts_with("c:\\windows\\")
+            || trimmed == "c:\\program files"
+            || trimmed.starts_with("c:\\program files\\")
+            || trimmed == "c:\\program files (x86)"
+            || trimmed.starts_with("c:\\program files (x86)\\")
+        {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if matches!(
+            trimmed,
+            "" | "/usr" | "/etc" | "/var" | "/bin" | "/sbin" | "/lib" | "/system"
+        ) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Manages an isolated shadow git directory under `<data_dir>/snapshots/<workspace_hash>`.
 #[derive(Debug, Clone)]
@@ -22,7 +72,7 @@ impl SnapshotStore {
     }
 
     fn ensure_init(&self, workspace_cwd: &Path) -> Option<PathBuf> {
-        if !workspace_cwd.is_dir() {
+        if !workspace_cwd.is_dir() || is_unsafe_system_dir(workspace_cwd) {
             return None;
         }
         let git_dir = self.shadow_git_dir(workspace_cwd);
@@ -30,7 +80,7 @@ impl SnapshotStore {
             return Some(git_dir);
         }
         fs::create_dir_all(&git_dir).ok()?;
-        let status = Command::new("git")
+        let status = silent_git()
             .args(["init", "--bare", "--quiet"])
             .arg(&git_dir)
             .status()
@@ -38,12 +88,12 @@ impl SnapshotStore {
         if !status.success() {
             return None;
         }
-        let _ = Command::new("git")
+        let _ = silent_git()
             .arg("--git-dir")
             .arg(&git_dir)
             .args(["config", "core.autocrlf", "false"])
             .status();
-        let _ = Command::new("git")
+        let _ = silent_git()
             .arg("--git-dir")
             .arg(&git_dir)
             .args(["config", "core.longpaths", "true"])
@@ -54,7 +104,7 @@ impl SnapshotStore {
     /// Captures the current workspace state into the shadow git index and returns its tree SHA.
     pub fn capture(&self, workspace_cwd: &Path) -> Option<String> {
         let git_dir = self.ensure_init(workspace_cwd)?;
-        let add_ok = Command::new("git")
+        let add_ok = silent_git()
             .arg("--git-dir")
             .arg(&git_dir)
             .arg("--work-tree")
@@ -66,7 +116,14 @@ impl SnapshotStore {
         if !add_ok {
             return None;
         }
-        let out = Command::new("git")
+        let mut write_cmd = Command::new("git");
+        write_cmd.stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            write_cmd.creation_flags(0x0800_0000);
+        }
+        let out = write_cmd
             .arg("--git-dir")
             .arg(&git_dir)
             .arg("--work-tree")
@@ -87,7 +144,13 @@ impl SnapshotStore {
         if !git_dir.join("HEAD").exists() {
             return Err("No snapshot store initialized for this workspace.".into());
         }
-        let read_out = Command::new("git")
+        let mut read_cmd = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            read_cmd.creation_flags(0x0800_0000);
+        }
+        let read_out = read_cmd
             .arg("--git-dir")
             .arg(&git_dir)
             .arg("--work-tree")
@@ -101,7 +164,13 @@ impl SnapshotStore {
                 String::from_utf8_lossy(&read_out.stderr).trim()
             ));
         }
-        let checkout_out = Command::new("git")
+        let mut checkout_cmd = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            checkout_cmd.creation_flags(0x0800_0000);
+        }
+        let checkout_out = checkout_cmd
             .arg("--git-dir")
             .arg(&git_dir)
             .arg("--work-tree")

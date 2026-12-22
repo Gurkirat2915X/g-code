@@ -27,6 +27,9 @@ enum CliAction {
     Install,
     Uninstall,
     Setup,
+    Serve {
+        port: u16,
+    },
     Tui {
         target: Option<String>,
         secret_mode: bool,
@@ -75,6 +78,26 @@ fn parse_args(args: &[String]) -> CliAction {
         "install" => return CliAction::Install,
         "uninstall" => return CliAction::Uninstall,
         "setup" => return CliAction::Setup,
+        "serve" => {
+            let mut port = 0u16;
+            let mut j = 1;
+            while j < args.len() {
+                if args[j] == "--port"
+                    && let Some(val) = args.get(j + 1)
+                {
+                    if let Ok(p) = val.parse::<u16>() {
+                        port = p;
+                    } else {
+                        return CliAction::InvalidArg(val.clone());
+                    }
+                    j += 1;
+                } else {
+                    return CliAction::InvalidArg(args[j].clone());
+                }
+                j += 1;
+            }
+            return CliAction::Serve { port };
+        }
         "exec" => return parse_exec_args(&args[1..]),
         _ => {}
     }
@@ -243,6 +266,12 @@ async fn main() {
     let auth = AuthStore::load(&paths.auth_file()).unwrap_or_default();
 
     match action {
+        CliAction::Serve { port } => {
+            if let Err(err) = g_code_core::server::run_server(port).await {
+                eprintln!("Server error: {err}");
+                std::process::exit(1);
+            }
+        }
         CliAction::Doctor => {
             let code = doctor::run_doctor(&config, &dotenv, &auth, &paths).await;
             std::process::exit(code);

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::openai_compat::HttpPool;
 use crate::paths::AppPaths;
@@ -39,6 +39,159 @@ struct GithubAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+}
+
+/// Metadata saved next to an installed `g-space` module binary for auto-updates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GModuleManifest {
+    pub module: String,
+    pub tag: String,
+    pub asset_name: String,
+    pub size_bytes: u64,
+}
+
+/// Describes an available (or applied) update for an installed `g-space` module.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GModuleUpdateInfo {
+    pub module: String,
+    pub installed_tag: Option<String>,
+    pub latest_tag: String,
+    pub asset_name: String,
+    pub size_bytes: u64,
+}
+
+/// Path to `<data_dir>/g-space/modules/<name>/manifest.json`.
+pub fn gmodule_manifest_path(paths: &AppPaths, module_name: &str) -> PathBuf {
+    paths.gspace_module_dir(module_name).join("manifest.json")
+}
+
+/// Loads the saved manifest for an installed module, if present and valid.
+pub fn load_gmodule_manifest(paths: &AppPaths, module_name: &str) -> Option<GModuleManifest> {
+    let raw = fs::read_to_string(gmodule_manifest_path(paths, module_name)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Persists the installed release tag and asset metadata next to the module binary.
+pub fn save_gmodule_manifest(paths: &AppPaths, manifest: &GModuleManifest) -> Result<(), String> {
+    let path = gmodule_manifest_path(paths, &manifest.module);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating module dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(manifest)
+        .map_err(|e| format!("Failed serializing module manifest: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Failed writing module manifest: {e}"))?;
+    Ok(())
+}
+
+fn tag_needs_update(installed_tag: Option<&str>, latest_tag: &str) -> bool {
+    let latest = latest_tag.trim().trim_start_matches('v');
+    if latest.is_empty() {
+        return false;
+    }
+    match installed_tag {
+        Some(cur) => cur.trim().trim_start_matches('v') != latest,
+        None => true,
+    }
+}
+
+/// Fetches the latest GitHub Release metadata for `repo_slug`.
+async fn fetch_latest_release(
+    pool: &HttpPool,
+    repo_slug: &str,
+    timeout_secs: u64,
+) -> Result<GithubRelease, String> {
+    let client = pool.client();
+    let url = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .header("User-Agent", concat!("g-code/", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+
+    if resp.status() == reqwest::StatusCode::FORBIDDEN
+        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err("GitHub API rate limit reached. Try again in a few minutes.".into());
+    }
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!("No GitHub release found for `{repo_slug}`."));
+    }
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub returned HTTP {} for latest release.",
+            resp.status()
+        ));
+    }
+
+    resp.json()
+        .await
+        .map_err(|e| format!("Invalid GitHub release metadata: {e}"))
+}
+
+/// Checks installed `g-space` modules against the latest GitHub Release (single API call).
+pub async fn check_gmodule_updates(
+    pool: &HttpPool,
+    paths: &AppPaths,
+    module_names: &[&str],
+    repo: Option<&str>,
+) -> Result<Vec<GModuleUpdateInfo>, String> {
+    let installed: Vec<&str> = module_names
+        .iter()
+        .copied()
+        .filter(|name| paths.gspace_module_bin(name).exists())
+        .collect();
+    if installed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let repo_slug = repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_RELEASE_REPO);
+    let release = fetch_latest_release(pool, repo_slug, 10).await?;
+
+    let mut updates = Vec::new();
+    for name in installed {
+        let Some(asset) = pick_module_asset(&release.assets, name) else {
+            continue;
+        };
+        let manifest = load_gmodule_manifest(paths, name);
+        let installed_tag = manifest.as_ref().map(|m| m.tag.clone());
+        if tag_needs_update(installed_tag.as_deref(), &release.tag_name) {
+            updates.push(GModuleUpdateInfo {
+                module: name.to_string(),
+                installed_tag,
+                latest_tag: release.tag_name.clone(),
+                asset_name: asset.name.clone(),
+                size_bytes: asset.size,
+            });
+        }
+    }
+    Ok(updates)
+}
+
+/// Downloads and atomically installs updates for all outdated installed `g-space` modules.
+/// Returns the list of modules that were updated.
+pub async fn auto_update_installed_gmodules(
+    pool: &HttpPool,
+    paths: &AppPaths,
+    module_names: &[&str],
+    repo: Option<&str>,
+) -> Result<Vec<GModuleUpdateInfo>, String> {
+    let updates = check_gmodule_updates(pool, paths, module_names, repo).await?;
+    let mut applied = Vec::new();
+    for upd in updates {
+        if install_gmodule_from_github(pool, paths, &upd.module, repo, |_| {})
+            .await
+            .is_ok()
+        {
+            applied.push(upd);
+        }
+    }
+    Ok(applied)
 }
 
 /// Candidate GitHub Release asset filenames for `module_name` on the current platform.
@@ -112,36 +265,8 @@ pub async fn install_gmodule_from_github(
         .unwrap_or(DEFAULT_RELEASE_REPO);
 
     on_stage(GSpaceInstallStage::Connecting);
+    let release = fetch_latest_release(pool, repo_slug, 15).await?;
     let client = pool.client();
-    let url = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
-    let resp = client
-        .get(&url)
-        .timeout(Duration::from_secs(15))
-        .header("User-Agent", concat!("g-code/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
-
-    if resp.status() == reqwest::StatusCode::FORBIDDEN
-        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-    {
-        return Err("GitHub API rate limit reached. Try again in a few minutes.".into());
-    }
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(format!("No GitHub release found for `{repo_slug}`."));
-    }
-    if !resp.status().is_success() {
-        return Err(format!(
-            "GitHub returned HTTP {} for latest release.",
-            resp.status()
-        ));
-    }
-
-    let release: GithubRelease = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid GitHub release metadata: {e}"))?;
 
     let asset = pick_module_asset(&release.assets, module_name).ok_or_else(|| {
         format!(
@@ -194,6 +319,15 @@ pub async fn install_gmodule_from_github(
     fs::create_dir_all(&data_dir).map_err(|e| format!("Failed creating module data dir: {e}"))?;
 
     write_binary_atomic(&dest, &bytes)?;
+    let _ = save_gmodule_manifest(
+        paths,
+        &GModuleManifest {
+            module: module_name.to_string(),
+            tag: release.tag_name,
+            asset_name: asset.name.clone(),
+            size_bytes: bytes.len() as u64,
+        },
+    );
     Ok(dest)
 }
 
@@ -242,5 +376,13 @@ mod tests {
         ];
         let picked = pick_module_asset(&assets, "g-code-browser").expect("should match");
         assert!(picked.name.contains("g-code-browser"));
+    }
+
+    #[test]
+    fn tag_comparison_normalizes_leading_v() {
+        assert!(!tag_needs_update(Some("v0.4.2"), "v0.4.2"));
+        assert!(!tag_needs_update(Some("0.4.2"), "v0.4.2"));
+        assert!(tag_needs_update(Some("v0.4.1"), "v0.4.2"));
+        assert!(tag_needs_update(None, "v0.4.2"));
     }
 }

@@ -25,3 +25,19 @@ Before adding any heavy, optional, or external-process capability directly into 
 
 ### First `g-module`
 - **`g-space/modules/g-code-browser`** (`v0.1.0`) — standalone pure-Rust headless Edge/Chrome automation server powered by `chromiumoxide` with persistent cookies, DOM snapshots, mouse/keyboard actions, console/`4xx`/`5xx` capture, and vision-ready PNG screenshots.
+
+---
+
+## ADR-002: `g-hub` — Lightweight Desktop App (Tauri v2 + Embedded `g-code-core`)
+
+- **Status:** Accepted
+- **Date:** 2026-12-22
+
+### Context
+Most users prefer a visual desktop workspace alongside or instead of the terminal TUI, with separate **Chat**, **`g-code`** (coding agent), and **`g-space`** (modules) sections — similar to Claude Desktop.
+
+### Decision
+1. **Location & packaging:** `g-space/g-hub/` with its own version, **excluded from root `default-members`** so `g-code.exe` stays lean (`~6.6 MB`).
+2. **Runtime stack:** **Tauri v2** embedding `g-code-core` directly in Rust (`src-tauri/`) + **React + Vite + Tailwind CSS v4 + Zustand + `lucide-react`**, managed locally with **Bun** (zero Electron, zero Node runtime in production).
+3. **Shared state with TUI:** `g-hub` reads and writes the exact same `config.toml`, `auth.json`, `sessions/*.jsonl`, `MEMORY.md`, shadow-git checkpoints, and `<data_dir>/g-space/modules/` directory — so conversations and installed `g-modules` work seamlessly across both TUI and desktop.
+4. **Performance & size budget:** Pure CSS GPU-composited deep-space animations (no heavy JS canvas/WebGL frameworks), lean dependency tree, and ~8–12 MB target binary via Windows WebView2.

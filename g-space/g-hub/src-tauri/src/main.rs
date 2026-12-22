@@ -1,0 +1,471 @@
+//! Thin decoupled Tauri v2 client for the `g-code serve` localhost HTTP + SSE daemon.
+//!
+//! Zero compile-time dependency on `g-code-core`: updates to `g-code.exe` take effect
+//! automatically in `g-hub` without rebuilding `g-hub.exe`.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, State};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Deserialize)]
+struct ServerInfo {
+    url: String,
+    token: String,
+}
+
+struct DaemonClient {
+    http: reqwest::Client,
+    active: Mutex<Option<ServerInfo>>,
+}
+
+impl Default for DaemonClient {
+    fn default() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            http,
+            active: Mutex::new(None),
+        }
+    }
+}
+
+fn data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let home = std::env::var("USERPROFILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let local = std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Local"));
+        return local.join("g-code");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("g-code");
+        }
+        return home
+            .join("Library")
+            .join("Application Support")
+            .join("g-code");
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("g-code");
+        }
+        home.join(".local").join("share").join("g-code")
+    }
+}
+
+fn server_json_path() -> PathBuf {
+    data_dir().join("server.json")
+}
+
+fn read_server_info() -> Option<ServerInfo> {
+    let raw = fs::read_to_string(server_json_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn find_gcode_binary() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "g-code.exe"
+    } else {
+        "g-code"
+    };
+
+    // 1. Sibling of g-hub.exe (installed together)
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.exists() {
+            return sibling;
+        }
+    }
+
+    // 2. Standard install_dir (`%LOCALAPPDATA%\Programs\g-code\bin\g-code.exe`)
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let installed = PathBuf::from(local)
+            .join("Programs")
+            .join("g-code")
+            .join("bin")
+            .join(bin_name);
+        if installed.exists() {
+            return installed;
+        }
+    }
+
+    // 3. Fallback to PATH
+    PathBuf::from(bin_name)
+}
+
+async fn check_health(http: &reqwest::Client, info: &ServerInfo) -> bool {
+    let url = format!("{}/v1/health", info.url.trim_end_matches('/'));
+    match http
+        .get(&url)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+fn spawn_daemon() -> Result<(), String> {
+    let bin = find_gcode_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
+        .map_err(|e| format!("Failed starting `{} serve`: {e}. Install or update `g-code`.", bin.display()))?;
+    Ok(())
+}
+
+impl DaemonClient {
+    async fn ensure_connected(&self) -> Result<ServerInfo, String> {
+        if let Some(info) = self.active.lock().ok().and_then(|g| g.clone())
+            && check_health(&self.http, &info).await
+        {
+            return Ok(info);
+        }
+
+        if let Some(info) = read_server_info()
+            && check_health(&self.http, &info).await
+        {
+            if let Ok(mut g) = self.active.lock() {
+                *g = Some(info.clone());
+            }
+            return Ok(info);
+        }
+
+        spawn_daemon()?;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(info) = read_server_info()
+                && check_health(&self.http, &info).await
+            {
+                if let Ok(mut g) = self.active.lock() {
+                    *g = Some(info.clone());
+                }
+                return Ok(info);
+            }
+        }
+        Err("Timed out waiting for `g-code serve` daemon to start.".into())
+    }
+
+    async fn get_json(&self, path: &str) -> Result<Value, String> {
+        let info = self.ensure_connected().await?;
+        let url = format!("{}{path}", info.url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&info.token)
+            .send()
+            .await
+            .map_err(|e| format!("Daemon request failed: {e}"))?;
+        let status = resp.status();
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid daemon JSON: {e}"))?;
+        if !status.is_success() {
+            return Err(val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Daemon returned an error")
+                .to_string());
+        }
+        Ok(val)
+    }
+
+    async fn post_json(&self, path: &str, body: &impl Serialize) -> Result<Value, String> {
+        let info = self.ensure_connected().await?;
+        let url = format!("{}{path}", info.url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&info.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("Daemon request failed: {e}"))?;
+        let status = resp.status();
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid daemon JSON: {e}"))?;
+        if !status.is_success() {
+            return Err(val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Daemon returned an error")
+                .to_string());
+        }
+        Ok(val)
+    }
+}
+
+fn spawn_sse_forwarder(app: AppHandle, client: Arc<DaemonClient>) {
+    tauri::async_runtime::spawn(async move {
+        let sse_http = reqwest::Client::new();
+        loop {
+            let Ok(info) = client.ensure_connected().await else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            let url = format!("{}/v1/events", info.url.trim_end_matches('/'));
+            let Ok(mut resp) = sse_http
+                .get(&url)
+                .bearer_auth(&info.token)
+                .send()
+                .await
+            else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            if !resp.status().is_success() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+
+            let mut buf = String::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buf.find("\n\n") {
+                    let frame = buf[..pos].to_string();
+                    buf.drain(..pos + 2);
+                    for line in frame.lines() {
+                        if let Some(data) = line.strip_prefix("data: ")
+                            && let Ok(val) = serde_json::from_str::<Value>(data)
+                        {
+                            if val.get("type").and_then(Value::as_str) == Some("g_space_stage") {
+                                let _ = app.emit("gspace-stage", val);
+                            } else {
+                                let _ = app.emit("agent-event", val);
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+}
+
+#[tauri::command]
+async fn get_hub_state(client: State<'_, Arc<DaemonClient>>) -> Result<Value, String> {
+    client.get_json("/v1/state").await
+}
+
+#[tauri::command]
+async fn load_session(
+    client: State<'_, Arc<DaemonClient>>,
+    session_id: String,
+) -> Result<Value, String> {
+    client
+        .post_json("/v1/session/load", &json!({ "session_id": session_id }))
+        .await
+}
+
+#[tauri::command]
+async fn delete_session(
+    client: State<'_, Arc<DaemonClient>>,
+    session_id: String,
+) -> Result<(), String> {
+    let _ = client
+        .post_json("/v1/session/delete", &json!({ "session_id": session_id }))
+        .await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_workspace(
+    client: State<'_, Arc<DaemonClient>>,
+    cwd: String,
+) -> Result<String, String> {
+    let val = client
+        .post_json("/v1/workspace", &json!({ "cwd": cwd }))
+        .await?;
+    Ok(val
+        .get("cwd")
+        .and_then(Value::as_str)
+        .unwrap_or(&cwd)
+        .to_string())
+}
+
+#[tauri::command]
+async fn rollback_checkpoint(
+    client: State<'_, Arc<DaemonClient>>,
+    checkpoint_index: usize,
+) -> Result<String, String> {
+    let val = client
+        .post_json(
+            "/v1/checkpoint/rollback",
+            &json!({ "checkpoint_index": checkpoint_index }),
+        )
+        .await?;
+    Ok(val
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Checkpoint restored.")
+        .to_string())
+}
+
+#[tauri::command]
+async fn new_session(client: State<'_, Arc<DaemonClient>>) -> Result<(), String> {
+    let _ = client.post_json("/v1/session/new", &json!({})).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cancel_run(client: State<'_, Arc<DaemonClient>>) -> Result<(), String> {
+    let _ = client.post_json("/v1/cancel", &json!({})).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn approve_tool(
+    client: State<'_, Arc<DaemonClient>>,
+    id: String,
+    decision: String,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let _ = client
+        .post_json(
+            "/v1/approve",
+            &json!({ "id": id, "decision": decision, "reason": reason }),
+        )
+        .await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_gspace_module(
+    client: State<'_, Arc<DaemonClient>>,
+    module_name: String,
+) -> Result<String, String> {
+    let val = client
+        .post_json(
+            "/v1/gspace/install",
+            &json!({ "module_name": module_name }),
+        )
+        .await?;
+    Ok(val
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string())
+}
+
+#[tauri::command]
+async fn uninstall_gspace_module(
+    client: State<'_, Arc<DaemonClient>>,
+    module_name: String,
+) -> Result<(), String> {
+    let _ = client
+        .post_json(
+            "/v1/gspace/uninstall",
+            &json!({ "module_name": module_name }),
+        )
+        .await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn auto_update_gspace_modules(
+    client: State<'_, Arc<DaemonClient>>,
+) -> Result<Value, String> {
+    client.post_json("/v1/gspace/auto-update", &json!({})).await
+}
+
+#[tauri::command]
+async fn send_prompt(
+    client: State<'_, Arc<DaemonClient>>,
+    prompt: String,
+    cwd: String,
+    mode: String,
+    chat_only: Option<bool>,
+) -> Result<(), String> {
+    let _ = client
+        .post_json(
+            "/v1/prompt",
+            &json!({
+                "prompt": prompt,
+                "cwd": cwd,
+                "mode": mode,
+                "chat_only": chat_only.unwrap_or(false),
+            }),
+        )
+        .await?;
+    Ok(())
+}
+
+fn main() {
+    let client = Arc::new(DaemonClient::default());
+    let sse_client = Arc::clone(&client);
+
+    tauri::Builder::default()
+        .manage(client)
+        .setup(move |app| {
+            spawn_sse_forwarder(app.handle().clone(), sse_client);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_hub_state,
+            load_session,
+            delete_session,
+            set_workspace,
+            rollback_checkpoint,
+            new_session,
+            cancel_run,
+            approve_tool,
+            install_gspace_module,
+            uninstall_gspace_module,
+            auto_update_gspace_modules,
+            send_prompt,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running g-hub");
+}
