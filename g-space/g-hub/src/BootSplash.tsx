@@ -55,7 +55,7 @@ export default function BootSplash({ onDone }: Props) {
           lightweight desktop hub for g-code
         </p>
         <span className="mt-1.5 font-mono-code text-[11px] text-text-muted">
-          v0.1.0 · Chat · g-code · g-space
+          v0.4.6 · Chat · g-code · g-space
         </span>
       </div>
       <div className="relative z-10 mt-10 font-mono-code text-[11px] text-text-muted/80">

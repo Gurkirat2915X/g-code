@@ -507,7 +507,7 @@ export default function App() {
             </div>
           </div>
           <span className="tabular-nums rounded-md border border-border bg-surface/70 px-1.5 py-0.5 font-mono-code text-[10px] text-text-muted">
-            v0.1.0
+            v0.4.6
           </span>
         </div>
 

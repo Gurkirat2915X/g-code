@@ -1,6 +1,6 @@
 [package]
 name = "g-hub"
-version = "0.1.0"
+version = "0.4.6"
 edition = "2024"
 description = "Lightweight decoupled desktop hub for g-code (connects to g-code serve daemon)"
 

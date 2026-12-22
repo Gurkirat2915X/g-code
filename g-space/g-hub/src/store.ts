@@ -189,7 +189,7 @@ export const useHubStore = create<HubState>((set, get) => ({
   modules: [
     {
       name: "g-code-browser",
-      version: "0.1.0",
+      version: "0.4.6",
       description:
         "Lets the agent open websites, click buttons, check console errors, and take screenshots.",
       installed: false,
