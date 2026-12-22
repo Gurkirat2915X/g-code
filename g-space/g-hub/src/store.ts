@@ -1,9 +1,14 @@
 import { create } from "zustand";
 import {
+  approveHubTool,
   autoUpdateGSpaceModules,
   cancelHubRun,
+  compactHubSession,
   deleteHubSession,
   fetchHubState,
+  fetchMcpStatus,
+  fetchServices,
+  fetchSkills,
   installGSpaceModule,
   isTauri,
   loadHubSession,
@@ -12,10 +17,40 @@ import {
   sendHubPrompt,
   setHubWorkspace,
   startNewSession,
+  stopHubService,
+  switchHubModel,
+  trustMcpWorkspace,
   uninstallGSpaceModule,
   type HubAgentEvent,
   type HubCheckpointInfo,
+  type HubMcpServer,
+  type HubProfileOption,
+  type HubPromptImage,
+  type HubServiceItem,
+  type HubSkillItem,
 } from "./bridge";
+
+export const SLASH_COMMANDS: { cmd: string; desc: string }[] = [
+  { cmd: "/new", desc: "Start a new chat session" },
+  { cmd: "/chat", desc: "Switch to simple Chat mode (web/chat only)" },
+  { cmd: "/code", desc: "Switch back to full g-code coding mode" },
+  { cmd: "/compact", desc: "Summarize older context turns (/compact [focus])" },
+  { cmd: "/usage", desc: "Show token & context breakdown" },
+  { cmd: "/model", desc: "Open provider & model selection page" },
+  { cmd: "/mcp", desc: "Inspect MCP servers & trust workspace" },
+  { cmd: "/services", desc: "Inspect or stop background services" },
+  { cmd: "/skills", desc: "Browse local & global SKILL.md skills" },
+  { cmd: "/g-space", desc: "Browse g-space optional modules" },
+  { cmd: "/agents", desc: "Toggle live subagents inspector drawer" },
+  { cmd: "/checkpoints", desc: "Open rollback checkpoint picker" },
+  { cmd: "/rollback", desc: "Alias for /checkpoints" },
+  { cmd: "/secret", desc: "Toggle Secret Mode (incognito, no saving)" },
+  { cmd: "/ask", desc: "Permission mode: Ask before writes & shell" },
+  { cmd: "/auto", desc: "Permission mode: Auto-allow workspace writes" },
+  { cmd: "/yolo", desc: "Permission mode: Auto-approve all tools" },
+  { cmd: "/review", desc: "Run an independent critic git diff review" },
+  { cmd: "/help", desc: "Show all slash commands & shortcuts" },
+];
 
 export type HubSection = "chat" | "code" | "gspace";
 export type PermissionMode = "Ask" | "Auto" | "Yolo";
@@ -26,6 +61,7 @@ export interface ToolCard {
   target: string;
   status: "running" | "done" | "error";
   summary: string;
+  diff?: string;
   expanded?: boolean;
 }
 
@@ -72,24 +108,44 @@ interface HubState {
   activeSessionId: string | null;
   model: string;
   profile: string;
+  availableProfiles: HubProfileOption[];
   contextWindow: number;
   usedTokens: number;
+  tokenBreakdown: { input: number; output: number; cached: number; reasoning: number };
   permissionMode: PermissionMode;
+  secretMode: boolean;
   isStreaming: boolean;
   draft: string;
+  promptHistory: string[];
+  queuedPrompts: string[];
   messages: ChatMessage[];
   sessions: SessionSummary[];
   checkpoints: HubCheckpointInfo[];
   subagents: SubagentItem[];
   modules: GModuleItem[];
+  mcpServers: HubMcpServer[];
+  services: HubServiceItem[];
+  skills: HubSkillItem[];
   showSubagentsPanel: boolean;
   showCheckpointsModal: boolean;
+  activeModal: "usage" | "mcp" | "services" | "skills" | "model" | "help" | null;
   bridgeReady: boolean;
+  pendingApproval: { id: string; toolName: string; summary: string } | null;
   setSection: (s: HubSection) => void;
   setDraft: (d: string) => void;
+  setPermissionMode: (m: PermissionMode) => void;
   cyclePermissionMode: () => void;
+  toggleSecretMode: () => void;
   toggleSubagentsPanel: () => void;
   toggleCheckpointsModal: () => void;
+  openModal: (m: "usage" | "mcp" | "services" | "skills" | "model" | "help" | null) => void;
+  refreshMcp: () => Promise<void>;
+  trustWorkspaceMcp: () => Promise<void>;
+  refreshServices: () => Promise<void>;
+  stopService: (name: string) => Promise<void>;
+  refreshSkills: () => Promise<void>;
+  compactContext: (focus?: string) => Promise<void>;
+  executeSlashCommand: (raw: string) => boolean;
   toggleThinking: (id: string) => void;
   toggleTool: (msgId: string, toolId: string) => void;
   initBridge: () => Promise<void>;
@@ -99,9 +155,13 @@ interface HubState {
   rollbackTo: (checkpointIndex: number) => Promise<void>;
   newConversation: () => void;
   cancelRun: () => void;
+  respondApproval: (decision: "allow" | "deny") => Promise<void>;
+  switchModel: (profile: string, model: string) => Promise<void>;
+  removeQueuedPrompt: (idx: number) => void;
+  sendQueuedNow: (idx: number) => void;
   installModule: (name: string) => Promise<void>;
   uninstallModule: (name: string) => Promise<void>;
-  sendMessage: (text: string) => void;
+  sendMessage: (text: string, images?: HubPromptImage[]) => void;
 }
 
 const MODES: PermissionMode[] = ["Ask", "Auto", "Yolo"];
@@ -112,11 +172,16 @@ export const useHubStore = create<HubState>((set, get) => ({
   activeSessionId: null,
   model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
   profile: "nvidia",
+  availableProfiles: [],
   contextWindow: 128000,
   usedTokens: 0,
+  tokenBreakdown: { input: 0, output: 0, cached: 0, reasoning: 0 },
   permissionMode: "Auto",
+  secretMode: false,
   isStreaming: false,
   draft: "",
+  promptHistory: [],
+  queuedPrompts: [],
   messages: [],
   sessions: [],
   checkpoints: [],
@@ -131,16 +196,150 @@ export const useHubStore = create<HubState>((set, get) => ({
       mcpEnabled: false,
     },
   ],
+  mcpServers: [],
+  services: [],
+  skills: [],
   showSubagentsPanel: false,
   showCheckpointsModal: false,
+  activeModal: null,
   bridgeReady: false,
+  pendingApproval: null,
 
   setSection: (section) => set({ section }),
   setDraft: (draft) => set({ draft }),
+  setPermissionMode: (permissionMode) => set({ permissionMode }),
   cyclePermissionMode: () =>
     set((s) => ({
       permissionMode: MODES[(MODES.indexOf(s.permissionMode) + 1) % MODES.length],
     })),
+  toggleSecretMode: () => set((s) => ({ secretMode: !s.secretMode })),
+  openModal: (activeModal) => {
+    set({ activeModal });
+    if (activeModal === "mcp") void get().refreshMcp();
+    if (activeModal === "services") void get().refreshServices();
+    if (activeModal === "skills") void get().refreshSkills();
+  },
+  refreshMcp: async () => {
+    const mcpServers = await fetchMcpStatus().catch(() => []);
+    set({ mcpServers });
+  },
+  trustWorkspaceMcp: async () => {
+    await trustMcpWorkspace();
+    await get().refreshMcp();
+  },
+  refreshServices: async () => {
+    const services = await fetchServices().catch(() => []);
+    set({ services });
+  },
+  stopService: async (name) => {
+    await stopHubService(name);
+    await get().refreshServices();
+  },
+  refreshSkills: async () => {
+    const skills = await fetchSkills().catch(() => []);
+    set({ skills });
+  },
+  compactContext: async (focus) => {
+    if (!isTauri()) return;
+    try {
+      const res = await compactHubSession(focus);
+      set((s) => ({
+        messages: [
+          ...s.messages,
+          {
+            id: `sys-${Date.now()}`,
+            role: "system",
+            content: `Compacted context (${res.tokens_before} → ${res.tokens_after} tokens).`,
+          },
+        ],
+      }));
+    } catch (err) {
+      set((s) => ({
+        messages: [
+          ...s.messages,
+          { id: `sys-${Date.now()}`, role: "system", content: `Compact failed: ${String(err)}` },
+        ],
+      }));
+    }
+  },
+  executeSlashCommand: (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("/")) return false;
+    const [cmdRaw, ...rest] = trimmed.split(/\s+/);
+    const cmd = cmdRaw.toLowerCase();
+    const arg = rest.join(" ").trim();
+    switch (cmd) {
+      case "/new":
+        get().newConversation();
+        break;
+      case "/chat":
+        set({ section: "chat", draft: "" });
+        break;
+      case "/code":
+        set({ section: "code", draft: "" });
+        break;
+      case "/g-space":
+      case "/modules":
+        set({ section: "gspace", draft: "" });
+        break;
+      case "/agents":
+        set((s) => ({ showSubagentsPanel: !s.showSubagentsPanel, section: "code", draft: "" }));
+        break;
+      case "/checkpoints":
+      case "/rollback":
+        set({ showCheckpointsModal: true, draft: "" });
+        break;
+      case "/usage":
+      case "/tokens":
+        get().openModal("usage");
+        set({ draft: "" });
+        break;
+      case "/model":
+        get().openModal("model");
+        set({ draft: "" });
+        break;
+      case "/mcp":
+        get().openModal("mcp");
+        set({ draft: "" });
+        break;
+      case "/services":
+        get().openModal("services");
+        set({ draft: "" });
+        break;
+      case "/skills":
+        get().openModal("skills");
+        set({ draft: "" });
+        break;
+      case "/help":
+        get().openModal("help");
+        set({ draft: "" });
+        break;
+      case "/secret":
+        get().toggleSecretMode();
+        set({ draft: "" });
+        break;
+      case "/ask":
+        set({ permissionMode: "Ask", draft: "" });
+        break;
+      case "/auto":
+        set({ permissionMode: "Auto", draft: "" });
+        break;
+      case "/yolo":
+        set({ permissionMode: "Yolo", draft: "" });
+        break;
+      case "/compact":
+        set({ draft: "" });
+        void get().compactContext(arg || undefined);
+        break;
+      case "/review":
+        set({ draft: "" });
+        get().sendMessage("Review the current git diff for bugs, regressions, and edge cases.");
+        break;
+      default:
+        return false;
+    }
+    return true;
+  },
   toggleSubagentsPanel: () =>
     set((s) => ({ showSubagentsPanel: !s.showSubagentsPanel })),
   toggleCheckpointsModal: () =>
@@ -172,6 +371,7 @@ export const useHubStore = create<HubState>((set, get) => ({
       set({
         profile: snap.profile,
         model: snap.model,
+        availableProfiles: snap.profiles ?? [],
         contextWindow: snap.context_window,
         activeSessionId: snap.active_session_id,
         workspaceCwd: snap.cwd || get().workspaceCwd,
@@ -221,9 +421,39 @@ export const useHubStore = create<HubState>((set, get) => ({
             activeSessionId: ev.id,
             workspaceCwd: ev.cwd || s.workspaceCwd,
           }));
+          // Refresh sidebar session list so newly created chats appear immediately.
+          void fetchHubState().then((fresh) => {
+            if (!fresh) return;
+            set({
+              sessions: fresh.sessions.map((s) => ({
+                id: s.id,
+                title: s.title,
+                cwd: s.cwd,
+                updatedAt: s.updated_at ? new Date(s.updated_at * 1000).toLocaleDateString() : "",
+                mode: s.cwd ? "code" : "chat",
+              })),
+            });
+          });
+          break;
+        case "approval_needed":
+          set({
+            pendingApproval: {
+              id: ev.id,
+              toolName: ev.tool_name,
+              summary: ev.summary,
+            },
+          });
           break;
         case "usage":
-          set({ usedTokens: ev.input_tokens + ev.output_tokens });
+          set({
+            usedTokens: ev.input_tokens + ev.output_tokens,
+            tokenBreakdown: {
+              input: ev.input_tokens,
+              output: ev.output_tokens,
+              cached: ev.cached_tokens,
+              reasoning: ev.reasoning_tokens,
+            },
+          });
           break;
         case "thinking_delta":
           set((s) => {
@@ -279,6 +509,7 @@ export const useHubStore = create<HubState>((set, get) => ({
                       ...t,
                       status: (ev.is_error ? "error" : "done") as ToolCard["status"],
                       summary: ev.summary,
+                      diff: ev.diff ?? t.diff,
                     }
                   : t
               );
@@ -310,9 +541,18 @@ export const useHubStore = create<HubState>((set, get) => ({
           });
           break;
         case "completed":
-        case "cancelled":
-          set({ isStreaming: false });
+        case "cancelled": {
+          const next = get().queuedPrompts[0];
+          set((s) => ({
+            isStreaming: false,
+            pendingApproval: null,
+            queuedPrompts: next ? s.queuedPrompts.slice(1) : s.queuedPrompts,
+          }));
+          if (next) {
+            queueMicrotask(() => get().sendMessage(next));
+          }
           break;
+        }
         case "failed":
           set((s) => {
             const msgs = [...s.messages];
@@ -325,7 +565,7 @@ export const useHubStore = create<HubState>((set, get) => ({
                   : `Error: ${ev.error}`,
               };
             }
-            return { messages: msgs, isStreaming: false };
+            return { messages: msgs, isStreaming: false, pendingApproval: null };
           });
           break;
       }
@@ -334,6 +574,7 @@ export const useHubStore = create<HubState>((set, get) => ({
 
   openSession: async (id) => {
     if (!isTauri()) return;
+    set({ activeSessionId: id });
     const loaded = await loadHubSession(id);
     // Collapse consecutive assistant turns (e.g. multi-step thinking traces) into one clean bubble.
     const merged: ChatMessage[] = [];
@@ -413,7 +654,43 @@ export const useHubStore = create<HubState>((set, get) => ({
   },
 
   cancelRun: () => {
+    set({ pendingApproval: null });
     void cancelHubRun();
+  },
+
+  respondApproval: async (decision) => {
+    const pending = get().pendingApproval;
+    if (!pending) return;
+    set({ pendingApproval: null });
+    await approveHubTool(pending.id, decision);
+  },
+
+  switchModel: async (profile, model) => {
+    if (!isTauri()) {
+      set({ profile, model });
+      return;
+    }
+    const res = await switchHubModel(profile, model);
+    set({
+      profile: res.profile,
+      model: res.model,
+      contextWindow: res.context_window,
+    });
+  },
+
+  removeQueuedPrompt: (idx) =>
+    set((s) => ({ queuedPrompts: s.queuedPrompts.filter((_, i) => i !== idx) })),
+
+  sendQueuedNow: (idx) => {
+    const item = get().queuedPrompts[idx];
+    if (!item) return;
+    set((s) => ({ queuedPrompts: s.queuedPrompts.filter((_, i) => i !== idx) }));
+    if (get().isStreaming) {
+      void cancelHubRun();
+    }
+    // Dispatch immediately on next tick.
+    set({ isStreaming: false });
+    get().sendMessage(item);
   },
 
   installModule: async (name) => {
@@ -444,15 +721,29 @@ export const useHubStore = create<HubState>((set, get) => ({
     }));
   },
 
-  sendMessage: (raw) => {
+  sendMessage: (raw, images = []) => {
     const text = raw.trim();
-    if (!text || get().isStreaming) return;
-    const { section, workspaceCwd, permissionMode } = get();
+    if (!text && images.length === 0) return;
+    if (get().isStreaming) {
+      if (text) {
+        set((s) => ({
+          queuedPrompts: [...s.queuedPrompts, text],
+          draft: "",
+        }));
+      }
+      return;
+    }
+    const { section, workspaceCwd, permissionMode, secretMode } = get();
+    if (text) {
+      set((s) => ({
+        promptHistory: [text, ...s.promptHistory.filter((h) => h !== text)].slice(0, 100),
+      }));
+    }
 
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
       role: "user",
-      content: text,
+      content: text || `[${images.length} image(s) attached]`,
     };
 
     if (isTauri()) {
@@ -468,7 +759,14 @@ export const useHubStore = create<HubState>((set, get) => ({
         draft: "",
         isStreaming: true,
       }));
-      void sendHubPrompt(text, workspaceCwd, permissionMode, section === "chat").catch((err) => {
+      void sendHubPrompt(
+        text,
+        workspaceCwd,
+        permissionMode,
+        section === "chat",
+        images,
+        secretMode
+      ).catch((err) => {
         set((s) => {
           const msgs = [...s.messages];
           const last = msgs[msgs.length - 1];

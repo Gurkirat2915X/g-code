@@ -43,14 +43,26 @@ export interface HubLoadedSession {
   checkpoints: HubCheckpointInfo[];
 }
 
+export interface HubProfileOption {
+  profile: string;
+  model: string;
+}
+
 export interface HubStateSnapshot {
   profile: string;
   model: string;
   context_window: number;
   cwd: string;
   active_session_id: string | null;
+  profiles?: HubProfileOption[];
   modules: HubModuleInfo[];
   sessions: HubSessionInfo[];
+}
+
+export interface HubPromptImage {
+  media_type: string;
+  data_base64: string;
+  label?: string;
 }
 
 export type HubAgentEvent =
@@ -64,6 +76,7 @@ export type HubAgentEvent =
       name: string;
       summary: string;
       is_error: boolean;
+      diff?: string;
     }
   | {
       type: "subagent_updated";
@@ -86,6 +99,7 @@ export type HubAgentEvent =
       cached_tokens: number;
       reasoning_tokens: number;
     }
+  | { type: "approval_needed"; id: string; tool_name: string; summary: string }
   | { type: "completed"; steps: number }
   | { type: "cancelled"; steps: number }
   | { type: "failed"; error: string }
@@ -126,19 +140,89 @@ export async function startNewSession(): Promise<void> {
   await invoke("new_session");
 }
 
+export interface HubMcpServer {
+  name: string;
+  status: string;
+  source: string;
+  tool_count: number;
+  error?: string;
+}
+
+export interface HubServiceItem {
+  name: string;
+  command: string;
+  status: string;
+  running: boolean;
+}
+
+export interface HubSkillItem {
+  name: string;
+  description: string;
+  scope: string;
+}
+
+export async function fetchMcpStatus(): Promise<HubMcpServer[]> {
+  if (!isTauri()) return [];
+  return invoke<HubMcpServer[]>("get_mcp_status");
+}
+
+export async function trustMcpWorkspace(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("trust_mcp_workspace");
+}
+
+export async function fetchServices(): Promise<HubServiceItem[]> {
+  if (!isTauri()) return [];
+  return invoke<HubServiceItem[]>("get_services");
+}
+
+export async function stopHubService(name: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("stop_service", { name });
+}
+
+export async function fetchSkills(): Promise<HubSkillItem[]> {
+  if (!isTauri()) return [];
+  return invoke<HubSkillItem[]>("get_skills");
+}
+
+export async function compactHubSession(
+  focus?: string
+): Promise<{ tokens_before: number; tokens_after: number }> {
+  return invoke("compact_session", { focus });
+}
+
 export async function sendHubPrompt(
   prompt: string,
   cwd: string,
   mode: string,
-  chatOnly = false
+  chatOnly = false,
+  images: HubPromptImage[] = [],
+  secretMode = false
 ): Promise<void> {
   if (!isTauri()) return;
-  await invoke("send_prompt", { prompt, cwd, mode, chatOnly });
+  await invoke("send_prompt", { prompt, cwd, mode, chatOnly, secretMode, images });
+}
+
+export async function switchHubModel(
+  profile: string,
+  model: string
+): Promise<{ profile: string; model: string; context_window: number }> {
+  return invoke("switch_model", { profile, model });
 }
 
 export async function cancelHubRun(): Promise<void> {
   if (!isTauri()) return;
   await invoke("cancel_run");
+}
+
+export async function approveHubTool(
+  id: string,
+  decision: "allow" | "deny",
+  reason?: string
+): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("approve_tool", { id, decision, reason });
 }
 
 export interface GModuleUpdateInfo {

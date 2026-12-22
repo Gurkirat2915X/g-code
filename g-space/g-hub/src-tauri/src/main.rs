@@ -209,16 +209,32 @@ impl DaemonClient {
         Err("Timed out waiting for `g-code serve` daemon to start.".into())
     }
 
+    async fn active_or_connect(&self) -> Result<ServerInfo, String> {
+        if let Some(info) = self.active.lock().ok().and_then(|g| g.clone()) {
+            return Ok(info);
+        }
+        self.ensure_connected().await
+    }
+
     async fn get_json(&self, path: &str) -> Result<Value, String> {
-        let info = self.ensure_connected().await?;
+        let info = self.active_or_connect().await?;
         let url = format!("{}{path}", info.url.trim_end_matches('/'));
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&info.token)
-            .send()
-            .await
-            .map_err(|e| format!("Daemon request failed: {e}"))?;
+        let resp = match self.http.get(&url).bearer_auth(&info.token).send().await {
+            Ok(r) => r,
+            Err(_) => {
+                if let Ok(mut g) = self.active.lock() {
+                    *g = None;
+                }
+                let info = self.ensure_connected().await?;
+                let retry_url = format!("{}{path}", info.url.trim_end_matches('/'));
+                self.http
+                    .get(&retry_url)
+                    .bearer_auth(&info.token)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Daemon request failed: {e}"))?
+            }
+        };
         let status = resp.status();
         let val: Value = resp
             .json()
@@ -235,16 +251,32 @@ impl DaemonClient {
     }
 
     async fn post_json(&self, path: &str, body: &impl Serialize) -> Result<Value, String> {
-        let info = self.ensure_connected().await?;
+        let info = self.active_or_connect().await?;
         let url = format!("{}{path}", info.url.trim_end_matches('/'));
-        let resp = self
+        let resp = match self
             .http
             .post(&url)
             .bearer_auth(&info.token)
             .json(body)
             .send()
             .await
-            .map_err(|e| format!("Daemon request failed: {e}"))?;
+        {
+            Ok(r) => r,
+            Err(_) => {
+                if let Ok(mut g) = self.active.lock() {
+                    *g = None;
+                }
+                let info = self.ensure_connected().await?;
+                let retry_url = format!("{}{path}", info.url.trim_end_matches('/'));
+                self.http
+                    .post(&retry_url)
+                    .bearer_auth(&info.token)
+                    .json(body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Daemon request failed: {e}"))?
+            }
+        };
         let status = resp.status();
         let val: Value = resp
             .json()
@@ -436,12 +468,60 @@ async fn auto_update_gspace_modules(
 }
 
 #[tauri::command]
+async fn switch_model(
+    client: State<'_, Arc<DaemonClient>>,
+    profile: String,
+    model: String,
+) -> Result<Value, String> {
+    client
+        .post_json("/v1/model", &json!({ "profile": profile, "model": model }))
+        .await
+}
+
+#[tauri::command]
+async fn get_mcp_status(client: State<'_, Arc<DaemonClient>>) -> Result<Value, String> {
+    client.get_json("/v1/mcp").await
+}
+
+#[tauri::command]
+async fn trust_mcp_workspace(client: State<'_, Arc<DaemonClient>>) -> Result<(), String> {
+    let _ = client.post_json("/v1/mcp/trust", &json!({})).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_services(client: State<'_, Arc<DaemonClient>>) -> Result<Value, String> {
+    client.get_json("/v1/services").await
+}
+
+#[tauri::command]
+async fn stop_service(client: State<'_, Arc<DaemonClient>>, name: String) -> Result<(), String> {
+    let _ = client.post_json("/v1/services/stop", &json!({ "name": name })).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_skills(client: State<'_, Arc<DaemonClient>>) -> Result<Value, String> {
+    client.get_json("/v1/skills").await
+}
+
+#[tauri::command]
+async fn compact_session(
+    client: State<'_, Arc<DaemonClient>>,
+    focus: Option<String>,
+) -> Result<Value, String> {
+    client.post_json("/v1/compact", &json!({ "focus": focus })).await
+}
+
+#[tauri::command]
 async fn send_prompt(
     client: State<'_, Arc<DaemonClient>>,
     prompt: String,
     cwd: String,
     mode: String,
     chat_only: Option<bool>,
+    secret_mode: Option<bool>,
+    images: Option<Vec<Value>>,
 ) -> Result<(), String> {
     let _ = client
         .post_json(
@@ -451,6 +531,8 @@ async fn send_prompt(
                 "cwd": cwd,
                 "mode": mode,
                 "chat_only": chat_only.unwrap_or(false),
+                "secret_mode": secret_mode.unwrap_or(false),
+                "images": images.unwrap_or_default(),
             }),
         )
         .await?;
@@ -480,6 +562,13 @@ fn main() {
             install_gspace_module,
             uninstall_gspace_module,
             auto_update_gspace_modules,
+            switch_model,
+            get_mcp_status,
+            trust_mcp_workspace,
+            get_services,
+            stop_service,
+            get_skills,
+            compact_session,
             send_prompt,
         ])
         .build(tauri::generate_context!())

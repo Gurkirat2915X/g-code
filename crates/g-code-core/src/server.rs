@@ -19,17 +19,22 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::agent::{AgentConfig, AgentUiEvent, ApprovalDecision, infer_context_window, run_agent_loop};
-use crate::config::{AppConfig, AuthStore, McpServerConfig, load_dotenv_file};
+use crate::compact::{
+    COMPACT_KEEP_RECENT_MESSAGES, compact_messages_with_provider, estimate_history_tokens,
+};
+use crate::config::{AppConfig, AuthStore, McpServerConfig, McpTrustStore, load_dotenv_file};
 use crate::gspace::{
     GModuleUpdateInfo, GSpaceInstallStage, auto_update_installed_gmodules,
     install_gmodule_from_github, load_gmodule_manifest,
 };
-use crate::model::{Message, Role};
+use crate::mcp::{McpManager, McpServerStatus};
+use crate::model::{ContentBlock, Message, Role};
 use crate::openai_compat::HttpPool;
 use crate::paths::AppPaths;
 use crate::policy::{PermissionMode, PolicyEngine};
 use crate::provider::LlmProvider;
 use crate::services::ServiceManager;
+use crate::skills::SkillCatalog;
 use crate::snapshot::SnapshotStore;
 use crate::storage::SessionStore;
 use crate::updater::DEFAULT_RELEASE_REPO;
@@ -113,6 +118,8 @@ pub enum ServerEvent {
         name: String,
         summary: String,
         is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
     },
     SubagentUpdated {
         id: String,
@@ -177,12 +184,19 @@ struct ServerSessionInfo {
 }
 
 #[derive(Debug, Serialize)]
+struct ServerProfileOption {
+    profile: String,
+    model: String,
+}
+
+#[derive(Debug, Serialize)]
 struct ServerStateSnapshot {
     profile: String,
     model: String,
     context_window: u64,
     cwd: String,
     active_session_id: Option<String>,
+    profiles: Vec<ServerProfileOption>,
     modules: Vec<ServerModuleInfo>,
     sessions: Vec<ServerSessionInfo>,
 }
@@ -215,6 +229,14 @@ struct ServerLoadedSession {
 }
 
 #[derive(Debug, Deserialize)]
+struct PromptImage {
+    media_type: String,
+    data_base64: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct PromptRequest {
     prompt: String,
     #[serde(default)]
@@ -223,6 +245,52 @@ struct PromptRequest {
     mode: String,
     #[serde(default)]
     chat_only: bool,
+    #[serde(default)]
+    secret_mode: bool,
+    #[serde(default)]
+    images: Vec<PromptImage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompactRequest {
+    #[serde(default)]
+    focus: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceNameRequest {
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ServerMcpInfo {
+    name: String,
+    status: String,
+    source: String,
+    tool_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ServerServiceInfo {
+    name: String,
+    command: String,
+    status: String,
+    running: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ServerSkillInfo {
+    name: String,
+    description: String,
+    scope: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelSwitchRequest {
+    profile: String,
+    model: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,6 +327,8 @@ pub struct DaemonState {
     pub token: String,
     http_pool: HttpPool,
     services: Arc<ServiceManager>,
+    mcp: Arc<McpManager>,
+    mcp_configured_cwd: Mutex<String>,
     snapshots: SnapshotStore,
     sessions: SessionStore,
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
@@ -280,6 +350,8 @@ impl DaemonState {
         Self {
             http_pool: HttpPool::new(),
             services: Arc::new(ServiceManager::new()),
+            mcp: Arc::new(McpManager::new()),
+            mcp_configured_cwd: Mutex::new(String::new()),
             snapshots: SnapshotStore::new(paths.data_dir.join("snapshots")),
             sessions: SessionStore::new(paths.sessions_dir()),
             cancel_tx: Mutex::new(None),
@@ -350,12 +422,22 @@ impl DaemonState {
             })
             .collect();
 
+        let profiles = config
+            .profiles
+            .iter()
+            .map(|(name, p)| ServerProfileOption {
+                profile: name.clone(),
+                model: p.default_model.clone(),
+            })
+            .collect();
+
         ServerStateSnapshot {
             profile,
             model,
             context_window,
             cwd,
             active_session_id,
+            profiles,
             modules,
             sessions,
         }
@@ -429,6 +511,29 @@ impl DaemonState {
         })
     }
 
+    async fn ensure_mcp_configured(
+        &self,
+        cwd: &Path,
+        config: &AppConfig,
+        dotenv: &BTreeMap<String, String>,
+        force: bool,
+    ) {
+        let cwd_key = cwd.to_string_lossy().to_string();
+        if !force
+            && let Ok(prev) = self.mcp_configured_cwd.lock()
+            && *prev == cwd_key
+        {
+            return;
+        }
+        let trust = McpTrustStore::load(&self.paths.trusted_mcp_file());
+        self.mcp
+            .configure_and_connect(cwd, config, dotenv, &trust)
+            .await;
+        if let Ok(mut prev) = self.mcp_configured_cwd.lock() {
+            *prev = cwd_key;
+        }
+    }
+
     fn spawn_prompt(self: &Arc<Self>, req: PromptRequest) -> Result<(), String> {
         let config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
         let profile_name = config.default_profile.clone();
@@ -488,7 +593,10 @@ impl DaemonState {
             ws_cwd.to_string_lossy().to_string()
         };
 
-        let session_id = {
+        let secret_mode = req.secret_mode;
+        let session_id = if secret_mode {
+            String::new()
+        } else {
             let existing = self.active_session_id.lock().ok().and_then(|g| g.clone());
             match existing {
                 Some(id) => id,
@@ -509,8 +617,27 @@ impl DaemonState {
             }
         };
 
-        let user_msg = Message::user(req.prompt.clone());
-        let _ = self.sessions.append_message(&session_id, &user_msg);
+        let user_msg = if req.images.is_empty() {
+            Message::user(req.prompt.clone())
+        } else {
+            let mut blocks = vec![ContentBlock::Text {
+                text: req.prompt.clone(),
+            }];
+            for img in req.images {
+                blocks.push(ContentBlock::Image {
+                    media_type: img.media_type,
+                    data_base64: img.data_base64,
+                    label: img.label,
+                });
+            }
+            Message {
+                role: Role::User,
+                content: blocks,
+            }
+        };
+        if !secret_mode && !session_id.is_empty() {
+            let _ = self.sessions.append_message(&session_id, &user_msg);
+        }
         let history_snapshot = {
             let mut h = self
                 .history
@@ -519,6 +646,17 @@ impl DaemonState {
             h.push(user_msg);
             h.clone()
         };
+
+        // Capture shadow-git checkpoint in coding mode so g-hub sessions support rollback.
+        if !secret_mode && !req.chat_only && !cwd_str.is_empty() && !session_id.is_empty() {
+            let tree_sha = self.snapshots.capture(Path::new(&cwd_str));
+            let _ = self.sessions.append_checkpoint(
+                &session_id,
+                tree_sha,
+                history_snapshot.len(),
+                history_snapshot.len(),
+            );
+        }
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         if let Ok(mut map) = self.pending_approvals.lock() {
@@ -541,20 +679,36 @@ impl DaemonState {
         let http_pool_run = self.http_pool.clone();
         let skills_dir = self.paths.skills_dir();
         let services_run = Arc::clone(&self.services);
+        let config_mcp = config.clone();
+        let dotenv_mcp = dotenv.clone();
+        let web_search_cfg = crate::web::WebSearchConfig::resolve_with_settings(
+            &config.web_search,
+            &dotenv,
+            &auth,
+        );
         let system_prompt = if chat_only {
             "You are g-code in simple chat mode. Answer concisely and clearly. Only web search/fetch tools are available.".to_string()
         } else {
             build_agent_system_prompt_with_extras(&ws_cwd, None, None)
         };
 
+        let state_mcp = Arc::clone(self);
         tokio::spawn(async move {
             let policy = Arc::new(Mutex::new(PolicyEngine::new(perm_mode)));
             let mut agent_cfg = AgentConfig::new(model_run, system_prompt);
             agent_cfg.max_steps = max_steps;
             agent_cfg.chat_only = chat_only;
             agent_cfg.http_pool = Some(http_pool_run);
+            agent_cfg.web_search = web_search_cfg;
             agent_cfg.global_skills_dir = Some(skills_dir);
             agent_cfg.hooks = hooks;
+            if !chat_only && !ws_run.as_os_str().is_empty() {
+                state_mcp
+                    .ensure_mcp_configured(&ws_run, &config_mcp, &dotenv_mcp, false)
+                    .await;
+                agent_cfg.mcp_manager = Some(Arc::clone(&state_mcp.mcp));
+                agent_cfg.deferred_tools = state_mcp.mcp.deferred_tools().await;
+            }
             run_agent_loop(
                 provider,
                 ws_run,
@@ -576,7 +730,9 @@ impl DaemonState {
                     AgentUiEvent::ThinkingDelta(text) => Some(ServerEvent::ThinkingDelta { text }),
                     AgentUiEvent::TextDelta(text) => Some(ServerEvent::TextDelta { text }),
                     AgentUiEvent::MessageProduced(msg) => {
-                        let _ = state_ev.sessions.append_message(&session_id, &msg);
+                        if !secret_mode && !session_id.is_empty() {
+                            let _ = state_ev.sessions.append_message(&session_id, &msg);
+                        }
                         if let Ok(mut h) = state_ev.history.lock() {
                             h.push(msg);
                         }
@@ -596,12 +752,14 @@ impl DaemonState {
                         name,
                         summary,
                         is_error,
+                        diff,
                         ..
                     } => Some(ServerEvent::ToolFinished {
                         id,
                         name,
                         summary,
                         is_error,
+                        diff,
                     }),
                     AgentUiEvent::SubagentUpdated(s) => Some(ServerEvent::SubagentUpdated {
                         id: s.id,
@@ -697,10 +855,19 @@ impl DaemonState {
             },
         );
         let _ = config.save_to_path(&self.paths.config_file());
+        let cwd = self
+            .active_cwd
+            .lock()
+            .map(|g| PathBuf::from(g.clone()))
+            .unwrap_or_default();
+        if !cwd.as_os_str().is_empty() {
+            let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
+            self.ensure_mcp_configured(&cwd, &config, &dotenv, true).await;
+        }
         Ok(bin.to_string_lossy().to_string())
     }
 
-    fn uninstall_module(&self, module_name: &str) -> Result<(), String> {
+    async fn uninstall_module(&self, module_name: &str) -> Result<(), String> {
         let dir = self.paths.gspace_module_dir(module_name);
         if dir.exists() {
             fs::remove_dir_all(&dir)
@@ -709,6 +876,15 @@ impl DaemonState {
         let mut config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
         config.mcp.servers.remove(module_name);
         let _ = config.save_to_path(&self.paths.config_file());
+        let cwd = self
+            .active_cwd
+            .lock()
+            .map(|g| PathBuf::from(g.clone()))
+            .unwrap_or_default();
+        if !cwd.as_os_str().is_empty() {
+            let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
+            self.ensure_mcp_configured(&cwd, &config, &dotenv, true).await;
+        }
         Ok(())
     }
 
@@ -772,6 +948,8 @@ pub async fn run_server(port: u16) -> Result<(), String> {
         }
     }
 
+    state.services.stop_all_sync();
+    state.mcp.shutdown_all().await;
     remove_server_info(&paths);
     Ok(())
 }
@@ -1073,10 +1251,191 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
             Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
         },
         ("POST", "/v1/gspace/uninstall") => match serde_json::from_slice::<ModuleRequest>(&req.body) {
-            Ok(body) => match state.uninstall_module(&body.module_name) {
+            Ok(body) => match state.uninstall_module(&body.module_name).await {
                 Ok(()) => write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await,
                 Err(e) => write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "error": e })).await,
             },
+            Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
+        },
+        ("GET", "/v1/mcp") => {
+            let snaps = state.mcp.snapshots().await;
+            let list: Vec<ServerMcpInfo> = snaps
+                .into_iter()
+                .map(|s| {
+                    let (status, error) = match s.status {
+                        McpServerStatus::Connected { .. } => ("connected".into(), None),
+                        McpServerStatus::Connecting => ("connecting".into(), None),
+                        McpServerStatus::Disabled => ("disabled".into(), None),
+                        McpServerStatus::NeedsTrust => ("needs_trust".into(), None),
+                        McpServerStatus::Disconnected => ("disconnected".into(), None),
+                        McpServerStatus::Failed(e) => ("failed".into(), Some(e)),
+                    };
+                    ServerMcpInfo {
+                        name: s.name,
+                        status,
+                        source: format!("{:?}", s.source),
+                        tool_count: s.tools.len(),
+                        error,
+                    }
+                })
+                .collect();
+            write_json(&mut stream, "200 OK", &list).await
+        }
+        ("POST", "/v1/mcp/trust") => {
+            let cwd = state
+                .active_cwd
+                .lock()
+                .map(|g| PathBuf::from(g.clone()))
+                .unwrap_or_default();
+            let ws = crate::config::load_workspace_mcp_servers(&cwd);
+            let mut trust = McpTrustStore::load(&state.paths.trusted_mcp_file());
+            trust.trust_workspace_servers(&cwd, &ws);
+            let dotenv = load_dotenv_file(&state.paths.config_dir.join(".env"));
+            let _ = state
+                .mcp
+                .trust_and_connect_workspace(&cwd, &dotenv, &mut trust, &state.paths.trusted_mcp_file())
+                .await;
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await
+        }
+        ("GET", "/v1/services") => {
+            let list: Vec<ServerServiceInfo> = state
+                .services
+                .snapshots()
+                .into_iter()
+                .map(|s| ServerServiceInfo {
+                    name: s.name,
+                    command: s.command,
+                    status: s.status.label(),
+                    running: s.status.is_running(),
+                })
+                .collect();
+            write_json(&mut stream, "200 OK", &list).await
+        }
+        ("POST", "/v1/services/stop") => match serde_json::from_slice::<ServiceNameRequest>(&req.body) {
+            Ok(body) => match state.services.stop(&body.name).await {
+                Ok(_) => write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await,
+                Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })).await,
+            },
+            Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
+        },
+        ("GET", "/v1/skills") => {
+            let cwd = state
+                .active_cwd
+                .lock()
+                .map(|g| PathBuf::from(g.clone()))
+                .unwrap_or_default();
+            let catalog = SkillCatalog::discover(&cwd, Some(&state.paths.skills_dir()));
+            let list: Vec<ServerSkillInfo> = catalog
+                .entries
+                .into_iter()
+                .map(|e| ServerSkillInfo {
+                    name: e.name,
+                    description: e.description,
+                    scope: e.scope.label().to_string(),
+                })
+                .collect();
+            write_json(&mut stream, "200 OK", &list).await
+        }
+        ("POST", "/v1/compact") => {
+            let focus = serde_json::from_slice::<CompactRequest>(&req.body)
+                .ok()
+                .and_then(|r| r.focus);
+            let config = AppConfig::load_from_paths(&state.paths).unwrap_or_default();
+            let profile_name = config.default_profile.clone();
+            let Some(profile) = config.profiles.get(&profile_name) else {
+                return write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": "Profile not found" })).await;
+            };
+            let auth = AuthStore::load(&state.paths.auth_file()).unwrap_or_default();
+            let dotenv = load_dotenv_file(&state.paths.config_dir.join(".env"));
+            let Ok((api_key, _)) = profile.resolve_api_key_with_sources(&profile_name, &dotenv, &auth) else {
+                return write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": "No API key configured" })).await;
+            };
+            let model = profile.default_model.clone();
+            let provider: Arc<dyn LlmProvider> = match profile.kind {
+                crate::config::ProviderKind::Anthropic => Arc::new(
+                    crate::anthropic::AnthropicProvider::with_pool(
+                        profile_name.clone(),
+                        &state.http_pool,
+                        profile.clone(),
+                        api_key,
+                    ),
+                ),
+                crate::config::ProviderKind::OpenAiCompat => Arc::new(
+                    crate::openai_compat::OpenAiCompatProvider::with_pool(
+                        profile_name.clone(),
+                        &state.http_pool,
+                        profile.clone(),
+                        api_key,
+                    ),
+                ),
+            };
+            let snapshot = state.history.lock().map(|h| h.clone()).unwrap_or_default();
+            let (_tx, rx) = watch::channel(false);
+            match compact_messages_with_provider(
+                provider.as_ref(),
+                &model,
+                None,
+                &snapshot,
+                focus.as_deref(),
+                COMPACT_KEEP_RECENT_MESSAGES,
+                &rx,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let before = estimate_history_tokens("", &snapshot);
+                    let after = estimate_history_tokens("", &outcome.compacted_messages);
+                    if let Ok(mut h) = state.history.lock() {
+                        *h = outcome.compacted_messages;
+                    }
+                    state.emit(ServerEvent::StatusNotice {
+                        text: format!("Compacted context ({before} → {after} tokens)."),
+                    });
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({ "tokens_before": before, "tokens_after": after }),
+                    )
+                    .await
+                }
+                Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })).await,
+            }
+        }
+        ("POST", "/v1/model") => match serde_json::from_slice::<ModelSwitchRequest>(&req.body) {
+            Ok(body) => {
+                let mut config = AppConfig::load_from_paths(&state.paths).unwrap_or_default();
+                let Some(prof) = config.profiles.get_mut(&body.profile) else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &serde_json::json!({ "error": format!("Profile `{}` not found", body.profile) }),
+                    )
+                    .await;
+                };
+                config.default_profile = body.profile.clone();
+                if !body.model.trim().is_empty() {
+                    prof.default_model = body.model.trim().to_string();
+                }
+                let model = prof.default_model.clone();
+                match config.save_to_path(&state.paths.config_file()) {
+                    Ok(()) => write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "profile": body.profile,
+                            "model": model,
+                            "context_window": infer_context_window(&model),
+                        }),
+                    )
+                    .await,
+                    Err(e) => write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &serde_json::json!({ "error": e.to_string() }),
+                    )
+                    .await,
+                }
+            }
             Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
         },
         ("POST", "/v1/gspace/auto-update") => match state.auto_update_modules().await {

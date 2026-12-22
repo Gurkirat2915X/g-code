@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, memo, type ReactNode } from "react";
 
 /**
  * Lightweight zero-dependency GFM Markdown renderer tailored for streaming chat output.
@@ -6,7 +6,7 @@ import { Fragment, type ReactNode } from "react";
  * nested ul/ol/task lists, blockquotes, horizontal rules, h1-h6, links, strikethrough,
  * bold/italic (* and word-bounded _), and recursive inline formatting.
  */
-export default function Markdown({ text }: { text: string }) {
+function Markdown({ text }: { text: string }) {
   const normalized = text.replace(/\r\n?/g, "\n");
   const blocks = splitCodeFences(normalized);
 
@@ -198,7 +198,7 @@ function renderListItems(items: ListItem[], keyBase: string): ReactNode {
 
   const nodes: ReactNode[] = [];
   let i = 0;
-  const baseIndent = items[0].indent;
+  const baseIndent = Math.min(...items.map((it) => it.indent));
 
   while (i < items.length) {
     const item = items[i];
@@ -417,8 +417,8 @@ function ProseBlock({ content }: { content: string }) {
   return <>{out}</>;
 }
 
-const INLINE_RE =
-  /(`[^`]+`|\[[^\]]+\]\((https?:\/\/[^\s)]+)\)|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*\s][^*]*\*|\*[^*\s]\*|(?<![\w])_[^_\s][^_]*_(?![\w])|(?<![\w])_[^_\s]_(?![\w]))/g;
+const INLINE_RE_SOURCE =
+  "(`[^`]+`|\\[[^\\]]+\\]\\((https?:\\/\\/[^\\s)]+)\\)|\\*\\*[^*]+\\*\\*|__[^_]+__|~~[^~]+~~|\\*[^*\\s][^*]*\\*|\\*[^*\\s]\\*|(?<![\\w])_[^_\\s][^_]*_(?![\\w])|(?<![\\w])_[^_\\s]_(?![\\w]))";
 
 function isSafeHttpUrl(url: string): boolean {
   try {
@@ -431,12 +431,17 @@ function isSafeHttpUrl(url: string): boolean {
 
 function renderInline(line: string, depth = 0): ReactNode[] {
   if (depth > 4) return [line];
+  // Local RegExp instance avoids shared `lastIndex` mutation during recursive calls (which caused OOM loops).
+  const re = new RegExp(INLINE_RE_SOURCE, "g");
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
-  INLINE_RE.lastIndex = 0;
 
-  while ((match = INLINE_RE.exec(line)) !== null) {
+  while ((match = re.exec(line)) !== null) {
+    if (match[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
     if (match.index > lastIndex) {
       nodes.push(
         <Fragment key={`t-${lastIndex}`}>{line.slice(lastIndex, match.index)}</Fragment>
@@ -507,3 +512,5 @@ function renderInline(line: string, depth = 0): ReactNode[] {
   }
   return nodes;
 }
+
+export default memo(Markdown);

@@ -12,7 +12,8 @@
   "app": {
     "windows": [
       {
-        "title": "g-hub",
+        "title": "G-HUB",
+        "backgroundColor": "#080a16",
         "width": 1200,
         "height": 780,
         "minWidth": 820,
