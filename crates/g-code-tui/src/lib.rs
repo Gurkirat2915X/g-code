@@ -1939,25 +1939,19 @@ async fn perform_mcp_modal_action(
 }
 
 #[cfg(windows)]
-fn desktop_shortcut_path(name: &str) -> Option<PathBuf> {
-    let profile = std::env::var_os("USERPROFILE")?;
-    Some(PathBuf::from(profile).join("Desktop").join(format!("{name}.lnk")))
-}
-
-#[cfg(windows)]
 fn create_desktop_shortcut(name: &str, exe_path: &std::path::Path) -> bool {
     use std::os::windows::process::CommandExt;
-    let Some(lnk) = desktop_shortcut_path(name) else {
-        return false;
-    };
+    let safe_name = name.replace('\'', "''");
     let target = exe_path.to_string_lossy().replace('\'', "''");
-    let lnk_str = lnk.to_string_lossy().replace('\'', "''");
     let work_dir = exe_path
         .parent()
         .map(|p| p.to_string_lossy().replace('\'', "''"))
         .unwrap_or_default();
+    // Use [Environment]::GetFolderPath('Desktop') so OneDrive-redirected Desktops work properly.
     let script = format!(
-        "$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk_str}');\
+        "$desk=[Environment]::GetFolderPath('Desktop');\
+         $lnk=Join-Path $desk '{safe_name}.lnk';\
+         $s=(New-Object -COM WScript.Shell).CreateShortcut($lnk);\
          $s.TargetPath='{target}';\
          $s.WorkingDirectory='{work_dir}';\
          $s.IconLocation='{target},0';\
@@ -1981,9 +1975,19 @@ fn create_desktop_shortcut(_name: &str, _exe_path: &std::path::Path) -> bool {
 
 #[cfg(windows)]
 fn remove_desktop_shortcut(name: &str) {
-    if let Some(lnk) = desktop_shortcut_path(name) {
-        let _ = std::fs::remove_file(lnk);
-    }
+    use std::os::windows::process::CommandExt;
+    let safe_name = name.replace('\'', "''");
+    let script = format!(
+        "$lnk=Join-Path ([Environment]::GetFolderPath('Desktop')) '{safe_name}.lnk';\
+         if (Test-Path $lnk) {{ Remove-Item $lnk -Force -ErrorAction SilentlyContinue }}"
+    );
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status();
 }
 
 #[cfg(not(windows))]
@@ -2009,7 +2013,7 @@ fn trigger_gspace_uninstall(
         spawn_mcp_configure(state, mcp_tx);
     }
     if spec.name == "g-hub" {
-        remove_desktop_shortcut("g-hub");
+        tokio::task::spawn_blocking(|| remove_desktop_shortcut("g-hub"));
     }
     state.push_system_notice(format!("Uninstalled `{}` from g-space.", spec.name));
 }

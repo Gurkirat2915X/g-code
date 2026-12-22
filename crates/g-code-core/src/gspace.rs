@@ -319,6 +319,29 @@ pub async fn install_gmodule_from_github(
     fs::create_dir_all(&data_dir).map_err(|e| format!("Failed creating module data dir: {e}"))?;
 
     write_binary_atomic(&dest, &bytes)?;
+
+    // On Windows (MinGW Tauri builds), `g-hub.exe` dynamically loads `WebView2Loader.dll`
+    // from its own directory — fetch it from the same release if attached.
+    #[cfg(target_os = "windows")]
+    if module_name.eq_ignore_ascii_case("g-hub")
+        && let Some(dll_asset) = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("WebView2Loader.dll"))
+        && let Ok(dll_resp) = client
+            .get(&dll_asset.browser_download_url)
+            .timeout(Duration::from_secs(60))
+            .header("User-Agent", concat!("g-code/", env!("CARGO_PKG_VERSION")))
+            .send()
+            .await
+        && dll_resp.status().is_success()
+        && let Ok(dll_bytes) = dll_resp.bytes().await
+        && !dll_bytes.is_empty()
+    {
+        let dll_dest = dir.join("WebView2Loader.dll");
+        let _ = write_binary_atomic(&dll_dest, &dll_bytes);
+    }
+
     let _ = save_gmodule_manifest(
         paths,
         &GModuleManifest {
