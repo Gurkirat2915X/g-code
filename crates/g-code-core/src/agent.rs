@@ -1,5 +1,6 @@
 //! Autonomous multi-step agent loop orchestrating LLM streaming, tool calls, and policy checks.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -108,6 +109,10 @@ pub struct SubagentSnapshot {
     pub is_error: bool,
     pub last_tool: String,
     pub summary: String,
+    /// Recent live tool activity entries (`⠋`/`✓`/`✗`) capped for memory safety.
+    pub activity_log: Vec<String>,
+    /// Live tail preview of the subagent's streaming text or final summary.
+    pub output_preview: String,
 }
 
 /// Incremental UI/persistence events emitted by [`run_agent_loop`].
@@ -193,12 +198,58 @@ pub async fn run_agent_loop(
         config.context_window
     };
     let mut wrap_up_nudged = false;
+    let mut made_code_edits = false;
+    let mut ran_verification = false;
+    let mut verify_nudged = false;
+    let mut bg_subagents: HashMap<String, BgSubagent> = HashMap::new();
 
     for step in 0..config.max_steps {
         if *cancel_rx.borrow() {
+            cancel_bg_subagents(&mut bg_subagents);
             run_stop_hook(&config, &cwd).await;
             let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
             return;
+        }
+
+        // Poll finished background subagents and surface a Claude Code-style completion notice.
+        let mut finished_notices = Vec::new();
+        for sub in bg_subagents.values_mut() {
+            if sub.cached_result.is_none()
+                && let Some(rx) = sub.result_rx.as_mut()
+            {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        sub.cached_result = Some(res);
+                        sub.result_rx = None;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        sub.cached_result = Some(ToolExecutionOutput::err(
+                            "task",
+                            "Background subagent terminated unexpectedly.",
+                        ));
+                        sub.result_rx = None;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
+            }
+            if sub.cached_result.is_some() && !sub.notified_done {
+                sub.notified_done = true;
+                let ok = !sub
+                    .cached_result
+                    .as_ref()
+                    .is_some_and(|r| r.is_error);
+                let state = if ok { "completed" } else { "stopped with error" };
+                finished_notices.push(format!(
+                    "- Background subagent `{}` (\"{}\", role=`{}`) {state}. Call `task_control(action=\"output\", id=\"{}\")` to read its result.",
+                    sub.id, sub.label, sub.role, sub.id
+                ));
+            }
+        }
+        if !finished_notices.is_empty() {
+            history.push(Message::user(format!(
+                "[background subagent update]\n{}",
+                finished_notices.join("\n")
+            )));
         }
 
         if !wrap_up_nudged && config.max_steps >= 4 && step + 2 == config.max_steps {
@@ -411,6 +462,19 @@ pub async fn run_agent_loop(
         }
 
         if tool_calls.is_empty() {
+            if !config.is_subagent
+                && made_code_edits
+                && !ran_verification
+                && !verify_nudged
+                && step + 2 < config.max_steps
+            {
+                verify_nudged = true;
+                history.push(Message::user(
+                    "[verify sensor] You edited code files in this turn without running a build, typecheck, or test command. Run a quick verification command now (or briefly state why verification was skipped).",
+                ));
+                continue;
+            }
+            cancel_bg_subagents(&mut bg_subagents);
             run_stop_hook(&config, &cwd).await;
             let _ = tx.send(AgentUiEvent::Completed {
                 stop_reason,
@@ -664,6 +728,19 @@ pub async fn run_agent_loop(
                 );
                 continue;
             }
+            if name == "task_control" {
+                let out = handle_task_control(arguments, &mut bg_subagents).await;
+                emit_tool_result(
+                    call_id,
+                    name,
+                    out,
+                    &cwd,
+                    config.trace.as_ref(),
+                    &mut history,
+                    &tx,
+                );
+                continue;
+            }
             if name == "task" {
                 let out = if config.is_subagent {
                     ToolExecutionOutput::err(
@@ -702,6 +779,10 @@ pub async fn run_agent_loop(
                                 .get("worktree")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
+                        let run_in_bg = arguments
+                            .get("run_in_background")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let (sub_cwd, created_worktree) = if use_worktree {
                             match create_temp_worktree(&cwd, call_id) {
                                 Some(wt) => (wt.clone(), Some(wt)),
@@ -710,28 +791,91 @@ pub async fn run_agent_loop(
                         } else {
                             (cwd.clone(), None)
                         };
-                        let mut sub_out = run_subagent(
-                            call_id,
-                            role,
-                            label,
-                            Arc::clone(&provider),
-                            sub_cwd.clone(),
-                            &config,
-                            Arc::clone(&policy),
-                            Arc::clone(&services),
-                            sub_prompt,
-                            sub_steps,
-                            &tx,
-                            cancel_rx.clone(),
-                        )
-                        .await;
-                        if let Some(wt) = created_worktree {
-                            let summary = cleanup_temp_worktree(&cwd, &wt);
-                            if !summary.is_empty() {
-                                sub_out.output.push_str(&format!("\n\n[worktree] {summary}"));
+                        if run_in_bg {
+                            let bg_id = call_id.to_string();
+                            let (sub_cancel_tx, sub_cancel_rx) = watch::channel(false);
+                            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+                            let bg_id_c = bg_id.clone();
+                            let role_c = role.to_string();
+                            let label_c = label.clone();
+                            let prompt_c = sub_prompt.to_string();
+                            let cwd_parent = cwd.clone();
+                            let cfg_c = config.clone();
+                            let provider_c = Arc::clone(&provider);
+                            let policy_c = Arc::clone(&policy);
+                            let services_c = Arc::clone(&services);
+                            let tx_c = tx.clone();
+                            tokio::spawn(async move {
+                                let mut sub_out = run_subagent(
+                                    &bg_id_c,
+                                    &role_c,
+                                    label_c,
+                                    provider_c,
+                                    sub_cwd,
+                                    &cfg_c,
+                                    policy_c,
+                                    services_c,
+                                    &prompt_c,
+                                    sub_steps,
+                                    &tx_c,
+                                    sub_cancel_rx,
+                                )
+                                .await;
+                                if let Some(wt) = created_worktree {
+                                    let summary = cleanup_temp_worktree(&cwd_parent, &wt);
+                                    if !summary.is_empty() {
+                                        sub_out
+                                            .output
+                                            .push_str(&format!("\n\n[worktree] {summary}"));
+                                    }
+                                }
+                                let _ = res_tx.send(sub_out);
+                            });
+                            bg_subagents.insert(
+                                bg_id.clone(),
+                                BgSubagent {
+                                    id: bg_id.clone(),
+                                    role: role.to_string(),
+                                    label: label.clone(),
+                                    cancel_tx: sub_cancel_tx,
+                                    result_rx: Some(res_rx),
+                                    cached_result: None,
+                                    notified_done: false,
+                                },
+                            );
+                            ToolExecutionOutput::ok(
+                                format!("task bg:{bg_id}"),
+                                format!(
+                                    "Started background subagent `{bg_id}` (\"{label}\", role=`{role}`). Keep working — you'll be notified when it finishes, or call `task_control(action=\"output\", id=\"{bg_id}\", wait=true)` to wait for its result."
+                                ),
+                                None,
+                            )
+                        } else {
+                            let mut sub_out = run_subagent(
+                                call_id,
+                                role,
+                                label,
+                                Arc::clone(&provider),
+                                sub_cwd.clone(),
+                                &config,
+                                Arc::clone(&policy),
+                                Arc::clone(&services),
+                                sub_prompt,
+                                sub_steps,
+                                &tx,
+                                cancel_rx.clone(),
+                            )
+                            .await;
+                            if let Some(wt) = created_worktree {
+                                let summary = cleanup_temp_worktree(&cwd, &wt);
+                                if !summary.is_empty() {
+                                    sub_out
+                                        .output
+                                        .push_str(&format!("\n\n[worktree] {summary}"));
+                                }
                             }
+                            sub_out
                         }
-                        sub_out
                     }
                 };
                 emit_tool_result(
@@ -824,7 +968,7 @@ pub async fn run_agent_loop(
                             Ok(ApprovalDecision::AllowSession) => {
                                 policy
                                     .lock()
-                                    .expect("policy mutex poisoned")
+                                    .unwrap_or_else(|e| e.into_inner())
                                     .allow_for_session(session_key);
                                 Some(true)
                             }
@@ -918,6 +1062,27 @@ pub async fn run_agent_loop(
                 }
             }
 
+            if matches!(name.as_str(), "edit_file" | "write_file" | "apply_patch")
+                && !result.is_error
+            {
+                made_code_edits = true;
+            }
+            if name == "run_command" && !result.is_error {
+                let cmd_l = arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if cmd_l.contains("test")
+                    || cmd_l.contains("check")
+                    || cmd_l.contains("build")
+                    || cmd_l.contains("pytest")
+                    || cmd_l.contains("tsc")
+                    || cmd_l.contains("lint")
+                {
+                    ran_verification = true;
+                }
+            }
             emit_tool_result(
                 call_id,
                 name,
@@ -930,6 +1095,7 @@ pub async fn run_agent_loop(
         }
     }
 
+    cancel_bg_subagents(&mut bg_subagents);
     run_stop_hook(&config, &cwd).await;
     let _ = tx.send(AgentUiEvent::Failed(format!(
         "Agent reached the step limit ({} steps).",
@@ -937,7 +1103,8 @@ pub async fn run_agent_loop(
     )));
 }
 
-fn infer_context_window(model: &str) -> u64 {
+/// Infers an approximate context window (tokens) from common model family names.
+pub fn infer_context_window(model: &str) -> u64 {
     let lower = model.to_ascii_lowercase();
     if lower.contains("gpt-4.1") || lower.contains("gemini-2") || lower.contains("gemini-3") {
         1_000_000
@@ -1076,14 +1243,197 @@ fn cleanup_temp_worktree(cwd: &PathBuf, wt_dir: &PathBuf) -> String {
     }
 }
 
+struct BgSubagent {
+    id: String,
+    role: String,
+    label: String,
+    cancel_tx: watch::Sender<bool>,
+    result_rx: Option<tokio::sync::oneshot::Receiver<ToolExecutionOutput>>,
+    cached_result: Option<ToolExecutionOutput>,
+    notified_done: bool,
+}
+
+fn cancel_bg_subagents(bg: &mut HashMap<String, BgSubagent>) {
+    for sub in bg.values_mut() {
+        if sub.cached_result.is_none() {
+            let _ = sub.cancel_tx.send(true);
+        }
+    }
+}
+
+async fn handle_task_control(
+    args: &Value,
+    bg: &mut HashMap<String, BgSubagent>,
+) -> ToolExecutionOutput {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "list" => {
+            if bg.is_empty() {
+                return ToolExecutionOutput::ok(
+                    "task_control list (0)",
+                    "No background subagents spawned in this turn.",
+                    None,
+                );
+            }
+            let mut rows = Vec::with_capacity(bg.len() + 1);
+            rows.push(format!("{} background subagent(s):", bg.len()));
+            for sub in bg.values_mut() {
+                if sub.cached_result.is_none()
+                    && let Some(rx) = sub.result_rx.as_mut()
+                    && let Ok(res) = rx.try_recv()
+                {
+                    sub.cached_result = Some(res);
+                    sub.result_rx = None;
+                }
+                let status = match &sub.cached_result {
+                    None => "running",
+                    Some(r) if r.is_error => "error",
+                    Some(_) => "done",
+                };
+                rows.push(format!(
+                    "- `{}` [{}] (role=`{}`) — {}",
+                    sub.id, status, sub.role, sub.label
+                ));
+            }
+            ToolExecutionOutput::ok(
+                format!("task_control list ({})", bg.len()),
+                rows.join("\n"),
+                None,
+            )
+        }
+        "output" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() {
+                return ToolExecutionOutput::err("task_control", "Missing required string `id`.");
+            }
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 120);
+            let Some(sub) = bg.get_mut(id) else {
+                return ToolExecutionOutput::err(
+                    "task_control",
+                    format!("Unknown background subagent `{id}`."),
+                );
+            };
+            if let Some(cached) = &sub.cached_result {
+                return cached.clone();
+            }
+            if let Some(mut rx) = sub.result_rx.take() {
+                if wait {
+                    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), &mut rx)
+                        .await
+                    {
+                        Ok(Ok(res)) => {
+                            sub.cached_result = Some(res.clone());
+                            sub.notified_done = true;
+                            return res;
+                        }
+                        Ok(Err(_)) => {
+                            let err = ToolExecutionOutput::err(
+                                "task",
+                                "Background subagent terminated unexpectedly.",
+                            );
+                            sub.cached_result = Some(err.clone());
+                            sub.notified_done = true;
+                            return err;
+                        }
+                        Err(_) => {
+                            sub.result_rx = Some(rx);
+                            return ToolExecutionOutput::ok(
+                                format!("task_control waiting {id}"),
+                                format!(
+                                    "Background subagent `{id}` is still running after {timeout_secs}s. Continue working or check again later."
+                                ),
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            sub.cached_result = Some(res.clone());
+                            sub.notified_done = true;
+                            return res;
+                        }
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                            sub.result_rx = Some(rx);
+                            return ToolExecutionOutput::ok(
+                                format!("task_control running {id}"),
+                                format!(
+                                    "Background subagent `{id}` (\"{}\") is still running. Pass `wait: true` to block until it finishes.",
+                                    sub.label
+                                ),
+                                None,
+                            );
+                        }
+                        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                            let err = ToolExecutionOutput::err(
+                                "task",
+                                "Background subagent terminated unexpectedly.",
+                            );
+                            sub.cached_result = Some(err.clone());
+                            sub.notified_done = true;
+                            return err;
+                        }
+                    }
+                }
+            }
+            ToolExecutionOutput::err("task_control", format!("No result handle for `{id}`."))
+        }
+        "stop" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() {
+                return ToolExecutionOutput::err("task_control", "Missing required string `id`.");
+            }
+            let Some(sub) = bg.get_mut(id) else {
+                return ToolExecutionOutput::err(
+                    "task_control",
+                    format!("Unknown background subagent `{id}`."),
+                );
+            };
+            let _ = sub.cancel_tx.send(true);
+            ToolExecutionOutput::ok(
+                format!("task_control stop {id}"),
+                format!("Sent cancellation signal to background subagent `{id}`."),
+                None,
+            )
+        }
+        other => ToolExecutionOutput::err(
+            "task_control",
+            format!("Unknown action `{other}`. Use `list`, `output`, or `stop`."),
+        ),
+    }
+}
+
 fn is_parallel_read_only_subagent(args: &Value) -> bool {
+    let role = args
+        .get("role")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let worktree = args
+        .get("worktree")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     matches!(
-        args.get("role")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
+        role.as_deref(),
         None | Some("" | "explore" | "review" | "plan")
-    )
+    ) || (role.as_deref() == Some("general") && worktree)
 }
 
 fn is_parallel_safe_read_tool(name: &str, args: &Value) -> bool {
@@ -1307,6 +1657,8 @@ fn run_subagent<'a>(
         is_error: false,
         last_tool: String::new(),
         summary: "starting...".into(),
+        activity_log: Vec::new(),
+        output_preview: String::new(),
     };
     let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap.clone()));
 
@@ -1335,11 +1687,55 @@ fn run_subagent<'a>(
             ev = sub_rx.recv() => {
                 let Some(ev) = ev else { break; };
                 match ev {
-                    AgentUiEvent::TextDelta(d) => final_text.push_str(&d),
+                    AgentUiEvent::TextDelta(d) => {
+                        final_text.push_str(&d);
+                        let tail_start = final_text
+                            .len()
+                            .saturating_sub(1200);
+                        let safe_start = (tail_start..=final_text.len())
+                            .find(|&i| final_text.is_char_boundary(i))
+                            .unwrap_or(final_text.len());
+                        snap.output_preview = final_text[safe_start..].to_string();
+                        if d.contains('\n') || final_text.len() % 120 < d.len() {
+                            let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap.clone()));
+                        }
+                    }
                     AgentUiEvent::ToolStarted { name, target, .. } => {
                         snap.step = (snap.step + 1).min(max_steps);
-                        snap.last_tool = if target.is_empty() { name } else { format!("{name} {target}") };
+                        snap.last_tool = if target.is_empty() {
+                            name
+                        } else {
+                            format!("{name} {target}")
+                        };
                         snap.summary = format!("running {}", snap.last_tool);
+                        if snap.activity_log.len() >= 40 {
+                            snap.activity_log.remove(0);
+                        }
+                        snap.activity_log.push(format!("⠋ {}", snap.last_tool));
+                        let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap.clone()));
+                    }
+                    AgentUiEvent::ToolFinished {
+                        name,
+                        summary,
+                        is_error,
+                        ..
+                    } => {
+                        let glyph = if is_error { "✗" } else { "✓" };
+                        let entry_text = if summary.trim().is_empty() {
+                            name
+                        } else {
+                            summary.trim().to_string()
+                        };
+                        if let Some(last) = snap.activity_log.last_mut()
+                            && last.starts_with("⠋ ")
+                        {
+                            *last = format!("{glyph} {entry_text}");
+                        } else {
+                            if snap.activity_log.len() >= 40 {
+                                snap.activity_log.remove(0);
+                            }
+                            snap.activity_log.push(format!("{glyph} {entry_text}"));
+                        }
                         let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap.clone()));
                     }
                     AgentUiEvent::ApprovalNeeded(req) => {
@@ -1382,6 +1778,7 @@ fn run_subagent<'a>(
     } else {
         let trimmed = final_text.trim();
         snap.summary = trimmed.lines().next().unwrap_or("").chars().take(120).collect();
+        snap.output_preview = trimmed.chars().take(2000).collect();
         let _ = parent_tx.send(AgentUiEvent::SubagentUpdated(snap));
         ToolExecutionOutput::ok(format!("task [{norm_role}] {label}"), trimmed, None)
     }

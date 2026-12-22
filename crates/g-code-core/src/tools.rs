@@ -310,9 +310,42 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "worktree": {
                     "type": "boolean",
                     "description": "If true with role `general`, run in an isolated detached git worktree and report changed files on completion."
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "If true, spawn this subagent asynchronously and return immediately with its `task_id` so you can keep working and check results via `task_control`."
                 }
             },
             "required": ["prompt"]
+        }),
+    });
+    defs.push(ToolDefinition {
+        name: "task_control".into(),
+        description: "Manage background subagents spawned with `task(..., run_in_background: true)`: `list` active/finished subagents, fetch `output` (optionally `wait: true`), or `stop` a running subagent cleanly.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "output", "stop"],
+                    "description": "Action to perform on background subagents."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Background subagent task_id (required for `output` and `stop`)."
+                },
+                "wait": {
+                    "type": "boolean",
+                    "description": "For `output`: if true and still running, wait up to `timeout_secs` for completion."
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 120,
+                    "description": "Wait timeout in seconds when `wait: true` (default 30, max 120)."
+                }
+            },
+            "required": ["action"]
         }),
     });
     defs

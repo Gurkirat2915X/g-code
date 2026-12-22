@@ -130,7 +130,7 @@ impl PolicyEngine {
     ) -> PolicyDecision {
         if matches!(
             tool_name,
-            "tool_search" | "load_skill" | "web_search" | "todowrite" | "todoread" | "memory" | "wait"
+            "tool_search" | "load_skill" | "web_search" | "todowrite" | "todoread" | "memory" | "wait" | "task_control"
         ) {
             return PolicyDecision::Allow;
         }

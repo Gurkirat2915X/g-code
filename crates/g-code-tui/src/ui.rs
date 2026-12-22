@@ -17,6 +17,7 @@ use crate::app::{
     AppState, CachedEntryRender, ChatEntry, ChatRole, ToolCallCard, ToolCardStatus, UiHitboxes,
 };
 use crate::approval;
+use crate::checkpoints_ui;
 use crate::gspace_ui;
 use crate::help;
 use crate::markdown;
@@ -40,10 +41,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     let theme = Theme::for_mode(state.secret_mode);
 
     let matches = state.matching_commands();
-    let attach_h: u16 = if state.pending_images.is_empty() && state.queued_prompts.is_empty() {
-        0
+    let queue_rows: u16 = if state.pending_images.is_empty() {
+        state.queued_prompts.len().min(3) as u16
     } else {
+        0
+    };
+    let attach_h: u16 = if !state.pending_images.is_empty() {
         1
+    } else {
+        queue_rows
     };
 
     let chunks = Layout::vertical([
@@ -82,6 +88,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         || state.usage_open
         || state.services_modal.open
         || state.gspace_modal.open
+        || state.checkpoints_modal.open
         || state.skills_modal.open
         || state.mcp_modal.open
         || state.subagents_modal.open
@@ -177,6 +184,16 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         );
     }
 
+    if state.checkpoints_modal.open {
+        checkpoints_ui::render_checkpoints_modal(
+            frame,
+            &mut state.checkpoints_modal,
+            &state.undo_stack,
+            state.is_streaming,
+            &theme,
+        );
+    }
+
     if state.skills_modal.open {
         skills_ui::render_skills_modal(
             frame,
@@ -234,8 +251,8 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
         PermissionMode::Auto => theme.pill_warning(),
         PermissionMode::Yolo => theme.pill_error(),
     };
-    let version_text = format!("v{} ", env!("CARGO_PKG_VERSION"));
-    let version_w = version_text.chars().count() as u16;
+    let version_text = concat!("v", env!("CARGO_PKG_VERSION"), " ");
+    let version_w = version_text.len() as u16;
     let right_w = (mode_w + 1 + version_w).min(area.width);
     let bg_style = Style::default().bg(theme.surface);
 
@@ -291,10 +308,16 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
         let pulse_frames = ["●○○", "○●○", "○○●", "○●○"];
         let pulse = pulse_frames[state.tick_count % pulse_frames.len()];
         let sub_text = format!(" ⚡ {running_subs} {pulse} ");
+        let sub_x = next_x + 2;
+        let sub_w = sub_text.chars().count() as u16;
+        if sub_x < avail_end {
+            state.hitboxes.subagents_badge =
+                Some(Rect::new(sub_x, area.y, sub_w.min(avail_end - sub_x), 1));
+        }
         bar_spans.push(Span::styled("  ", bg_style));
         bar_spans.push(Span::styled(sub_text, theme.pill_active()));
     }
-    let _ = (next_x, spinner, status_color);
+    let _ = (spinner, status_color);
 
     let right_line = Line::from(vec![
         Span::styled(mode_text, mode_style),
@@ -403,19 +426,33 @@ fn render_hero_starfield(frame: &mut Frame, area: Rect, tick: usize) {
 
     let mut bg_lines = Vec::with_capacity(h);
     for row in 0..h {
-        let mut spans = Vec::with_capacity(w);
+        let mut spans = Vec::with_capacity(w / 3 + 4);
+        let mut run_bg: Option<ratatui::style::Color> = None;
+        let mut run_len = 0usize;
         for col in 0..w {
             let bg = gspace_ui::nebula_bg(col, row, w, h, tick);
+            let flush_run = |spans: &mut Vec<Span<'static>>,
+                             run_bg: &mut Option<ratatui::style::Color>,
+                             run_len: &mut usize| {
+                if let Some(c) = run_bg.take()
+                    && *run_len > 0
+                {
+                    spans.push(Span::styled(" ".repeat(*run_len), Style::default().bg(c)));
+                    *run_len = 0;
+                }
+            };
             if comet_active
                 && let Some((ch, fg)) =
                     gspace_ui::comet_cell(col as i32, row as i32, comet_x, comet_y)
             {
+                flush_run(&mut spans, &mut run_bg, &mut run_len);
                 spans.push(Span::styled(ch.to_string(), Style::default().fg(fg).bg(bg)));
                 continue;
             }
             let hx = (col + tick / 5) as u64;
             let hy = row as u64;
             if gspace_ui::space_hash(hx, hy.wrapping_add(709)) % 220 == 0 {
+                flush_run(&mut spans, &mut run_bg, &mut run_len);
                 let c = gspace_ui::hero_star_color(col, row, tick);
                 let ch = if (tick / 5 + col + row) % 2 == 0 {
                     '✦'
@@ -424,6 +461,7 @@ fn render_hero_starfield(frame: &mut Frame, area: Rect, tick: usize) {
                 };
                 spans.push(Span::styled(ch.to_string(), Style::default().fg(c).bg(bg)));
             } else if gspace_ui::space_hash(hx, hy.wrapping_add(313)) % 95 == 0 {
+                flush_run(&mut spans, &mut run_bg, &mut run_len);
                 let c = gspace_ui::star_color(col, row, tick);
                 let ch = if gspace_ui::space_hash(hx, hy.wrapping_add(19)) % 2 == 0 {
                     '*'
@@ -432,6 +470,7 @@ fn render_hero_starfield(frame: &mut Frame, area: Rect, tick: usize) {
                 };
                 spans.push(Span::styled(ch.to_string(), Style::default().fg(c).bg(bg)));
             } else if gspace_ui::space_hash(hx, hy.wrapping_add(41)) % 45 == 0 {
+                flush_run(&mut spans, &mut run_bg, &mut run_len);
                 let lum = 88 + (gspace_ui::space_hash(hx, hy) % 65) as u8;
                 spans.push(Span::styled(
                     "·",
@@ -443,9 +482,18 @@ fn render_hero_starfield(frame: &mut Frame, area: Rect, tick: usize) {
                         ))
                         .bg(bg),
                 ));
+            } else if run_bg == Some(bg) {
+                run_len += 1;
             } else {
-                spans.push(Span::styled(" ", Style::default().bg(bg)));
+                flush_run(&mut spans, &mut run_bg, &mut run_len);
+                run_bg = Some(bg);
+                run_len = 1;
             }
+        }
+        if let Some(c) = run_bg
+            && run_len > 0
+        {
+            spans.push(Span::styled(" ".repeat(run_len), Style::default().bg(c)));
         }
         bg_lines.push(Line::from(spans));
     }
@@ -576,6 +624,9 @@ fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: 
     frame.render_widget(Paragraph::new(card_body).block(card_block), card_rect);
 }
 
+/// Maximum rendered lines shown inside an expanded thinking block before scrolling activates.
+const MAX_THINKING_VISIBLE_LINES: usize = 10;
+
 fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let inner_width = area.width.saturating_sub(5).max(1);
     let inner_height = area.height.max(1);
@@ -591,6 +642,7 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
     for (idx, entry) in state.entries.iter().enumerate() {
         let is_active = state.is_streaming && idx + 1 == entries_len;
         let tool_sig = compute_tool_sig(&entry.tool_calls);
+        let thinking_scroll = state.thinking_scrolls.get(&idx).copied();
 
         let hit = state.render_cache[idx].as_ref().is_some_and(|c| {
             c.role == entry.role
@@ -598,6 +650,7 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
                 && c.show_thinking == state.show_thinking
                 && c.secret_mode == state.secret_mode
                 && c.thinking_len == entry.thinking.len()
+                && c.thinking_scroll == thinking_scroll
                 && c.content_len == entry.content.len()
                 && c.tool_sig == tool_sig
                 && c.is_active == is_active
@@ -622,14 +675,16 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
                 );
             }
         } else {
-            let (rendered, thinking_header_rel, tool_header_rels) = render_entry_lines(
-                entry,
-                is_active,
-                spinner,
-                state.show_thinking,
-                inner_width,
-                theme,
-            );
+            let (rendered, thinking_header_rel, thinking_body_rel, tool_header_rels) =
+                render_entry_lines(
+                    entry,
+                    is_active,
+                    spinner,
+                    state.show_thinking,
+                    thinking_scroll,
+                    inner_width,
+                    theme,
+                );
             let (wrapped_rows, line_positions) =
                 measure_wrapped_lines(&rendered, inner_width as usize);
             state.render_cache[idx] = Some(CachedEntryRender {
@@ -638,6 +693,7 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
                 show_thinking: state.show_thinking,
                 secret_mode: state.secret_mode,
                 thinking_len: entry.thinking.len(),
+                thinking_scroll,
                 content_len: entry.content.len(),
                 tool_sig,
                 is_active,
@@ -646,6 +702,7 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
                 wrapped_rows: wrapped_rows.max(1),
                 line_positions,
                 thinking_header_rel,
+                thinking_body_rel,
                 tool_header_rels,
             });
         }
@@ -740,6 +797,27 @@ fn render_chat(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Them
                         screen_y,
                         area.width.saturating_sub(1),
                         1,
+                    ));
+                }
+            }
+            if let Some((body_start_rel, body_end_rel, max_t_scroll)) = cached.thinking_body_rel
+                && max_t_scroll > 0
+                && let Some(&start_row) = cached.line_positions.get(body_start_rel)
+            {
+                let end_row = cached
+                    .line_positions
+                    .get(body_end_rel)
+                    .copied()
+                    .unwrap_or(cached.wrapped_rows) as usize;
+                let vis_start = (entry_start + start_row as usize).max(view_start);
+                let vis_end = (entry_start + end_row).min(view_end);
+                if vis_end > vis_start {
+                    let screen_y = area.y + (vis_start - view_start) as u16;
+                    let h = (vis_end - vis_start) as u16;
+                    state.hitboxes.thinking_scroll_rects.push((
+                        Rect::new(area.x, screen_y, area.width.saturating_sub(1), h),
+                        idx,
+                        max_t_scroll,
                     ));
                 }
             }
@@ -875,13 +953,19 @@ fn render_entry_lines(
     is_active: bool,
     spinner: &str,
     show_thinking: bool,
+    thinking_scroll: Option<usize>,
     inner_width: u16,
     theme: &Theme,
-) -> (Vec<Line<'static>>, Option<usize>, Vec<(usize, usize)>) {
+) -> (
+    Vec<Line<'static>>,
+    Option<usize>,
+    Option<(usize, usize, usize)>,
+    Vec<(usize, usize)>,
+) {
     let md_width = Some(inner_width as usize);
-    let thinking_md_width = Some(inner_width.saturating_sub(2).max(1) as usize);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut thinking_header_rel = None;
+    let mut thinking_body_rel = None;
     let mut tool_header_rels = Vec::new();
 
     match entry.role {
@@ -913,25 +997,112 @@ fn render_entry_lines(
                 let thought_lines = entry.thinking.lines().count().max(1);
                 thinking_header_rel = Some(lines.len());
                 if show_thinking {
-                    lines.push(Line::from(Span::styled(
-                        format!("│ ▾ thinking ({thought_lines} lines)"),
-                        Style::default()
-                            .fg(theme.muted)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
                     let thinking_style = Style::default()
-                        .fg(theme.muted)
+                        .fg(theme.text_dim)
+                        .bg(theme.surface)
                         .add_modifier(Modifier::ITALIC);
-                    for mut md_line in markdown::render_markdown_with_width(
+                    let content_w = inner_width.saturating_sub(4).max(1) as usize;
+                    let all_md = markdown::render_markdown_with_width(
                         &entry.thinking,
                         thinking_style,
-                        thinking_md_width,
-                    ) {
-                        md_line
-                            .spans
-                            .insert(0, Span::styled("│ ", Style::default().fg(theme.muted)));
+                        Some(content_w),
+                    );
+                    let total_md = all_md.len();
+                    let max_t_scroll = total_md.saturating_sub(MAX_THINKING_VISIBLE_LINES);
+                    let start = if max_t_scroll == 0 {
+                        0
+                    } else if let Some(saved) = thinking_scroll {
+                        saved.min(max_t_scroll)
+                    } else {
+                        // Auto-follow latest reasoning lines at the bottom until user scrolls up
+                        max_t_scroll
+                    };
+                    let end = (start + MAX_THINKING_VISIBLE_LINES).min(total_md);
+                    let shown = end.saturating_sub(start).max(1);
+                    let card_w = inner_width.saturating_sub(1).max(20) as usize;
+
+                    // Top framed header: `╭─ ▾ thinking · N lines ──── X–Y / N ─╮`
+                    let left_label = format!("╭─ ▾ thinking · {thought_lines} lines ");
+                    let right_label = if max_t_scroll > 0 {
+                        format!(" {}–{} / {} ─╮", start + 1, end, total_md)
+                    } else {
+                        "╮".to_string()
+                    };
+                    let dash_count = card_w
+                        .saturating_sub(left_label.chars().count() + right_label.chars().count());
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            left_label,
+                            Style::default()
+                                .fg(theme.muted)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                        Span::styled("─".repeat(dash_count), Style::default().fg(theme.muted)),
+                        Span::styled(
+                            right_label,
+                            Style::default().fg(if max_t_scroll > 0 {
+                                theme.accent_soft
+                            } else {
+                                theme.muted
+                            }),
+                        ),
+                    ]));
+
+                    // Left-rail mini scrollbar thumb position
+                    let (thumb_start, thumb_len) = if max_t_scroll > 0 {
+                        let t_len = ((shown * shown) / total_md.max(1)).clamp(1, shown);
+                        let max_pos = shown.saturating_sub(t_len);
+                        let t_start = (start * max_pos) / max_t_scroll.max(1);
+                        (t_start, t_len)
+                    } else {
+                        (0, 0)
+                    };
+
+                    let body_start_rel = lines.len();
+                    for (rel_i, mut md_line) in all_md
+                        .into_iter()
+                        .skip(start)
+                        .take(MAX_THINKING_VISIBLE_LINES)
+                        .enumerate()
+                    {
+                        let on_thumb = max_t_scroll > 0
+                            && rel_i >= thumb_start
+                            && rel_i < thumb_start + thumb_len;
+                        let rail = if on_thumb {
+                            Span::styled("┃ ", Style::default().fg(theme.accent).bg(theme.surface))
+                        } else {
+                            Span::styled("│ ", Style::default().fg(theme.muted).bg(theme.surface))
+                        };
+                        md_line.spans.insert(0, rail);
                         lines.push(md_line);
                     }
+                    let body_end_rel = lines.len();
+
+                    // Bottom framed border with subtle `↑↓` hint when scrollable
+                    let b_left = "╰";
+                    let b_right = if max_t_scroll > 0 {
+                        " ↑↓ ─╯"
+                    } else {
+                        "╯"
+                    };
+                    let b_dashes = card_w
+                        .saturating_sub(b_left.chars().count() + b_right.chars().count());
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{b_left}{}", "─".repeat(b_dashes)),
+                            Style::default().fg(theme.muted),
+                        ),
+                        Span::styled(
+                            b_right,
+                            Style::default().fg(if max_t_scroll > 0 {
+                                theme.text_dim
+                            } else {
+                                theme.muted
+                            }),
+                        ),
+                    ]));
+
+                    thinking_body_rel = Some((body_start_rel, body_end_rel, max_t_scroll));
                 } else if is_active && entry.content.is_empty() {
                     lines.push(Line::from(Span::styled(
                         format!("│ {spinner} thinking ({thought_lines} lines)"),
@@ -1110,7 +1281,7 @@ fn render_entry_lines(
         }
     }
 
-    (lines, thinking_header_rel, tool_header_rels)
+    (lines, thinking_header_rel, thinking_body_rel, tool_header_rels)
 }
 
 fn render_command_palette(
@@ -1190,25 +1361,101 @@ fn render_command_palette(
 fn render_queued_prompts_strip(
     frame: &mut Frame,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     theme: &Theme,
 ) {
-    let count = state.queued_prompts.len();
-    let preview: String = state
-        .queued_prompts
-        .front()
-        .map(|s| s.chars().take(52).collect())
-        .unwrap_or_default();
-    let line = Line::from(vec![
-        Span::styled(format!(" queued ({count}) "), theme.pill_warning()),
-        Span::styled("  ", Style::default()),
-        Span::styled(preview, Style::default().fg(theme.text_dim)),
-        Span::styled(
-            "  · F2 / Ctrl+Enter force-sends",
-            Style::default().fg(theme.muted),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+    let total = state.queued_prompts.len();
+    let visible = total.min(3).min(area.height as usize);
+    let badge_w = 13usize;
+
+    for idx in 0..visible {
+        let row_y = area.y + idx as u16;
+        let row_rect = Rect::new(area.x, row_y, area.width, 1);
+
+        let raw = &state.queued_prompts[idx];
+        let collapsed: String = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let send_label = " ↵ Send now ";
+        let remove_label = " ✕ ";
+        let send_w = send_label.chars().count() as u16;
+        let remove_w = remove_label.chars().count() as u16;
+        let buttons_w = send_w + 1 + remove_w;
+
+        let prefix_spans = if idx == 0 {
+            let badge = if total > 3 {
+                format!(" queued {total} ")
+            } else {
+                format!(" queued ({total}) ")
+            };
+            vec![
+                Span::styled(badge, theme.pill_warning()),
+                Span::styled("  ", Style::default().bg(theme.surface)),
+            ]
+        } else {
+            vec![Span::styled(
+                " ".repeat(badge_w),
+                Style::default().bg(theme.surface),
+            )]
+        };
+        let prefix_w: u16 = prefix_spans
+            .iter()
+            .map(|s| s.content.chars().count() as u16)
+            .sum();
+
+        let text_avail = area
+            .width
+            .saturating_sub(prefix_w + buttons_w + 2) as usize;
+        let preview = if collapsed.chars().count() > text_avail && text_avail > 1 {
+            let cut: String = collapsed.chars().take(text_avail - 1).collect();
+            format!("{cut}…")
+        } else {
+            collapsed
+        };
+
+        let mut spans = prefix_spans;
+        spans.push(Span::styled(
+            preview,
+            Style::default().fg(theme.text).bg(theme.surface),
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.surface)),
+            row_rect,
+        );
+
+        if area.width > buttons_w + 4 {
+            let remove_x = area.x + area.width - remove_w;
+            let send_x = remove_x - 1 - send_w;
+            let send_rect = Rect::new(send_x, row_y, send_w, 1);
+            let remove_rect = Rect::new(remove_x, row_y, remove_w, 1);
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    send_label,
+                    Style::default()
+                        .fg(theme.badge_fg)
+                        .bg(theme.accent_soft)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                send_rect,
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    remove_label,
+                    Style::default()
+                        .fg(theme.error)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                remove_rect,
+            );
+
+            state.hitboxes.queued_send_btns.push((send_rect, idx));
+            state.hitboxes.queued_remove_btns.push((remove_rect, idx));
+        }
+    }
 }
 
 fn render_pending_images_strip(
@@ -1505,8 +1752,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(modal_text.contains("Token & Context Breakdown"));
-        assert!(modal_text.contains("System prompt"));
-        assert!(modal_text.contains("Composer draft"));
+        assert!(modal_text.contains("System"));
+        assert!(modal_text.contains("Draft"));
     }
 
     #[test]
@@ -1873,5 +2120,44 @@ mod tests {
         assert_eq!(cached.lines.as_ptr(), ptr_before);
         assert_eq!(cached.spinner_frame, SPINNER_FRAMES[1]);
         assert!(cached.lines[0].spans[0].content.contains(SPINNER_FRAMES[1]));
+    }
+
+    #[test]
+    fn expanded_thinking_caps_height_and_scrolls() {
+        let thinking = (1..=25)
+            .map(|i| format!("thought line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let entry = ChatEntry {
+            role: ChatRole::Assistant,
+            content: "done".into(),
+            thinking,
+            tool_calls: Vec::new(),
+        };
+        let theme = Theme::default();
+
+        // Default (auto-follow bottom)
+        let (lines_bottom, _, body_rel, _) =
+            render_entry_lines(&entry, false, "⠋", true, None, 80, &theme);
+        let (start, end, max_scroll) = body_rel.expect("should record thinking body range");
+        assert_eq!(end - start, MAX_THINKING_VISIBLE_LINES);
+        assert!(max_scroll > 0);
+        let header_bottom: String = lines_bottom[1]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(header_bottom.contains("╭─ ▾ thinking"));
+        assert!(header_bottom.contains("/"));
+
+        // Scrolled to top
+        let (lines_top, _, _, _) =
+            render_entry_lines(&entry, false, "⠋", true, Some(0), 80, &theme);
+        let header_top: String = lines_top[1]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(header_top.contains("1–10 /"));
     }
 }

@@ -225,7 +225,8 @@ pub fn footer_context_badge(
     system_prompt: &str,
     theme: &Theme,
 ) -> (String, String, ratatui::style::Color) {
-    format_context_badge(current_context_tokens(state, system_prompt), theme)
+    let limit = active_context_limit(&state.active_model);
+    format_context_badge(current_context_tokens(state, system_prompt), limit, theme)
 }
 
 pub(crate) fn footer_context_badge_for_state(
@@ -234,11 +235,20 @@ pub(crate) fn footer_context_badge_for_state(
 ) -> (String, String, ratatui::style::Color) {
     let bd = compute_state_breakdown_cached(state);
     let used = total_tokens_from_breakdown(state, &bd);
-    format_context_badge(used, theme)
+    let limit = active_context_limit(&state.active_model);
+    format_context_badge(used, limit, theme)
 }
 
-fn format_context_badge(used: u64, theme: &Theme) -> (String, String, ratatui::style::Color) {
-    let pct = ((used as f64) / (CONTEXT_WINDOW_LIMIT as f64) * 100.0).min(100.0);
+fn active_context_limit(model: &str) -> u64 {
+    g_code_core::infer_context_window(model).max(1)
+}
+
+fn format_context_badge(
+    used: u64,
+    limit: u64,
+    theme: &Theme,
+) -> (String, String, ratatui::style::Color) {
+    let pct = ((used as f64) / (limit as f64) * 100.0).min(100.0);
     let ring = context_ring_glyph(pct);
     let color = if pct >= 80.0 {
         theme.error
@@ -250,9 +260,10 @@ fn format_context_badge(used: u64, theme: &Theme) -> (String, String, ratatui::s
         theme.muted
     };
     let text = format!(
-        " {} {}/200k ({:.0}%) ",
+        " {} {}/{} ({:.0}%) ",
         ring,
         format_compact_tokens(used),
+        format_compact_tokens(limit),
         pct.round()
     );
     (ring.to_string(), text, color)
@@ -291,11 +302,11 @@ fn render_usage_modal_with_breakdown(
     let mut modal_box = None;
     let inner = widgets::render_modal_shell(
         frame,
-        " Token & Context Breakdown (200k Window) ",
-        80,
-        88,
-        56,
-        90,
+        " ✦ Token & Context Breakdown ",
+        78,
+        96,
+        58,
+        92,
         18,
         28,
         theme,
@@ -304,49 +315,69 @@ fn render_usage_modal_with_breakdown(
     state.hitboxes.usage_modal = modal_box;
 
     let sections = Layout::vertical([
-        Constraint::Min(8),
+        Constraint::Min(10),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(inner);
 
+    let limit = active_context_limit(&state.active_model);
     let used = total_tokens_from_breakdown(state, &bd);
-    let pct = ((used as f64) / (CONTEXT_WINDOW_LIMIT as f64) * 100.0).min(100.0);
-    let remaining = CONTEXT_WINDOW_LIMIT.saturating_sub(used);
+    let pct = ((used as f64) / (limit as f64) * 100.0).min(100.0);
+    let remaining = limit.saturating_sub(used);
     let ring = context_ring_glyph(pct);
     let gauge_color = if pct >= 80.0 {
         theme.error
     } else if pct >= 50.0 {
         theme.warning
     } else {
-        theme.success
+        theme.accent_soft
     };
 
-    let bar_w = 24usize;
-    let filled = (((pct / 100.0) * bar_w as f64).round() as usize).min(bar_w);
-    let bar_str = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
-
+    let bar_w = (sections[0].width as usize).saturating_sub(6).clamp(24, 58);
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(vec![
             Span::styled(format!("{ring} Context  "), theme.title_bold(gauge_color)),
-            Span::styled(bar_str, Style::default().fg(gauge_color)),
             Span::styled(
-                format!("  {used} / {CONTEXT_WINDOW_LIMIT} ({pct:.1}%)"),
+                format!(
+                    "{} / {}",
+                    format_compact_tokens(used),
+                    format_compact_tokens(limit)
+                ),
                 theme.title_bold(theme.text),
             ),
-        ]),
-        Line::from(Span::styled(
-            format!(
-                "  Free: {remaining} tok  ·  {}:{}",
-                state.active_profile, state.active_model
+            Span::styled(
+                format!(" ({pct:.1}%)"),
+                Style::default().fg(gauge_color),
             ),
+            Span::styled(
+                format!("   ·   Free: {}", format_compact_tokens(remaining)),
+                Style::default().fg(theme.text_dim),
+            ),
+        ]),
+        stacked_context_bar(&bd, bar_w, limit, theme),
+        Line::from(Span::styled(
+            format!("  {}:{}", state.active_profile, state.active_model),
             Style::default().fg(theme.muted),
         )),
-        Line::from(Span::styled(
-            "Last Turn (Provider Reported)",
-            theme.title_bold(theme.accent),
-        )),
+        widgets::divider_line(sections[0].width, theme),
     ];
+
+    // Section 1: Last Turn (Provider Reported)
+    let mut last_hdr = vec![Span::styled(
+        "Last Turn ",
+        theme.title_bold(theme.accent),
+    )];
+    if let Some(u) = state.last_usage
+        && u.cached_tokens > 0
+    {
+        let cache_pct = (u.cached_tokens as f64 / u.input_tokens.max(1) as f64) * 100.0;
+        last_hdr.push(Span::styled(
+            format!(" cache {cache_pct:.0}% "),
+            theme.pill_success(),
+        ));
+    }
+    lines.push(Line::from(last_hdr));
 
     if let Some(u) = state.last_usage {
         let total = u.total().max(1);
@@ -359,7 +390,7 @@ fn render_usage_modal_with_breakdown(
             .unwrap_or_else(|| "—".into());
 
         lines.push(metric_bar_line(
-            "  Input (Prompt)",
+            "  Input",
             u.input_tokens,
             in_pct,
             theme.accent_soft,
@@ -376,7 +407,7 @@ fn render_usage_modal_with_breakdown(
             ));
         }
         lines.push(metric_bar_line(
-            "  Output (Reply)",
+            "  Output",
             u.output_tokens,
             out_pct,
             theme.success,
@@ -391,9 +422,9 @@ fn render_usage_modal_with_breakdown(
                 theme.warning,
                 theme,
             ));
-            let a_pct = 100.0 - r_pct;
+            let a_pct = (100.0 - r_pct).max(0.0);
             lines.push(metric_bar_line(
-                "    └ Final Answer",
+                "    └ Answer",
                 u.answer_tokens(),
                 a_pct,
                 theme.text,
@@ -401,16 +432,20 @@ fn render_usage_modal_with_breakdown(
             ));
         }
         lines.push(Line::from(Span::styled(
-            format!("  Total: {} tok   ·   Stop reason: {stop}", u.total()),
+            format!(
+                "  Total: {} tok   ·   Stop: {stop}",
+                format_commas(u.total())
+            ),
             Style::default().fg(theme.text_dim),
         )));
     } else {
         lines.push(Line::from(Span::styled(
-            "  No provider usage reported yet — send a prompt to see exact token counts.",
+            "  No provider usage reported yet — send a prompt for exact counts.",
             Style::default().fg(theme.muted),
         )));
     }
 
+    // Section 2: Session Totals
     lines.push(Line::from(Span::styled(
         "Session Totals",
         theme.title_bold(theme.accent),
@@ -422,40 +457,53 @@ fn render_usage_modal_with_breakdown(
         0
     };
     lines.push(Line::from(vec![
-        Span::styled("  Turns: ", Style::default().fg(theme.muted)),
+        Span::styled("  Turns ", Style::default().fg(theme.muted)),
         Span::styled(
             format!("{}   ", state.session_turns),
             theme.title_bold(theme.text),
         ),
-        Span::styled("In: ", Style::default().fg(theme.muted)),
+        Span::styled("In ", Style::default().fg(theme.muted)),
         Span::styled(
-            format!("{}   ", state.session_usage.input_tokens),
+            format!("{}   ", format_compact_tokens(state.session_usage.input_tokens)),
             Style::default().fg(theme.accent_soft),
         ),
-        Span::styled("Out: ", Style::default().fg(theme.muted)),
+        Span::styled("Out ", Style::default().fg(theme.muted)),
         Span::styled(
-            format!("{}   ", state.session_usage.output_tokens),
+            format!("{}   ", format_compact_tokens(state.session_usage.output_tokens)),
             Style::default().fg(theme.success),
         ),
-        Span::styled("Total: ", Style::default().fg(theme.muted)),
-        Span::styled(format!("{ses_total}   "), theme.title_bold(theme.text)),
-        Span::styled(format!("Avg/turn: {avg}"), Style::default().fg(theme.muted)),
+        Span::styled("Total ", Style::default().fg(theme.muted)),
+        Span::styled(
+            format!("{}   ", format_compact_tokens(ses_total)),
+            theme.title_bold(theme.text),
+        ),
+        Span::styled(
+            format!("Avg/turn {}", format_compact_tokens(avg)),
+            Style::default().fg(theme.text_dim),
+        ),
     ]));
 
+    // Section 3: Estimated Context Composition
     lines.push(Line::from(Span::styled(
-        "Estimated Context Breakdown (~4 chars/tok)",
+        "Estimated Breakdown  (~4 chars/tok)",
         theme.title_bold(theme.accent),
     )));
     let ctx_total = bd.total().max(1);
-    for (label, count, color) in [
-        ("  System prompt", bd.system_tokens, theme.muted),
-        ("  User messages", bd.user_tokens, theme.accent_soft),
-        ("  Thinking", bd.thinking_tokens, theme.warning),
-        ("  Replies", bd.reply_tokens, theme.success),
-        ("  Composer draft", bd.draft_tokens, theme.text_dim),
+    for (dot, label, count, color) in [
+        ("●", "System", bd.system_tokens, theme.muted),
+        ("●", "User", bd.user_tokens, theme.accent_soft),
+        ("●", "Thinking", bd.thinking_tokens, theme.warning),
+        ("●", "Replies", bd.reply_tokens, theme.success),
+        ("●", "Draft", bd.draft_tokens, theme.accent),
     ] {
         let p = (count as f64 / ctx_total as f64) * 100.0;
-        lines.push(metric_bar_line(label, count, p, color, theme));
+        lines.push(metric_bar_line(
+            &format!("  {dot} {label}"),
+            count,
+            p,
+            color,
+            theme,
+        ));
     }
 
     frame.render_widget(Paragraph::new(lines), sections[0]);
@@ -482,6 +530,54 @@ fn render_usage_modal_with_breakdown(
     frame.render_widget(Paragraph::new(footer), sections[2]);
 }
 
+fn stacked_context_bar(
+    bd: &ContextBreakdown,
+    width: usize,
+    limit: u64,
+    theme: &Theme,
+) -> Line<'static> {
+    let denom = limit.max(bd.total()).max(1) as f64;
+    let segments = [
+        (bd.system_tokens, theme.muted),
+        (bd.user_tokens, theme.accent_soft),
+        (bd.thinking_tokens, theme.warning),
+        (bd.reply_tokens, theme.success),
+        (bd.draft_tokens, theme.accent),
+    ];
+    let mut spans = vec![Span::raw("  ")];
+    let mut used_cells = 0usize;
+    for (tokens, color) in segments {
+        if tokens == 0 || used_cells >= width {
+            continue;
+        }
+        let raw = ((tokens as f64 / denom) * width as f64).round() as usize;
+        let cells = raw.max(1).min(width.saturating_sub(used_cells));
+        spans.push(Span::styled("━".repeat(cells), Style::default().fg(color)));
+        used_cells += cells;
+    }
+    let free_cells = width.saturating_sub(used_cells);
+    if free_cells > 0 {
+        spans.push(Span::styled(
+            "─".repeat(free_cells),
+            Style::default().fg(theme.surface),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn format_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
 fn metric_bar_line(
     label: &str,
     tokens: u64,
@@ -489,17 +585,23 @@ fn metric_bar_line(
     color: ratatui::style::Color,
     theme: &Theme,
 ) -> Line<'static> {
-    let w = 16usize;
+    let w = 18usize;
     let filled = (((pct.clamp(0.0, 100.0) / 100.0) * w as f64).round() as usize).min(w);
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(w - filled));
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(format!("{label:<18} "), Style::default().fg(theme.text)),
-        Span::styled(bar, Style::default().fg(color)),
-        Span::styled(
-            format!("  {:>7} tok ({:>5.1}%)", tokens, pct),
-            Style::default().fg(theme.text_dim),
-        ),
-    ])
+        Span::styled("━".repeat(filled), Style::default().fg(color)),
+    ];
+    if filled < w {
+        spans.push(Span::styled(
+            "─".repeat(w - filled),
+            Style::default().fg(theme.surface),
+        ));
+    }
+    spans.push(Span::styled(
+        format!("  {:>8} tok ({:>5.1}%)", format_commas(tokens), pct),
+        Style::default().fg(theme.text_dim),
+    ));
+    Line::from(spans)
 }
 
 #[cfg(test)]

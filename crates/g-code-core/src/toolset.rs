@@ -162,7 +162,20 @@ impl ToolRegistry {
                         score += 8;
                     }
                 }
-                (score > 0).then_some((score, idx))
+                if score > 0 {
+                    // Boost primary entry-point tools (e.g. open/snapshot/screenshot) over secondary actions
+                    if name_l.ends_with("__open")
+                        || name_l.ends_with("__navigate")
+                        || name_l.ends_with("__snapshot")
+                        || name_l.ends_with("__screenshot")
+                        || name_l.ends_with("__status")
+                    {
+                        score += 12;
+                    }
+                    Some((score, idx))
+                } else {
+                    None
+                }
             })
             .collect();
 
@@ -174,6 +187,12 @@ impl ToolRegistry {
                     .cmp(&self.deferred[b.1].definition.name)
             })
         });
+        let total_matches = scored.len();
+        let remaining_names: Vec<String> = scored
+            .iter()
+            .skip(limit)
+            .map(|(_, idx)| self.deferred[*idx].definition.name.clone())
+            .collect();
         scored.truncate(limit);
 
         if scored.is_empty() {
@@ -195,9 +214,10 @@ impl ToolRegistry {
         }
 
         let mut newly_activated = Vec::new();
-        let mut lines = Vec::with_capacity(scored.len() + 1);
+        let mut lines = Vec::with_capacity(scored.len() + 2);
         lines.push(format!(
-            "Matched {} tool(s) ({} total deferred available):",
+            "Matched {} tool(s) ({} shown, {} total deferred available):",
+            total_matches,
             scored.len(),
             self.deferred.len()
         ));
@@ -233,6 +253,14 @@ impl ToolRegistry {
             lines.push(format!("- `{name}` [{source}] ({status}){req_hint}: {desc}"));
         }
 
+        if !remaining_names.is_empty() {
+            lines.push(format!(
+                "+{} more matching tool(s) not shown: {} — call `tool_search` with a higher `max_results` or a specific tool name.",
+                remaining_names.len(),
+                remaining_names.join(", ")
+            ));
+        }
+
         (lines.join("\n"), newly_activated)
     }
 }
@@ -255,7 +283,7 @@ pub fn tool_search_definition(deferred_count: usize) -> ToolDefinition {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 20,
-                    "description": "Maximum number of matching tools to activate (default 8)."
+                    "description": "Maximum number of matching tools to activate (default 12)."
                 }
             },
             "required": ["query"]

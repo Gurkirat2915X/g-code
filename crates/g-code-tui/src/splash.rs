@@ -130,18 +130,32 @@ fn render_space_backdrop(frame: &mut Frame, area: Rect, tick: usize) {
 
     let mut lines = Vec::with_capacity(h);
     for row in 0..h {
-        let mut spans = Vec::with_capacity(w);
+        let mut spans = Vec::with_capacity(w / 3 + 4);
+        let mut run_bg: Option<Color> = None;
+        let mut run_len = 0usize;
         for col in 0..w {
             let bg = nebula_bg(col, row, w, h, tick);
+            let flush = |spans: &mut Vec<Span<'static>>,
+                         run_bg: &mut Option<Color>,
+                         run_len: &mut usize| {
+                if let Some(c) = run_bg.take()
+                    && *run_len > 0
+                {
+                    spans.push(Span::styled(" ".repeat(*run_len), Style::default().bg(c)));
+                    *run_len = 0;
+                }
+            };
             if show_planet
                 && let Some((ch, fg)) = planet_cell(col as i32 - planet_cx, row as i32 - planet_cy)
             {
+                flush(&mut spans, &mut run_bg, &mut run_len);
                 spans.push(Span::styled(ch.to_string(), Style::default().fg(fg).bg(bg)));
                 continue;
             }
             if comet_active
                 && let Some((ch, fg)) = comet_cell(col as i32, row as i32, comet_x, comet_y)
             {
+                flush(&mut spans, &mut run_bg, &mut run_len);
                 spans.push(Span::styled(ch.to_string(), Style::default().fg(fg).bg(bg)));
                 continue;
             }
@@ -149,6 +163,7 @@ fn render_space_backdrop(frame: &mut Frame, area: Rect, tick: usize) {
             let mid_x = (col + tick / 3) as u64;
             let y = row as u64;
             if space_hash(mid_x, y.wrapping_add(709)) % 340 == 0 {
+                flush(&mut spans, &mut run_bg, &mut run_len);
                 let c = hero_star_color(col, row, tick);
                 let ch = if (tick / 5 + col + row) % 2 == 0 {
                     '✦'
@@ -160,6 +175,7 @@ fn render_space_backdrop(frame: &mut Frame, area: Rect, tick: usize) {
                     Style::default().fg(c).bg(bg).add_modifier(Modifier::BOLD),
                 ));
             } else if space_hash(mid_x, y.wrapping_add(313)) % 130 == 0 {
+                flush(&mut spans, &mut run_bg, &mut run_len);
                 let c = star_color(col, row, tick);
                 let ch = if space_hash(mid_x, y.wrapping_add(19)) % 2 == 0 {
                     '*'
@@ -168,6 +184,7 @@ fn render_space_backdrop(frame: &mut Frame, area: Rect, tick: usize) {
                 };
                 spans.push(Span::styled(ch.to_string(), Style::default().fg(c).bg(bg)));
             } else if space_hash(far_x, y.wrapping_add(41)) % 60 == 0 {
+                flush(&mut spans, &mut run_bg, &mut run_len);
                 let lum = 92 + (space_hash(far_x, y) % 70) as u8;
                 spans.push(Span::styled(
                     "·",
@@ -175,9 +192,18 @@ fn render_space_backdrop(frame: &mut Frame, area: Rect, tick: usize) {
                         .fg(Color::Rgb(lum, lum.saturating_add(8), lum.saturating_add(28)))
                         .bg(bg),
                 ));
+            } else if run_bg == Some(bg) {
+                run_len += 1;
             } else {
-                spans.push(Span::styled(" ", Style::default().bg(bg)));
+                flush(&mut spans, &mut run_bg, &mut run_len);
+                run_bg = Some(bg);
+                run_len = 1;
             }
+        }
+        if let Some(c) = run_bg
+            && run_len > 0
+        {
+            spans.push(Span::styled(" ".repeat(run_len), Style::default().bg(c)));
         }
         lines.push(Line::from(spans));
     }

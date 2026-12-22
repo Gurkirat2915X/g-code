@@ -37,7 +37,8 @@ pub mod web;
 pub mod workspace;
 
 pub use agent::{
-    AgentConfig, AgentUiEvent, ApprovalDecision, ApprovalRequest, SubagentSnapshot, run_agent_loop,
+    AgentConfig, AgentUiEvent, ApprovalDecision, ApprovalRequest, SubagentSnapshot,
+    infer_context_window, run_agent_loop,
 };
 pub use anthropic::AnthropicProvider;
 pub use compact::{

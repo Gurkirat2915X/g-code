@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod approval;
+pub mod checkpoints_ui;
 pub mod gspace_ui;
 pub mod help;
 pub mod markdown;
@@ -747,6 +748,10 @@ async fn handle_terminal_event(
                     state.services_modal.move_up();
                 } else if state.skills_modal.open {
                     state.skills_modal.move_up();
+                } else if state.checkpoints_modal.open {
+                    state.checkpoints_modal.move_up();
+                } else if state.subagents_modal.open {
+                    state.subagents_modal.scroll_detail_up(2);
                 } else if state.mcp_modal.open {
                     state.mcp_modal.move_up();
                 } else if state.sessions_picker.open {
@@ -761,6 +766,23 @@ async fn handle_terminal_event(
                     }
                 } else if !state.matching_commands().is_empty() {
                     state.move_command_up();
+                } else if let Some((_, entry_idx, max_t_scroll)) = state
+                    .hitboxes
+                    .thinking_scroll_rects
+                    .iter()
+                    .find(|(rect, _, _)| {
+                        rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                    })
+                    .copied()
+                {
+                    let cur = state
+                        .thinking_scrolls
+                        .get(&entry_idx)
+                        .copied()
+                        .unwrap_or(max_t_scroll);
+                    state
+                        .thinking_scrolls
+                        .insert(entry_idx, cur.saturating_sub(2));
                 } else {
                     state.scroll_up(3);
                 }
@@ -784,6 +806,10 @@ async fn handle_terminal_event(
                 } else if state.skills_modal.open {
                     let count = state.skills.entries.len();
                     state.skills_modal.move_down(count);
+                } else if state.checkpoints_modal.open {
+                    state.checkpoints_modal.move_down(state.undo_stack.len());
+                } else if state.subagents_modal.open {
+                    state.subagents_modal.scroll_detail_down(2);
                 } else if state.mcp_modal.open {
                     state.mcp_modal.move_down();
                 } else if state.sessions_picker.open {
@@ -798,6 +824,26 @@ async fn handle_terminal_event(
                     }
                 } else if !state.matching_commands().is_empty() {
                     state.move_command_down();
+                } else if let Some((_, entry_idx, max_t_scroll)) = state
+                    .hitboxes
+                    .thinking_scroll_rects
+                    .iter()
+                    .find(|(rect, _, _)| {
+                        rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                    })
+                    .copied()
+                {
+                    let cur = state
+                        .thinking_scrolls
+                        .get(&entry_idx)
+                        .copied()
+                        .unwrap_or(max_t_scroll);
+                    let next = cur.saturating_add(2).min(max_t_scroll);
+                    if next >= max_t_scroll {
+                        state.thinking_scrolls.remove(&entry_idx);
+                    } else {
+                        state.thinking_scrolls.insert(entry_idx, next);
+                    }
                 } else {
                     state.scroll_down(3);
                 }
@@ -811,6 +857,7 @@ async fn handle_terminal_event(
                     || state.services_modal.open
                     || state.skills_modal.open
                     || state.gspace_modal.open
+                    || state.checkpoints_modal.open
                     || state.mcp_modal.open
                     || state.sessions_picker.open
                     || state.picker.open
@@ -903,6 +950,46 @@ async fn handle_terminal_event(
                     Some(ClickAction::GSpaceInstall(idx)) => {
                         trigger_gspace_install(idx, state, http_pool, mcp_tx, gspace_tx);
                         (false, true)
+                    }
+                    Some(ClickAction::RemoveQueued(idx)) => {
+                        state.queued_prompts.remove(idx);
+                        (false, true)
+                    }
+                    Some(ClickAction::RollbackCheckpoint(stack_idx)) => {
+                        state.rollback_to_checkpoint(stack_idx);
+                        (false, true)
+                    }
+                    Some(ClickAction::SendQueuedNow(idx)) => {
+                        if let Some(prompt) = state.queued_prompts.remove(idx) {
+                            if state.is_streaming {
+                                cancel_active_agent(active_agent, state);
+                            }
+                            state.composer.set(prompt);
+                            match submit_and_start_agent(state, active_agent, http_pool).await {
+                                SubmitOutcome::Quit => (true, false),
+                                SubmitOutcome::OpenPicker(profile) => {
+                                    ensure_catalog_loaded(
+                                        &profile, state, http_pool, catalog_tx, false,
+                                    );
+                                    (false, true)
+                                }
+                                SubmitOutcome::OpenMcp => {
+                                    let snaps = state.mcp.snapshots().await;
+                                    state.mcp_modal.open_with(snaps);
+                                    (false, true)
+                                }
+                                SubmitOutcome::CheckForUpdates => {
+                                    state.push_system_notice(
+                                        "Checking GitHub for newer releases...",
+                                    );
+                                    spawn_update_check(http_pool, update_tx, true);
+                                    (false, true)
+                                }
+                                SubmitOutcome::Handled => (false, true),
+                            }
+                        } else {
+                            (false, true)
+                        }
                     }
                     None => (false, false),
                 }
@@ -1000,6 +1087,24 @@ async fn handle_key_event(
         return handle_skills_key(key, ctrl, state);
     }
 
+    if state.checkpoints_modal.open {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => state.checkpoints_modal.close(),
+            KeyCode::Up => state.checkpoints_modal.move_up(),
+            KeyCode::Down => state.checkpoints_modal.move_down(state.undo_stack.len()),
+            KeyCode::Enter => {
+                if let Some(stack_idx) = state
+                    .checkpoints_modal
+                    .selected_stack_index(state.undo_stack.len())
+                {
+                    state.rollback_to_checkpoint(stack_idx);
+                }
+            }
+            _ => {}
+        }
+        return false;
+    }
+
     if state.gspace_modal.open {
         if state.gspace_modal.installing.is_some() {
             if !state.gspace_modal.is_installing_busy()
@@ -1025,6 +1130,8 @@ async fn handle_key_event(
             KeyCode::Esc => state.subagents_modal.close(),
             KeyCode::Up => state.subagents_modal.move_up(),
             KeyCode::Down => state.subagents_modal.move_down(state.subagents.len()),
+            KeyCode::Char('k') | KeyCode::Char('K') => state.subagents_modal.scroll_detail_up(2),
+            KeyCode::Char('j') | KeyCode::Char('J') => state.subagents_modal.scroll_detail_down(2),
             _ => {}
         }
         return false;
@@ -1156,6 +1263,10 @@ async fn handle_key_event(
         KeyCode::Up => {
             if !state.matching_commands().is_empty() {
                 state.move_command_up();
+            } else if state.composer.text.is_empty() || state.history_cursor.is_some() {
+                if !state.recall_history_prev() {
+                    state.scroll_up(2);
+                }
             } else {
                 state.scroll_up(2);
             }
@@ -1163,6 +1274,8 @@ async fn handle_key_event(
         KeyCode::Down => {
             if !state.matching_commands().is_empty() {
                 state.move_command_down();
+            } else if state.history_cursor.is_some() {
+                state.recall_history_next();
             } else {
                 state.scroll_down(2);
             }

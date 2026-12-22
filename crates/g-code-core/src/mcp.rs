@@ -111,18 +111,6 @@ pub fn browser_mcp_presets() -> Vec<McpPreset> {
     };
     vec![
         McpPreset {
-            id: "g-code-browser",
-            display_name: "g-code-browser (g-space / modules)",
-            summary: "Standalone pure-Rust headless Edge/Chrome MCP g-module with persistent cookies & screenshots (no Node.js).",
-            prerequisite_cmd: "g-code-browser",
-            install_hint: "Build `cargo build --release -p g-code-browser` & place in `<data_dir>/g-space/modules/g-code-browser/` (see `/g-space`).",
-            server_config: McpServerConfig {
-                command: Some("g-code-browser".into()),
-                args: vec![],
-                ..McpServerConfig::default()
-            },
-        },
-        McpPreset {
             id: "playwright",
             display_name: "Playwright MCP (Isolated Chromium)",
             summary: "Official Playwright accessibility-tree browser automation & screenshots (no extension needed).",

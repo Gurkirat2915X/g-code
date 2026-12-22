@@ -12,12 +12,13 @@ use crate::app::UiHitboxes;
 use crate::markdown;
 use crate::widgets::{self, Theme};
 
-/// Fallback highlights shown when `/whatsnew` is opened on a fresh install of `v0.4.1`.
-pub const BUILTIN_RELEASE_NOTES_BODY: &str = r#"### Highlights in v0.4.1
-- **Deep-Space UI & 3s Boot Splash**: Full-screen midnight indigo palette, nebula cloud backdrop behind the **Ready** welcome screen, sweeping starlight glint across the `G-CODE` logo, nebula streaming progress bar, and snappy 3-second space boot animation (`--secret` keeps its distinct Stealth Plum palette).
-- **`g-space` / `g-modules` & One-Click Browser Module**: New animated `/g-space` (`/modules`) modal with unique module icons, one-click **`↓ Install`** downloading `g-code-browser.exe` from GitHub Releases into `<data_dir>/g-space/modules/g-code-browser/`, full-screen deep-space install overlay (nebula clouds, parallax stars, comet, planet), auto-MCP registration, and full error handling.
-- **Standalone `g-code-browser` MCP Module (`v0.1.0`)**: Powered by `chromiumoxide` outside the default binary so `g-code.exe` stays lean (`~6.5 MB`) — persistent cookies, clicks, console logs, and PNG screenshots via MCP stdio.
-- **TUI Polish & Prompt Queueing**: Added `/copy` (clipboard), `/mouse` (drag-select toggle), queued prompts (`Enter` while streaming) + `F2` / `Ctrl+Enter` force-send, built-in async `wait` tool, Braille spinner fix, and fixed `/whatsnew` wrapped scrolling."#;
+/// Fallback highlights shown when `/whatsnew` is opened on a fresh install of `v0.4.2`.
+pub const BUILTIN_RELEASE_NOTES_BODY: &str = r#"### Highlights in v0.4.2
+- **Async Background Subagents (`task_control`)**: Spawn subagents asynchronously with `run_in_background: true`, get automatic completion notices, manage them with auto-allowed `task_control` (`list`/`output`/`stop`), and run `worktree: true` `general` subagents in parallel.
+- **Claude Code-style Split-Pane `/agents` Panel**: Live activity feed (`⠋`/`✓`/`✗` per tool call), streaming output preview, step progress bar, unique role icons, scrollable detail pane (`J`/`K` or wheel), and clickable top-bar `⚡ N ●○○` pill.
+- **Rollback `/checkpoints` (`/rollback`) UI**: Newest-first picker showing turn number, prompt preview, and short `tree_sha` — press `Enter` or click to restore both workspace files & chat (with `redo_stack` backup and streaming guard).
+- **Framed Scrollable Thinking Card & Redesigned `/usage`**: Rounded `10`-line thinking card with left-rail mini scrollbar thumb (`┃`/`│`), stacked multi-segment context bar, comma-formatted counts, `cache %` pill, and dynamic per-model context window (`32k`/`128k`/`200k`/`1M`).
+- **Interactive Queue, Prompt History & Fixes**: Antigravity-style queue strip (`[ ↵ Send now ]` + `[ ✕ ]`), `↑`/`↓` prompt history recall, safe slash commands now work while streaming, interactive verify sensor nudge, `tool_search` ranking fix, removed `g-code-browser` from `/mcp` recommended presets, and starfield run coalescing."#;
 
 /// UI state for the "What's New" release notes overlay.
 #[derive(Debug, Default)]

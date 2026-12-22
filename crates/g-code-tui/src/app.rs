@@ -20,6 +20,7 @@ use g_code_core::{
     play_sound_force, summarize_tool_target, take_pending_release_notes, unquote_dragged_path,
 };
 
+use crate::checkpoints_ui::CheckpointsModalState;
 use crate::gspace_ui::GSpaceModalState;
 use crate::help::{HelpModalState, ScreenContext};
 use crate::mcp_ui::McpModalState;
@@ -65,6 +66,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/sound", "Toggle notification sounds (/sound [on|off|test|status])"),
     ("/undo", "Undo last turn and restore files from shadow git snapshot"),
     ("/redo", "Redo an undone turn and restore snapshot"),
+    ("/checkpoints", "Open rollback picker for saved turn checkpoints"),
+    ("/rollback", "Alias for /checkpoints"),
     ("/todos", "Show the agent's tracked session todo list"),
     ("/agents", "Inspect running & recent child subagents"),
     ("/review", "Run an independent read-only critic review on git diff"),
@@ -196,6 +199,9 @@ pub enum ClickAction {
     SkillsAction(&'static str),
     McpAction(&'static str),
     GSpaceInstall(usize),
+    SendQueuedNow(usize),
+    RemoveQueued(usize),
+    RollbackCheckpoint(usize),
 }
 
 /// Screen rectangles recorded during rendering so mouse clicks hit exact UI controls.
@@ -205,12 +211,15 @@ pub struct UiHitboxes {
     pub secret_badge: Option<Rect>,
     pub mode_badge: Option<Rect>,
     pub services_badge: Option<Rect>,
+    pub subagents_badge: Option<Rect>,
     pub load_older_banner: Option<Rect>,
     pub scrollbar_track: Option<Rect>,
     pub composer_text_area: Option<Rect>,
     pub composer_h_scroll: usize,
     pub send_or_cancel_btn: Option<Rect>,
     pub thinking_rows: Vec<Rect>,
+    /// `(screen_rect, entry_idx, max_scroll_from_top)` for scrollable expanded thinking blocks.
+    pub thinking_scroll_rects: Vec<(Rect, usize, usize)>,
     pub tool_card_rows: Vec<(Rect, usize, usize)>,
     pub approval_modal: Option<Rect>,
     pub approval_actions: Vec<(Rect, &'static str)>,
@@ -259,6 +268,8 @@ pub struct UiHitboxes {
     pub release_notes_modal: Option<Rect>,
     pub release_notes_close_btn: Option<Rect>,
     pub pending_image_chips: Vec<(Rect, usize)>,
+    pub queued_send_btns: Vec<(Rect, usize)>,
+    pub queued_remove_btns: Vec<(Rect, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +279,7 @@ pub(crate) struct CachedEntryRender {
     pub(crate) show_thinking: bool,
     pub(crate) secret_mode: bool,
     pub(crate) thinking_len: usize,
+    pub(crate) thinking_scroll: Option<usize>,
     pub(crate) content_len: usize,
     pub(crate) tool_sig: u64,
     pub(crate) is_active: bool,
@@ -276,6 +288,8 @@ pub(crate) struct CachedEntryRender {
     pub(crate) wrapped_rows: u16,
     pub(crate) line_positions: Vec<u16>,
     pub(crate) thinking_header_rel: Option<usize>,
+    /// `(start_rel_line, end_rel_line_exclusive, max_scroll)` of the expanded thinking window.
+    pub(crate) thinking_body_rel: Option<(usize, usize, usize)>,
     pub(crate) tool_header_rels: Vec<(usize, usize)>,
 }
 
@@ -345,6 +359,8 @@ pub struct AppState {
     pub scroll_from_bottom: u16,
     pub max_scroll: u16,
     pub show_thinking: bool,
+    /// Per-entry scroll offset (lines from top) for expanded thinking blocks; `None` = auto-follow bottom.
+    pub thinking_scrolls: std::collections::HashMap<usize, usize>,
     pub is_streaming: bool,
     pub tick_count: usize,
     pub last_usage: Option<TokenUsage>,
@@ -364,12 +380,16 @@ pub struct AppState {
     pub services: Arc<ServiceManager>,
     pub services_modal: ServicesModalState,
     pub gspace_modal: GSpaceModalState,
+    pub checkpoints_modal: CheckpointsModalState,
     pub skills_modal: SkillsModalState,
     pub mcp: Arc<McpManager>,
     pub mcp_trust: McpTrustStore,
     pub mcp_modal: McpModalState,
     pub pending_images: Vec<EncodedImage>,
     pub queued_prompts: std::collections::VecDeque<String>,
+    pub prompt_history: Vec<String>,
+    pub history_cursor: Option<usize>,
+    pub history_draft: String,
     pub mouse_capture_enabled: bool,
     pub release_notes: ReleaseNotesModalState,
     pub snapshots: SnapshotStore,
@@ -476,6 +496,7 @@ impl AppState {
             scroll_from_bottom: 0,
             max_scroll: 0,
             show_thinking: false,
+            thinking_scrolls: std::collections::HashMap::new(),
             is_streaming: false,
             tick_count: 0,
             last_usage: None,
@@ -495,12 +516,16 @@ impl AppState {
             services: Arc::new(ServiceManager::new()),
             services_modal: ServicesModalState::default(),
             gspace_modal: GSpaceModalState::default(),
+            checkpoints_modal: CheckpointsModalState::default(),
             skills_modal: SkillsModalState::default(),
             mcp: Arc::new(McpManager::new()),
             mcp_trust,
             mcp_modal: McpModalState::default(),
             pending_images: Vec::new(),
             queued_prompts: std::collections::VecDeque::new(),
+            prompt_history: Vec::new(),
+            history_cursor: None,
+            history_draft: String::new(),
             mouse_capture_enabled: true,
             release_notes,
             snapshots,
@@ -593,6 +618,7 @@ impl AppState {
         page.extend(old_entries);
         self.entries = page;
         self.render_cache.clear();
+        self.thinking_scrolls.clear();
         self.usage_cache.invalidate_entries();
         true
     }
@@ -836,6 +862,7 @@ impl AppState {
                     self.entries = restored_entries;
                 }
                 self.render_cache.clear();
+        self.thinking_scrolls.clear();
                 self.usage_cache.invalidate_entries();
                 self.active_session_id = Some(loaded.meta.id);
                 self.pending_images.clear();
@@ -1107,6 +1134,7 @@ impl AppState {
         self.redo_stack.clear();
         self.persisted_turn_count = 0;
         self.render_cache.clear();
+        self.thinking_scrolls.clear();
         self.usage_cache.invalidate_entries();
         self.active_session_id = None;
         if let Ok(mut guard) = self.policy.lock() {
@@ -1275,6 +1303,23 @@ impl AppState {
                     self.help.toggle(ScreenContext::SetupWizard);
                     return Some(ClickAction::Redraw);
                 }
+            }
+            return None;
+        }
+
+        if self.checkpoints_modal.open {
+            for (rect, stack_idx) in &self.checkpoints_modal.row_rects {
+                if rect.contains(pos) {
+                    return Some(ClickAction::RollbackCheckpoint(*stack_idx));
+                }
+            }
+            if self
+                .checkpoints_modal
+                .modal_rect
+                .is_some_and(|m| !m.contains(pos))
+            {
+                self.checkpoints_modal.close();
+                return Some(ClickAction::Redraw);
             }
             return None;
         }
@@ -1660,6 +1705,15 @@ impl AppState {
             return Some(ClickAction::Redraw);
         }
 
+        if self
+            .hitboxes
+            .subagents_badge
+            .is_some_and(|r| r.contains(pos))
+        {
+            self.subagents_modal.open_modal();
+            return Some(ClickAction::Redraw);
+        }
+
         if self.hitboxes.mode_badge.is_some_and(|r| r.contains(pos)) {
             self.cycle_permission_mode();
             return Some(ClickAction::CyclePermissionMode);
@@ -1743,6 +1797,17 @@ impl AppState {
             }
         }
 
+        for (rect, idx) in &self.hitboxes.queued_remove_btns {
+            if rect.contains(pos) {
+                return Some(ClickAction::RemoveQueued(*idx));
+            }
+        }
+        for (rect, idx) in &self.hitboxes.queued_send_btns {
+            if rect.contains(pos) {
+                return Some(ClickAction::SendQueuedNow(*idx));
+            }
+        }
+
         for (rect, idx) in &self.hitboxes.pending_image_chips {
             if rect.contains(pos) {
                 let i = *idx;
@@ -1773,21 +1838,43 @@ impl AppState {
             let default_prompt = "Please inspect the attached image(s).".to_string();
             return self.submit_user_prompt(default_prompt.clone(), default_prompt);
         }
-        if self.is_streaming
-            && !trimmed.starts_with("/quit")
-            && !trimmed.starts_with("/exit")
-            && trimmed != "/services"
-            && trimmed != "/copy"
-            && trimmed != "/mouse"
-        {
-            self.queued_prompts.push_back(trimmed);
-            self.composer.clear();
-            self.command_selected_idx = 0;
-            self.status_notice = format!(
-                "Queued ({} pending · Alt+Enter force-sends)",
-                self.queued_prompts.len()
+        if self.is_streaming {
+            let cmd_head = trimmed.split_whitespace().next().unwrap_or("");
+            let allowed_while_streaming = matches!(
+                cmd_head,
+                "/quit"
+                    | "/exit"
+                    | "/services"
+                    | "/copy"
+                    | "/mouse"
+                    | "/help"
+                    | "/usage"
+                    | "/tokens"
+                    | "/thinking"
+                    | "/agents"
+                    | "/g-space"
+                    | "/modules"
+                    | "/checkpoints"
+                    | "/rollback"
+                    | "/skills"
+                    | "/mcp"
+                    | "/todos"
+                    | "/whatsnew"
+                    | "/mode"
+                    | "/ask"
+                    | "/auto"
+                    | "/yolo"
             );
-            return None;
+            if !allowed_while_streaming {
+                self.queued_prompts.push_back(trimmed);
+                self.composer.clear();
+                self.command_selected_idx = 0;
+                self.status_notice = format!(
+                    "Queued ({} pending · F2 / Ctrl+Enter force-sends)",
+                    self.queued_prompts.len()
+                );
+                return None;
+            }
         }
 
         let resolved_slash = if trimmed.starts_with('/')
@@ -1812,7 +1899,56 @@ impl AppState {
             return self.handle_slash_command(&resolved_slash);
         }
         let text = resolved_slash;
+        self.record_prompt_history(&text);
         self.submit_user_prompt(text.clone(), text)
+    }
+
+    pub fn record_prompt_history(&mut self, prompt: &str) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() || self.secret_mode {
+            return;
+        }
+        if self.prompt_history.last().map(String::as_str) != Some(trimmed) {
+            self.prompt_history.push(trimmed.to_string());
+            if self.prompt_history.len() > 100 {
+                self.prompt_history.remove(0);
+            }
+        }
+        self.history_cursor = None;
+        self.history_draft.clear();
+    }
+
+    pub fn recall_history_prev(&mut self) -> bool {
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        let next = match self.history_cursor {
+            None => {
+                self.history_draft = self.composer.text.clone();
+                self.prompt_history.len() - 1
+            }
+            Some(0) => 0,
+            Some(idx) => idx - 1,
+        };
+        self.history_cursor = Some(next);
+        self.composer.set(self.prompt_history[next].clone());
+        true
+    }
+
+    pub fn recall_history_next(&mut self) -> bool {
+        let Some(cur) = self.history_cursor else {
+            return false;
+        };
+        if cur + 1 < self.prompt_history.len() {
+            let next = cur + 1;
+            self.history_cursor = Some(next);
+            self.composer.set(self.prompt_history[next].clone());
+        } else {
+            self.history_cursor = None;
+            let draft = std::mem::take(&mut self.history_draft);
+            self.composer.set(draft);
+        }
+        true
     }
 
     fn submit_user_prompt(
@@ -2303,6 +2439,9 @@ impl AppState {
             "/secret" => self.toggle_secret_mode(),
             "/sound" => self.handle_sound_command(arg),
             "/undo" => self.handle_undo_command(),
+            "/checkpoints" | "/rollback" => {
+                self.checkpoints_modal.open_modal(self.undo_stack.len());
+            }
             "/redo" => self.handle_redo_command(),
             "/todos" => {
                 let text = format_todo_list(&self.todos);
@@ -2394,6 +2533,44 @@ impl AppState {
         None
     }
 
+    /// Restores workspace files + chat history directly to `undo_stack[stack_idx]`.
+    pub fn rollback_to_checkpoint(&mut self, stack_idx: usize) {
+        if self.is_streaming {
+            self.push_system("Stop the active run first before rolling back a checkpoint.");
+            return;
+        }
+        if stack_idx >= self.undo_stack.len() {
+            self.push_system("Checkpoint not found.");
+            return;
+        }
+        let current_tree = if !cfg!(test) && !self.secret_mode {
+            self.snapshots.capture(Path::new(&self.current_cwd))
+        } else {
+            None
+        };
+        self.redo_stack.push(UndoCheckpoint {
+            tree_sha: current_tree,
+            history: self.history.clone(),
+            entries: self.entries.clone(),
+        });
+        let target = self.undo_stack[stack_idx].clone();
+        self.undo_stack.truncate(stack_idx);
+        let mut msg = format!("Rolled back to checkpoint #{}.", stack_idx + 1);
+        if let Some(sha) = target.tree_sha.as_deref() {
+            match self.snapshots.restore_tree(Path::new(&self.current_cwd), sha) {
+                Ok(()) => msg.push_str(" Workspace files restored from snapshot."),
+                Err(err) => msg.push_str(&format!(" (snapshot restore warning: {err})")),
+            }
+        }
+        self.history = target.history;
+        self.entries = target.entries;
+        self.render_cache.clear();
+        self.thinking_scrolls.clear();
+        self.usage_cache.invalidate_entries();
+        self.checkpoints_modal.close();
+        self.push_system(msg);
+    }
+
     fn handle_undo_command(&mut self) {
         let Some(prev) = self.undo_stack.pop() else {
             self.push_system("Nothing to undo.");
@@ -2419,6 +2596,7 @@ impl AppState {
         self.history = prev.history;
         self.entries = prev.entries;
         self.render_cache.clear();
+        self.thinking_scrolls.clear();
         self.usage_cache.invalidate_entries();
         self.push_system(msg);
     }
@@ -2448,6 +2626,7 @@ impl AppState {
         self.history = next.history;
         self.entries = next.entries;
         self.render_cache.clear();
+        self.thinking_scrolls.clear();
         self.usage_cache.invalidate_entries();
         self.push_system(msg);
     }
