@@ -603,7 +603,7 @@ impl DaemonState {
                 None => {
                     let meta = self
                         .sessions
-                        .create_session(&profile_name, &model, &cwd_str, &req.prompt)
+                        .create_session(&req.prompt, &cwd_str, &profile_name, &model)
                         .map_err(|e| format!("Failed creating session: {e}"))?;
                     if let Ok(mut sid) = self.active_session_id.lock() {
                         *sid = Some(meta.id.clone());
