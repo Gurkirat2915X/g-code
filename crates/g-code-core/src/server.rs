@@ -187,6 +187,12 @@ struct ServerSessionInfo {
 struct ServerProfileOption {
     profile: String,
     model: String,
+    has_key: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListModelsRequest {
+    profile: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -422,12 +428,15 @@ impl DaemonState {
             })
             .collect();
 
+        let auth = AuthStore::load(&self.paths.auth_file()).unwrap_or_default();
+        let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
         let profiles = config
             .profiles
             .iter()
             .map(|(name, p)| ServerProfileOption {
                 profile: name.clone(),
                 model: p.default_model.clone(),
+                has_key: p.resolve_api_key_with_sources(name, &dotenv, &auth).is_ok(),
             })
             .collect();
 
@@ -1405,6 +1414,39 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                 Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })).await,
             }
         }
+        ("POST", "/v1/models") => match serde_json::from_slice::<ListModelsRequest>(&req.body) {
+            Ok(body) => {
+                let config = AppConfig::load_from_paths(&state.paths).unwrap_or_default();
+                let Some(prof) = config.profiles.get(&body.profile).cloned() else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &serde_json::json!({ "error": format!("Profile `{}` not found", body.profile) }),
+                    )
+                    .await;
+                };
+                let auth = AuthStore::load(&state.paths.auth_file()).unwrap_or_default();
+                let dotenv = load_dotenv_file(&state.paths.config_dir.join(".env"));
+                let Ok((api_key, _)) = prof.resolve_api_key_with_sources(&body.profile, &dotenv, &auth) else {
+                    return write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &serde_json::json!({ "error": format!("No API key configured for `{}`. Run `g-code setup`.", body.profile) }),
+                    )
+                    .await;
+                };
+                match crate::list_provider_models(&body.profile, &state.http_pool, prof, api_key).await {
+                    Ok(models) => write_json(&mut stream, "200 OK", &models).await,
+                    Err(e) => write_json(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        &serde_json::json!({ "error": e.to_string() }),
+                    )
+                    .await,
+                }
+            }
+            Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
+        },
         ("POST", "/v1/model") => match serde_json::from_slice::<ModelSwitchRequest>(&req.body) {
             Ok(body) => {
                 let mut config = AppConfig::load_from_paths(&state.paths).unwrap_or_default();

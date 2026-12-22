@@ -498,6 +498,16 @@ async fn auto_update_gspace_modules(
 }
 
 #[tauri::command]
+async fn list_provider_models(
+    client: State<'_, Arc<DaemonClient>>,
+    profile: String,
+) -> Result<Value, String> {
+    client
+        .post_json("/v1/models", &json!({ "profile": profile }))
+        .await
+}
+
+#[tauri::command]
 async fn switch_model(
     client: State<'_, Arc<DaemonClient>>,
     profile: String,
@@ -593,6 +603,7 @@ fn main() {
             install_gspace_module,
             uninstall_gspace_module,
             auto_update_gspace_modules,
+            list_provider_models,
             switch_model,
             get_mcp_status,
             trust_mcp_workspace,

@@ -46,6 +46,12 @@ export interface HubLoadedSession {
 export interface HubProfileOption {
   profile: string;
   model: string;
+  has_key?: boolean;
+}
+
+export interface HubModelEntry {
+  id: string;
+  display_name?: string;
 }
 
 export interface HubStateSnapshot {
@@ -207,6 +213,13 @@ export async function sendHubPrompt(
 ): Promise<void> {
   if (!isTauri()) return;
   await invoke("send_prompt", { prompt, cwd, mode, chatOnly, secretMode, images });
+}
+
+export async function fetchProviderModels(
+  profile: string
+): Promise<HubModelEntry[]> {
+  if (!isTauri()) return [];
+  return invoke<HubModelEntry[]>("list_provider_models", { profile });
 }
 
 export async function switchHubModel(
