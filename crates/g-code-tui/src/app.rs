@@ -432,38 +432,42 @@ impl AppState {
         let session_store = enable_storage.then(|| SessionStore::new(paths.sessions_dir()));
 
         let (active_profile, active_model, status_notice) =
-            match config.resolve_target(opts.initial_target.as_deref()) {
-                Ok((name, profile, model)) => {
-                    let notice = match profile.resolve_api_key_with_sources(name, &dotenv, &auth) {
-                        Ok(_) => "Ready".to_string(),
-                        Err(err) => {
-                            if !opts.open_setup_on_start {
-                                entries.push(ChatEntry {
-                                    role: ChatRole::System,
-                                    thinking: String::new(),
-                                    content: format!("{err} (run /setup to add a key)"),
-                                    tool_calls: Vec::new(),
-                                });
+            if opts.initial_target.is_none() && config.default_profile.trim().is_empty() {
+                (String::new(), String::new(), "Run /setup".to_string())
+            } else {
+                match config.resolve_target(opts.initial_target.as_deref()) {
+                    Ok((name, profile, model)) => {
+                        let notice = match profile.resolve_api_key_with_sources(name, &dotenv, &auth) {
+                            Ok(_) => "Ready".to_string(),
+                            Err(err) => {
+                                if !opts.open_setup_on_start {
+                                    entries.push(ChatEntry {
+                                        role: ChatRole::System,
+                                        thinking: String::new(),
+                                        content: format!("{err} (run /setup to add a key)"),
+                                        tool_calls: Vec::new(),
+                                    });
+                                }
+                                format!("Missing {}", profile.api_key_env)
                             }
-                            format!("Missing {}", profile.api_key_env)
-                        }
-                    };
-                    (name.to_string(), model, notice)
-                }
-                Err(err) => {
-                    entries.push(ChatEntry {
-                        role: ChatRole::System,
-                        thinking: String::new(),
-                        content: format!("{err}; falling back to default profile."),
-                        tool_calls: Vec::new(),
-                    });
-                    let fallback = &config.default_profile;
-                    let model = config
-                        .profiles
-                        .get(fallback)
-                        .map(|p| p.default_model.clone())
-                        .unwrap_or_default();
-                    (fallback.clone(), model, "Ready".to_string())
+                        };
+                        (name.to_string(), model, notice)
+                    }
+                    Err(err) => {
+                        entries.push(ChatEntry {
+                            role: ChatRole::System,
+                            thinking: String::new(),
+                            content: format!("{err}; falling back to default profile."),
+                            tool_calls: Vec::new(),
+                        });
+                        let fallback = &config.default_profile;
+                        let model = config
+                            .profiles
+                            .get(fallback)
+                            .map(|p| p.default_model.clone())
+                            .unwrap_or_default();
+                        (fallback.clone(), model, "Ready".to_string())
+                    }
                 }
             };
 

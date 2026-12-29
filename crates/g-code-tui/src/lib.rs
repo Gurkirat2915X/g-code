@@ -237,7 +237,10 @@ pub async fn run_tui(
                 .resolve_api_key_with_sources(name, &state.dotenv, &state.auth)
                 .is_ok()
         });
-        if opts.open_setup_on_start || (!has_any_key && opts.resume_session_id.is_none() && !opts.continue_latest) {
+        let needs_setup = !has_any_key || state.active_profile.trim().is_empty();
+        if opts.open_setup_on_start
+            || (needs_setup && opts.resume_session_id.is_none() && !opts.continue_latest)
+        {
             state.setup.open_with(&state.config, true);
         }
 
