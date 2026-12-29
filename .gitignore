@@ -6,3 +6,4 @@
 .DS_Store
 g-space/g-hub/target/
 g-space/g-code-setup/target/
+.tools/
