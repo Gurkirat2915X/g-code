@@ -331,8 +331,21 @@ fn render_browse_body(
     hitboxes: &mut UiHitboxes,
 ) {
     let mut lines = Vec::new();
+    let def_model = config
+        .profiles
+        .get(&config.default_profile)
+        .map(|p| p.default_model.as_str())
+        .unwrap_or("(unset)");
+    lines.push(Line::from(vec![
+        Span::styled("Default model  ", theme.title_bold(theme.accent_soft)),
+        Span::styled(
+            format!("{} / {def_model}", config.default_profile),
+            Style::default().fg(theme.warning),
+        ),
+    ]));
+    lines.push(Line::default());
     for (idx, name) in setup.providers.iter().enumerate() {
-        let row_y = area.y + idx as u16;
+        let row_y = area.y + lines.len() as u16;
         if row_y >= area.y + area.height {
             break;
         }
@@ -344,12 +357,7 @@ fn render_browse_body(
         let is_default = config.default_profile == *name;
         let prefix = if is_selected { "▸ " } else { "  " };
         let def_badge = if is_default {
-            let model = config
-                .profiles
-                .get(name)
-                .map(|p| p.default_model.as_str())
-                .unwrap_or("");
-            format!(" [default: {model}]")
+            " [default]".to_string()
         } else {
             String::new()
         };

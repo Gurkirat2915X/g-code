@@ -459,10 +459,13 @@ pub struct WebSearchSettings {
 #[serde(default)]
 pub struct SoundSettings {
     pub enabled: bool,
+    pub startup: bool,
     pub permission: bool,
     pub complete: bool,
     pub error: bool,
     pub tool: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -477,10 +480,12 @@ impl Default for SoundSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            startup: true,
             permission: true,
             complete: true,
             error: true,
             tool: false,
+            startup_file: None,
             permission_file: None,
             complete_file: None,
             error_file: None,
@@ -660,6 +665,8 @@ impl AppConfig {
             sound: SoundSettings,
             #[serde(default)]
             permissions: PermissionRules,
+            #[serde(default)]
+            hooks: crate::hooks::HookConfig,
         }
 
         let parsed: PartialConfig = toml::from_str(input)?;
@@ -678,6 +685,7 @@ impl AppConfig {
         config.web_search = parsed.web_search;
         config.sound = parsed.sound;
         config.permissions = parsed.permissions;
+        config.hooks = parsed.hooks;
 
         Ok(config)
     }

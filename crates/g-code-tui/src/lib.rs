@@ -11,6 +11,7 @@ pub mod picker;
 pub mod release_notes_ui;
 pub mod services_ui;
 pub mod sessions;
+pub mod settings_ui;
 pub mod setup;
 pub mod skills_ui;
 pub mod splash;
@@ -648,6 +649,9 @@ async fn run_splash_intro(
     state: &AppState,
 ) -> Result<bool, io::Error> {
     let mut splash = SplashState::new(&state.active_profile, &state.active_model);
+    if !state.setup.open {
+        g_code_core::play_sound_for_event(&state.config.sound, g_code_core::SoundEvent::Startup);
+    }
     let mut ticker = tokio::time::interval(Duration::from_millis(30));
 
     while !splash.is_done() {
@@ -964,6 +968,70 @@ async fn handle_terminal_event(
                         state.rollback_to_checkpoint(stack_idx);
                         (false, true)
                     }
+                    Some(ClickAction::ActivateSettingsRow(row_idx)) => {
+                        let mut dirty = false;
+                        match row_idx {
+                            0 => {
+                                state.config.max_steps = (state.config.max_steps + 5).min(200);
+                                dirty = true;
+                            }
+                            1 => {
+                                state.config.web_search.provider = settings_ui::cycle_search_provider(
+                                    state.config.web_search.provider,
+                                    true,
+                                );
+                                dirty = true;
+                            }
+                            2 => {
+                                state.config.sound.enabled = !state.config.sound.enabled;
+                                dirty = true;
+                            }
+                            3 => {
+                                state.config.sound.startup = !state.config.sound.startup;
+                                dirty = true;
+                            }
+                            4 => {
+                                state.config.sound.complete = !state.config.sound.complete;
+                                dirty = true;
+                            }
+                            5 => {
+                                state.config.sound.error = !state.config.sound.error;
+                                dirty = true;
+                            }
+                            6 => {
+                                state.config.sound.permission = !state.config.sound.permission;
+                                dirty = true;
+                            }
+                            7 => {
+                                state.config.sound.tool = !state.config.sound.tool;
+                                dirty = true;
+                            }
+                            8 => {
+                                let def_profile = state.config.default_profile.clone();
+                                state.settings_open = false;
+                                state.open_default_model_picker(&def_profile, false);
+                                ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
+                            }
+                            9 => {
+                                state.settings_open = false;
+                                state.setup.open_with(&state.config, false);
+                            }
+                            10 => {
+                                state.settings_open = false;
+                                state.setup.open_with(&state.config, false);
+                                state.setup.selected_idx = state.setup.providers.len() + 1;
+                            }
+                            11 => {
+                                state.settings_open = false;
+                                state.gspace_modal.open_modal();
+                            }
+                            _ => {}
+                        }
+                        if dirty {
+                            let _ = state.config.save_to_path(&state.paths.config_file());
+                        }
+                        (false, true)
+                    }
                     Some(ClickAction::SendQueuedNow(idx)) => {
                         if let Some(prompt) = state.queued_prompts.remove(idx) {
                             if state.is_streaming {
@@ -1163,6 +1231,90 @@ async fn handle_key_event(
 
     if state.picker.open {
         return handle_picker_key(key, ctrl, state, http_pool, catalog_tx);
+    }
+
+    if state.settings_open {
+        let mut dirty = false;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => state.settings_open = false,
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                state.settings_selected = state.settings_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                let max = settings_ui::SETTINGS_ROW_COUNT.saturating_sub(1);
+                state.settings_selected = (state.settings_selected + 1).min(max);
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => {
+                let forward = !matches!(key.code, KeyCode::Left);
+                match state.settings_selected {
+                    0 => {
+                        state.config.max_steps = if forward {
+                            (state.config.max_steps + 5).min(200)
+                        } else {
+                            state.config.max_steps.saturating_sub(5).max(5)
+                        };
+                        dirty = true;
+                    }
+                    1 => {
+                        state.config.web_search.provider = settings_ui::cycle_search_provider(
+                            state.config.web_search.provider,
+                            forward,
+                        );
+                        dirty = true;
+                    }
+                    2 => {
+                        state.config.sound.enabled = !state.config.sound.enabled;
+                        dirty = true;
+                    }
+                    3 => {
+                        state.config.sound.startup = !state.config.sound.startup;
+                        dirty = true;
+                    }
+                    4 => {
+                        state.config.sound.complete = !state.config.sound.complete;
+                        dirty = true;
+                    }
+                    5 => {
+                        state.config.sound.error = !state.config.sound.error;
+                        dirty = true;
+                    }
+                    6 => {
+                        state.config.sound.permission = !state.config.sound.permission;
+                        dirty = true;
+                    }
+                    7 => {
+                        state.config.sound.tool = !state.config.sound.tool;
+                        dirty = true;
+                    }
+                    8 => {
+                        let def_profile = state.config.default_profile.clone();
+                        state.settings_open = false;
+                        state.open_default_model_picker(&def_profile, false);
+                        ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
+                    }
+                    9 => {
+                        state.settings_open = false;
+                        state.setup.open_with(&state.config, false);
+                    }
+                    10 => {
+                        state.settings_open = false;
+                        state.setup.open_with(&state.config, false);
+                        // Jump selection straight to the first Web Search API key row
+                        state.setup.selected_idx = state.setup.providers.len() + 1;
+                    }
+                    11 => {
+                        state.settings_open = false;
+                        state.gspace_modal.open_modal();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            let _ = state.config.save_to_path(&state.paths.config_file());
+        }
+        return false;
     }
 
     if state.usage_open {
@@ -1614,6 +1766,9 @@ async fn submit_and_start_agent(
             let services = Arc::clone(&state.services);
             let mcp = Arc::clone(&state.mcp);
             let todos = state.todos.clone();
+            let max_steps = state.config.max_steps;
+            let chat_only = state.chat_mode;
+            let hooks = state.config.hooks.clone();
             let config_dir = state.paths.config_dir.clone();
             let skills_dir = state.paths.skills_dir();
             let web_search = WebSearchConfig::resolve_with_settings(
@@ -1640,6 +1795,9 @@ async fn submit_and_start_agent(
                 .unwrap_or(fallback_prompt);
                 let deferred_tools = mcp.deferred_tools().await;
                 let mut config = AgentConfig::new(model, prompt);
+                config.max_steps = max_steps;
+                config.chat_only = chat_only;
+                config.hooks = hooks;
                 config.global_skills_dir = Some(skills_dir);
                 config.deferred_tools = deferred_tools;
                 config.mcp_manager = Some(mcp);
@@ -1784,10 +1942,8 @@ fn handle_sessions_key(key: KeyEvent, ctrl: bool, state: &mut AppState) -> bool 
             }
         }
         KeyCode::Backspace => {
-            if state.composer.text.is_empty() && !state.pending_images.is_empty() {
-                state.remove_pending_image(state.pending_images.len() - 1);
-            } else if state.composer.handle_key(KeyCode::Backspace, key.modifiers) {
-                state.clamp_command_selection();
+            if state.sessions_picker.search.handle_key(KeyCode::Backspace, key.modifiers) {
+                state.sessions_picker.selected_idx = 0;
             }
         }
         code => {
@@ -2820,13 +2976,15 @@ fn read_windows_clipboard_files() -> Option<Vec<PathBuf>> {
             let mut paths = Vec::new();
             for i in 0..count.min(8) {
                 let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
-                if len > 0 {
-                    let mut buf = vec![0u16; (len + 1) as usize];
-                    let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
-                    if got > 0 {
-                        paths.push(PathBuf::from(String::from_utf16_lossy(
-                            &buf[..got as usize],
-                        )));
+                if len > 0
+                    && let Some(cap) = len.checked_add(1)
+                {
+                    let mut buf = vec![0u16; cap as usize];
+                    let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), cap);
+                    if got > 0
+                        && let Some(slice) = buf.get(..got as usize)
+                    {
+                        paths.push(PathBuf::from(String::from_utf16_lossy(slice)));
                     }
                 }
             }

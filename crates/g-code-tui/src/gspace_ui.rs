@@ -364,11 +364,10 @@ pub fn render_gspace_installing_fullscreen(
     let w = area.width as usize;
     let h = area.height as usize;
 
-    // Shooting star state (cycles periodically across the sky)
-    let comet_cycle = tick % 95;
-    let comet_active = comet_cycle < 36;
-    let comet_x = (w as i32) - (comet_cycle as i32 * 3) + 12;
-    let comet_y = 2 + (comet_cycle as i32 / 2);
+    // Shooting star state (randomized spawn + smooth motion per cycle)
+    let comet = comet_state(tick, w, h, 88, 44);
+    let comet_active = comet.is_some();
+    let (comet_x, comet_y) = comet.unwrap_or((0, 0));
 
     // Optional ringed planet in upper-right when terminal has room
     let show_planet = w >= 68 && h >= 18;
@@ -447,7 +446,10 @@ pub fn render_gspace_installing_fullscreen(
 
     // 2. Centered orbital card on translucent-feeling deep indigo
     let card_bg = Color::Rgb(11, 13, 26);
-    let card_w = (area.width.saturating_sub(6)).clamp(38, 66);
+    let card_w = area
+        .width
+        .saturating_sub(6)
+        .clamp(38.min(area.width), 66.min(area.width));
     let card_h = if failed_msg_len_hint(&inst.stage) {
         15u16
     } else {
@@ -672,27 +674,52 @@ pub(crate) fn hero_star_color(col: usize, row: usize, tick: usize) -> Color {
     )
 }
 
+/// Computes a smooth, randomized-spawn shooting star `(head_x, head_y)` for `tick`.
+pub(crate) fn comet_state(
+    tick: usize,
+    w: usize,
+    h: usize,
+    period: usize,
+    active_ticks: usize,
+) -> Option<(i32, i32)> {
+    if period == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let cycle_idx = tick / period;
+    let phase = tick % period;
+    if phase >= active_ticks {
+        return None;
+    }
+    let hx = space_hash(cycle_idx as u64, 0xC0DE_57A7);
+    let hy = space_hash(cycle_idx as u64, 0x9E37_79B9);
+    let start_x = ((w as f32) * (0.38 + (hx % 68) as f32 / 100.0)) as f32;
+    let start_y = ((hy % (h / 3).max(2) as u64) as f32).min(h.saturating_sub(4) as f32);
+    // Smooth 1:1 diagonal glide — matches the exact angle of `╱` so tail segments connect end-to-end
+    let speed = 0.85 + ((hx >> 8) % 5) as f32 * 0.08;
+    let t = phase as f32;
+    let step = (t * speed).round() as i32;
+    Some((start_x.round() as i32 - step, start_y.round() as i32 + step))
+}
+
 pub(crate) fn comet_cell(col: i32, row: i32, head_x: i32, head_y: i32) -> Option<(char, Color)> {
     let dx = col - head_x;
     let dy = head_y - row;
     if dx == 0 && dy == 0 {
-        return Some(('✦', Color::Rgb(255, 250, 230)));
+        return Some(('✦', Color::Rgb(255, 252, 236)));
     }
-    // Tail trails up-right behind a comet flying down-left
-    if dx > 0 && dx <= 10 && dy == dx / 2 {
-        let fade = 1.0 - (dx as f32 / 11.0);
-        let ch = if dx <= 3 {
-            '─'
-        } else if dx <= 6 {
-            '·'
-        } else {
-            '.'
+    // Exact 1:1 diagonal tail trailing up-right behind a comet gliding down-left
+    if dx > 0 && dx <= 7 && dy == dx {
+        let fade = (1.0 - (dx as f32 / 8.0)).clamp(0.0, 1.0);
+        let ch = match dx {
+            1..=3 => '╱',
+            4..=5 => '·',
+            _ => '.',
         };
         return Some((
             ch,
             Color::Rgb(
-                (150.0 * fade + 60.0) as u8,
-                (210.0 * fade + 40.0) as u8,
+                (145.0 * fade + 60.0) as u8,
+                (212.0 * fade + 38.0) as u8,
                 (255.0 * fade) as u8,
             ),
         ));

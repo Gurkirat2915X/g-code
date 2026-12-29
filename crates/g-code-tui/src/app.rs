@@ -49,6 +49,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/services", "Inspect, restart, or stop background services"),
     ("/g-space", "Browse g-space optional modules & install paths"),
     ("/g-hub", "Launch g-hub desktop app if installed"),
+    ("/settings", "Open Settings (max steps, search, sound, paths)"),
     ("/usage", "Show 200k context & token breakdown (Ctrl+U)"),
     ("/ask", "Permission mode: Ask before writes & shell"),
     (
@@ -206,12 +207,15 @@ pub enum ClickAction {
     SendQueuedNow(usize),
     RemoveQueued(usize),
     RollbackCheckpoint(usize),
+    ActivateSettingsRow(usize),
 }
 
 /// Screen rectangles recorded during rendering so mouse clicks hit exact UI controls.
 #[derive(Debug, Default, Clone)]
 pub struct UiHitboxes {
     pub model_badge: Option<Rect>,
+    pub settings_modal: Option<Rect>,
+    pub settings_rows: Vec<(Rect, usize)>,
     pub secret_badge: Option<Rect>,
     pub mode_badge: Option<Rect>,
     pub services_badge: Option<Rect>,
@@ -373,6 +377,8 @@ pub struct AppState {
     pub session_turns: usize,
     pub last_stop: Option<StopReason>,
     pub usage_open: bool,
+    pub settings_open: bool,
+    pub settings_selected: usize,
     pub permission_mode: PermissionMode,
     pub policy: Arc<Mutex<PolicyEngine>>,
     pub pending_approval: Option<PendingApproval>,
@@ -510,6 +516,8 @@ impl AppState {
             session_turns: 0,
             last_stop: None,
             usage_open: false,
+            settings_open: false,
+            settings_selected: 0,
             permission_mode: opts.permission_mode,
             policy: Arc::new(Mutex::new(initial_policy)),
             pending_approval: None,
@@ -1235,6 +1243,24 @@ impl AppState {
             return None;
         }
 
+        if self.settings_open {
+            for (rect, idx) in &self.hitboxes.settings_rows {
+                if rect.contains(pos) {
+                    self.settings_selected = *idx;
+                    return Some(ClickAction::ActivateSettingsRow(*idx));
+                }
+            }
+            if self
+                .hitboxes
+                .settings_modal
+                .is_some_and(|m| !m.contains(pos))
+            {
+                self.settings_open = false;
+                return Some(ClickAction::Redraw);
+            }
+            return None;
+        }
+
         if self.release_notes.open {
             if self
                 .hitboxes
@@ -1374,7 +1400,10 @@ impl AppState {
             }
             for (rect, idx) in &self.subagents_modal.row_rects {
                 if rect.contains(pos) {
-                    self.subagents_modal.selected_idx = *idx;
+                    if self.subagents_modal.selected_idx != *idx {
+                        self.subagents_modal.selected_idx = *idx;
+                        self.subagents_modal.detail_scroll = 0;
+                    }
                     return Some(ClickAction::Redraw);
                 }
             }
@@ -1865,6 +1894,7 @@ impl AppState {
                     | "/agents"
                     | "/g-space"
                     | "/g-hub"
+                    | "/settings"
                     | "/modules"
                     | "/checkpoints"
                     | "/rollback"
@@ -2193,7 +2223,16 @@ impl AppState {
                         ToolCardStatus::Done
                     };
                     card.summary = summary;
-                    card.output = output;
+                    const MAX_STORED_TOOL_OUTPUT: usize = 24 * 1024;
+                    card.output = if output.len() > MAX_STORED_TOOL_OUTPUT {
+                        let mut cut = MAX_STORED_TOOL_OUTPUT;
+                        while cut > 0 && !output.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        format!("{}\n… [output truncated in memory]", &output[..cut])
+                    } else {
+                        output
+                    };
                     card.expanded = is_error || diff.is_some();
                     card.diff = diff;
                 }
@@ -2205,7 +2244,11 @@ impl AppState {
                 } else {
                     self.subagents.push(snap);
                     if self.subagents.len() > 40 {
-                        self.subagents.remove(0);
+                        if let Some(rm_idx) = self.subagents.iter().position(|s| !s.running) {
+                            self.subagents.remove(rm_idx);
+                        } else {
+                            self.subagents.remove(0);
+                        }
                     }
                 }
             }
@@ -2543,6 +2586,10 @@ impl AppState {
             }
             "/help" => self.help.toggle(ScreenContext::Chat),
             "/usage" | "/tokens" => self.usage_open = !self.usage_open,
+            "/settings" => {
+                self.settings_open = !self.settings_open;
+                self.settings_selected = 0;
+            }
             "/ask" => self.set_permission_mode(PermissionMode::Ask),
             "/auto" => self.set_permission_mode(PermissionMode::Auto),
             "/yolo" => self.set_permission_mode(PermissionMode::Yolo),
@@ -2713,13 +2760,31 @@ impl AppState {
             "status" => {
                 let s = &self.config.sound;
                 self.push_system(format!(
-                    "Sounds: {} (permission={}, complete={}, error={}, tool={})",
+                    "Sounds: {} (startup={}, permission={}, complete={}, error={}, tool={})",
                     if s.enabled { "on" } else { "off" },
+                    s.startup,
                     s.permission,
                     s.complete,
                     s.error,
                     s.tool
                 ));
+            }
+            arg if arg.starts_with("test ") => {
+                let kind = arg.trim_start_matches("test ").trim();
+                let ev = match kind {
+                    "startup" => Some(SoundEvent::Startup),
+                    "permission" => Some(SoundEvent::Permission),
+                    "complete" => Some(SoundEvent::Complete),
+                    "error" => Some(SoundEvent::Error),
+                    "tool" => Some(SoundEvent::Tool),
+                    _ => None,
+                };
+                if let Some(e) = ev {
+                    play_sound_force(&self.config.sound, e);
+                    self.push_system(format!("Played {} sci-fi sound.", e.as_str()));
+                } else {
+                    self.push_system("Usage: /sound test [startup|complete|permission|error|tool]");
+                }
             }
             other => {
                 self.push_system(format!(

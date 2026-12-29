@@ -119,7 +119,7 @@ pub fn render_services_modal(
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "Ask g-code to start a dev server (for example `npm run dev`) using the `service` tool.",
+                "Ask g-code to start a background process using the `service` tool.",
                 Style::default().fg(theme.muted),
             )),
         ])

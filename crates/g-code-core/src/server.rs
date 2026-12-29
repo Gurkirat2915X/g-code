@@ -22,7 +22,9 @@ use crate::agent::{AgentConfig, AgentUiEvent, ApprovalDecision, infer_context_wi
 use crate::compact::{
     COMPACT_KEEP_RECENT_MESSAGES, compact_messages_with_provider, estimate_history_tokens,
 };
-use crate::config::{AppConfig, AuthStore, McpServerConfig, McpTrustStore, load_dotenv_file};
+use crate::config::{
+    AppConfig, AuthStore, McpServerConfig, McpTrustStore, WebSearchProvider, load_dotenv_file,
+};
 use crate::gspace::{
     GModuleUpdateInfo, GSpaceInstallStage, auto_update_installed_gmodules,
     install_gmodule_from_github, load_gmodule_manifest,
@@ -191,8 +193,46 @@ struct ServerProfileOption {
 }
 
 #[derive(Debug, Deserialize)]
-struct ListModelsRequest {
-    profile: String,
+struct SettingsUpdateRequest {
+    #[serde(default)]
+    max_steps: Option<usize>,
+    #[serde(default)]
+    sound_enabled: Option<bool>,
+    #[serde(default)]
+    sound_complete: Option<bool>,
+    #[serde(default)]
+    sound_error: Option<bool>,
+    #[serde(default)]
+    sound_permission: Option<bool>,
+    #[serde(default)]
+    web_search_provider: Option<String>,
+    #[serde(default)]
+    provider_key_profile: Option<String>,
+    #[serde(default)]
+    provider_key_value: Option<String>,
+    #[serde(default)]
+    web_search_key_name: Option<String>,
+    #[serde(default)]
+    web_search_key_value: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ServerSettingsSnapshot {
+    default_profile: String,
+    max_steps: usize,
+    sound_enabled: bool,
+    sound_complete: bool,
+    sound_error: bool,
+    sound_permission: bool,
+    web_search_provider: String,
+    has_tavily_key: bool,
+    has_brave_key: bool,
+    has_exa_key: bool,
+    config_file: String,
+    auth_file: String,
+    sessions_dir: String,
+    gspace_dir: String,
+    profiles: Vec<ServerProfileOption>,
 }
 
 #[derive(Debug, Serialize)]
@@ -291,6 +331,11 @@ struct ServerSkillInfo {
     name: String,
     description: String,
     scope: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListModelsRequest {
+    profile: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -647,12 +692,20 @@ impl DaemonState {
         if !secret_mode && !session_id.is_empty() {
             let _ = self.sessions.append_message(&session_id, &user_msg);
         }
-        let history_snapshot = {
+        let pre_turn_len = {
             let mut h = self
                 .history
                 .lock()
                 .map_err(|_| "History lock poisoned".to_string())?;
-            h.push(user_msg);
+            let before = h.len();
+            h.push(user_msg.clone());
+            before
+        };
+        let history_snapshot = {
+            let h = self
+                .history
+                .lock()
+                .map_err(|_| "History lock poisoned".to_string())?;
             h.clone()
         };
 
@@ -662,8 +715,8 @@ impl DaemonState {
             let _ = self.sessions.append_checkpoint(
                 &session_id,
                 tree_sha,
-                history_snapshot.len(),
-                history_snapshot.len(),
+                pre_turn_len,
+                pre_turn_len,
             );
         }
 
@@ -975,10 +1028,16 @@ struct HttpRequest {
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    const MAX_HEADER_LINE: usize = 16 * 1024;
+    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await.ok()?;
-    if n == 0 {
+    let n = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut request_line))
+        .await
+        .ok()?
+        .ok()?;
+    if n == 0 || request_line.len() > MAX_HEADER_LINE {
         return None;
     }
     let mut parts = request_line.trim().split_whitespace();
@@ -988,11 +1047,19 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
 
     let mut content_len = 0usize;
     let mut auth = None;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).await.ok()?;
+        let n = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .ok()?
+            .ok()?;
+        header_count += 1;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if line.len() > MAX_HEADER_LINE || header_count > 128 {
+            return None;
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -1007,7 +1074,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
 
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        reader.read_exact(&mut body).await.ok()?;
+        tokio::time::timeout(READ_TIMEOUT, reader.read_exact(&mut body))
+            .await
+            .ok()?
+            .ok()?;
     }
 
     Some(HttpRequest {
@@ -1414,6 +1484,125 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                 Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })).await,
             }
         }
+        ("GET", "/v1/settings") => {
+            let config = AppConfig::load_from_paths(&state.paths).unwrap_or_default();
+            let auth = AuthStore::load(&state.paths.auth_file()).unwrap_or_default();
+            let dotenv = load_dotenv_file(&state.paths.config_dir.join(".env"));
+            let profiles = config
+                .profiles
+                .iter()
+                .map(|(name, p)| ServerProfileOption {
+                    profile: name.clone(),
+                    model: p.default_model.clone(),
+                    has_key: p.resolve_api_key_with_sources(name, &dotenv, &auth).is_ok(),
+                })
+                .collect();
+            let has_key = |k: &str, cfg_val: &Option<String>| {
+                cfg_val.as_deref().is_some_and(|v| !v.trim().is_empty())
+                    || auth.keys.get(k).is_some_and(|v| !v.trim().is_empty())
+                    || dotenv.get(k).is_some_and(|v| !v.trim().is_empty())
+            };
+            let snap = ServerSettingsSnapshot {
+                default_profile: config.default_profile,
+                max_steps: config.max_steps,
+                sound_enabled: config.sound.enabled,
+                sound_complete: config.sound.complete,
+                sound_error: config.sound.error,
+                sound_permission: config.sound.permission,
+                web_search_provider: config.web_search.provider.as_str().to_string(),
+                has_tavily_key: has_key("TAVILY_API_KEY", &config.web_search.tavily_api_key),
+                has_brave_key: has_key("BRAVE_API_KEY", &config.web_search.brave_api_key),
+                has_exa_key: has_key("EXA_API_KEY", &config.web_search.exa_api_key),
+                config_file: state.paths.config_file().to_string_lossy().to_string(),
+                auth_file: state.paths.auth_file().to_string_lossy().to_string(),
+                sessions_dir: state.paths.sessions_dir().to_string_lossy().to_string(),
+                gspace_dir: state.paths.gspace_modules_dir().to_string_lossy().to_string(),
+                profiles,
+            };
+            write_json(&mut stream, "200 OK", &snap).await
+        }
+        ("POST", "/v1/settings") => match serde_json::from_slice::<SettingsUpdateRequest>(&req.body) {
+            Ok(body) => {
+                let mut config = AppConfig::load_from_paths(&state.paths).unwrap_or_default();
+                let mut auth = AuthStore::load(&state.paths.auth_file()).unwrap_or_default();
+                let mut auth_dirty = false;
+
+                if let Some(steps) = body.max_steps {
+                    config.max_steps = steps.clamp(1, 200);
+                }
+                if let Some(v) = body.sound_enabled {
+                    config.sound.enabled = v;
+                }
+                if let Some(v) = body.sound_complete {
+                    config.sound.complete = v;
+                }
+                if let Some(v) = body.sound_error {
+                    config.sound.error = v;
+                }
+                if let Some(v) = body.sound_permission {
+                    config.sound.permission = v;
+                }
+                if let Some(prov) = body.web_search_provider.as_deref() {
+                    config.web_search.provider = match prov.trim().to_ascii_lowercase().as_str() {
+                        "tavily" => WebSearchProvider::Tavily,
+                        "brave" => WebSearchProvider::Brave,
+                        "exa" => WebSearchProvider::Exa,
+                        "ddg" | "duckduckgo" => WebSearchProvider::DuckDuckGo,
+                        _ => WebSearchProvider::Auto,
+                    };
+                }
+                if let (Some(profile), Some(val)) =
+                    (body.provider_key_profile.as_deref(), body.provider_key_value.as_deref())
+                {
+                    let trimmed = val.trim();
+                    if let Some(prof) = config.profiles.get(profile) {
+                        let env_name = prof.api_key_env.clone();
+                        if trimmed.is_empty() {
+                            auth.keys.remove(&env_name);
+                            auth.keys.remove(profile);
+                        } else {
+                            auth.keys.insert(env_name, trimmed.to_string());
+                        }
+                        auth_dirty = true;
+                    }
+                }
+                if let (Some(name), Some(val)) =
+                    (body.web_search_key_name.as_deref(), body.web_search_key_value.as_deref())
+                {
+                    let trimmed = val.trim();
+                    let target = match name.trim().to_ascii_lowercase().as_str() {
+                        "tavily" => Some(&mut config.web_search.tavily_api_key),
+                        "brave" => Some(&mut config.web_search.brave_api_key),
+                        "exa" => Some(&mut config.web_search.exa_api_key),
+                        _ => None,
+                    };
+                    if let Some(slot) = target {
+                        *slot = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    }
+                }
+
+                if auth_dirty
+                    && let Err(e) = auth.save(&state.paths.auth_file())
+                {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &serde_json::json!({ "error": format!("Failed saving auth.json: {e}") }),
+                    )
+                    .await;
+                }
+                if let Err(e) = config.save_to_path(&state.paths.config_file()) {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &serde_json::json!({ "error": format!("Failed saving config.toml: {e}") }),
+                    )
+                    .await;
+                }
+                write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await
+            }
+            Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
+        },
         ("POST", "/v1/models") => match serde_json::from_slice::<ListModelsRequest>(&req.body) {
             Ok(body) => {
                 let config = AppConfig::load_from_paths(&state.paths).unwrap_or_default();

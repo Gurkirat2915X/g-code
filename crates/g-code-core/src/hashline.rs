@@ -58,15 +58,24 @@ pub fn apply_hashline_edits(content: &str, edits: &[HashlineEdit]) -> Result<Str
     let mut sorted = edits.to_vec();
     sorted.sort_by(|a, b| b.start_line.cmp(&a.start_line));
 
-    for edit in sorted {
-        if edit.start_line == 0 || edit.end_line < edit.start_line || edit.end_line > lines.len() {
+    // Validate bounds and reject overlapping ranges against the original line count first.
+    let orig_len = lines.len();
+    for (i, edit) in sorted.iter().enumerate() {
+        if edit.start_line == 0 || edit.end_line < edit.start_line || edit.end_line > orig_len {
             return Err(format!(
-                "Hashline range {}:{} out of bounds (file has {} lines).",
-                edit.start_line,
-                edit.end_line,
-                lines.len()
+                "Hashline range {}:{} out of bounds (file has {orig_len} lines).",
+                edit.start_line, edit.end_line,
             ));
         }
+        if i > 0 && edit.end_line >= sorted[i - 1].start_line {
+            return Err(format!(
+                "Overlapping hashline edits: {}:{} overlaps {}:{}.",
+                edit.start_line, edit.end_line, sorted[i - 1].start_line, sorted[i - 1].end_line
+            ));
+        }
+    }
+
+    for edit in sorted {
         let s_idx = edit.start_line - 1;
         let e_idx = edit.end_line - 1;
         let actual_start = line_hash(&lines[s_idx]);

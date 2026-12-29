@@ -7,7 +7,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::gspace_ui::{
-    comet_cell, hero_star_color, nebula_bg, nebula_color, planet_cell, space_hash, star_color,
+    comet_cell, comet_state, hero_star_color, nebula_bg, nebula_color, planet_cell, space_hash,
+    star_color,
 };
 
 /// Six-row aligned Unicode banner for `G-CODE`.
@@ -122,11 +123,10 @@ fn render_space_backdrop(frame: &mut Frame, area: Rect, tick: usize) {
     let planet_cx = (w as i32).saturating_sub(14);
     let planet_cy = 6i32;
 
-    // Periodic shooting star visible right away during the 3s boot splash
-    let comet_cycle = tick % 55;
-    let comet_active = comet_cycle < 34;
-    let comet_x = (w as i32) - (comet_cycle as i32 * 3) + 6;
-    let comet_y = 2 + (comet_cycle as i32 / 2);
+    // Periodic shooting star with randomized spawn & smooth motion per cycle
+    let comet = comet_state(tick, w, h, 58, 38);
+    let comet_active = comet.is_some();
+    let (comet_x, comet_y) = comet.unwrap_or((0, 0));
 
     let mut lines = Vec::with_capacity(h);
     for row in 0..h {

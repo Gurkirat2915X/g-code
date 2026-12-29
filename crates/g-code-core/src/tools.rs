@@ -723,7 +723,7 @@ fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         .get("end_line")
         .and_then(Value::as_u64)
         .map(|v| v.max(1) as usize)
-        .unwrap_or(start + DEFAULT_READ_LINES - 1);
+        .unwrap_or_else(|| start.saturating_add(DEFAULT_READ_LINES - 1));
 
     let total_lines = text.lines().count();
     if total_lines == 0 {
@@ -745,7 +745,7 @@ fn exec_read_file(cwd: &Path, args: &Value) -> ToolExecutionOutput {
 
     let end = requested_end
         .min(total_lines)
-        .min(start + MAX_READ_LINES - 1);
+        .min(start.saturating_add(MAX_READ_LINES - 1));
     let use_hashlines = args
         .get("hashlines")
         .and_then(Value::as_bool)

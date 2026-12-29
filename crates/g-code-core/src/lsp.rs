@@ -150,6 +150,10 @@ fn query_stdio_lsp(
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Command, Stdio};
 
+    let file_text = fs::read_to_string(file_path).ok()?;
+    let root_uri = path_to_file_uri(cwd);
+    let file_uri = path_to_file_uri(file_path);
+
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
     {
@@ -219,10 +223,6 @@ fn query_stdio_lsp(
             }
         }
     };
-
-    let root_uri = path_to_file_uri(cwd);
-    let file_uri = path_to_file_uri(file_path);
-    let file_text = fs::read_to_string(file_path).ok()?;
 
     let mut run_query = || -> Option<String> {
         send_msg(

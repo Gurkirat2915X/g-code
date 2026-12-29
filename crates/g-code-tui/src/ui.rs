@@ -86,6 +86,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         || state.help.open
         || state.release_notes.open
         || state.usage_open
+        || state.settings_open
         || state.services_modal.open
         || state.gspace_modal.open
         || state.checkpoints_modal.open
@@ -161,6 +162,19 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
 
     if state.usage_open {
         usage::render_usage_modal_for_state(frame, state, &theme);
+    }
+
+    if state.settings_open {
+        crate::settings_ui::render_settings_modal(
+            frame,
+            &state.config,
+            &state.dotenv,
+            &state.auth,
+            &state.paths,
+            state.settings_selected,
+            &theme,
+            &mut state.hitboxes,
+        );
     }
 
     if state.services_modal.open {
@@ -420,11 +434,10 @@ fn shimmer_logo_line(row: &str, row_idx: usize, tick: usize, theme: &Theme) -> L
 fn render_hero_starfield(frame: &mut Frame, area: Rect, tick: usize) {
     let w = area.width as usize;
     let h = area.height as usize;
-    // Periodic shooting star streaking diagonally across the welcome backdrop
-    let comet_cycle = tick % 72;
-    let comet_active = comet_cycle < 38;
-    let comet_x = (w as i32) - (comet_cycle as i32 * 3) + 8;
-    let comet_y = 1 + (comet_cycle as i32 / 2);
+    // Periodic shooting star with randomized spawn & smooth motion per cycle
+    let comet = gspace_ui::comet_state(tick, w, h, 76, 44);
+    let comet_active = comet.is_some();
+    let (comet_x, comet_y) = comet.unwrap_or((0, 0));
 
     let mut bg_lines = Vec::with_capacity(h);
     for row in 0..h {
@@ -555,7 +568,10 @@ fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: 
         PermissionMode::Yolo => (theme.error, "all workspace tools & shell auto-approved"),
     };
 
-    let card_w = area.width.saturating_sub(6).min(78).max(36);
+    let card_w = area
+        .width
+        .saturating_sub(6)
+        .clamp(36.min(area.width), 78.min(area.width));
     let card_x = area.x + area.width.saturating_sub(card_w) / 2;
     let card_h = 6u16.min(vertical[1].height);
     let hero_lines = vertical[1].height.saturating_sub(card_h);

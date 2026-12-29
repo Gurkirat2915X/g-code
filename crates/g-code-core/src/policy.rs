@@ -130,9 +130,18 @@ impl PolicyEngine {
     ) -> PolicyDecision {
         if matches!(
             tool_name,
-            "tool_search" | "load_skill" | "web_search" | "todowrite" | "todoread" | "memory" | "wait" | "task_control"
+            "tool_search" | "load_skill" | "web_search" | "todowrite" | "todoread" | "wait" | "task_control"
         ) {
             return PolicyDecision::Allow;
+        }
+        if tool_name == "memory" {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("read");
+            if !self.read_only_sandbox || action == "read" {
+                return PolicyDecision::Allow;
+            }
+            return PolicyDecision::Deny(
+                "Read-only subagent cannot mutate MEMORY.md.".to_string(),
+            );
         }
 
         if self.read_only_sandbox {
@@ -650,7 +659,11 @@ fn evaluate_permission_rules(
         let norm = target.replace('\\', "/");
         for (pattern, action) in table {
             if glob_match_rule(pattern, &norm) {
-                matched = Some(*action);
+                matched = Some(match (matched, *action) {
+                    (Some(RuleAction::Deny), _) | (_, RuleAction::Deny) => RuleAction::Deny,
+                    (Some(RuleAction::Ask), _) | (_, RuleAction::Ask) => RuleAction::Ask,
+                    _ => RuleAction::Allow,
+                });
             }
         }
     }

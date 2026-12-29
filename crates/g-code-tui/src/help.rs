@@ -74,8 +74,53 @@ const CHAT_SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         keys: "/setup",
-        desc: "Configure providers & test API keys",
+        desc: "Configure providers, custom endpoints & API keys",
         command: Some("/setup"),
+    },
+    ShortcutEntry {
+        keys: "/settings",
+        desc: "Max steps, search provider, sound & key links",
+        command: Some("/settings"),
+    },
+    ShortcutEntry {
+        keys: "/g-space",
+        desc: "Browse & install optional extensions",
+        command: Some("/g-space"),
+    },
+    ShortcutEntry {
+        keys: "/g-hub",
+        desc: "Launch G-HUB desktop app if installed",
+        command: Some("/g-hub"),
+    },
+    ShortcutEntry {
+        keys: "/checkpoints",
+        desc: "Rollback picker for saved turn checkpoints",
+        command: Some("/checkpoints"),
+    },
+    ShortcutEntry {
+        keys: "/undo  /redo",
+        desc: "Undo or redo last turn snapshot",
+        command: None,
+    },
+    ShortcutEntry {
+        keys: "/agents",
+        desc: "Inspect running & recent background subagents",
+        command: Some("/agents"),
+    },
+    ShortcutEntry {
+        keys: "/todos",
+        desc: "Show the agent's tracked session todo list",
+        command: None,
+    },
+    ShortcutEntry {
+        keys: "/review",
+        desc: "Run read-only critic review on git diff",
+        command: Some("/review"),
+    },
+    ShortcutEntry {
+        keys: "/whatsnew",
+        desc: "Show release notes for this version",
+        command: Some("/whatsnew"),
     },
     ShortcutEntry {
         keys: "Ctrl+P  /secret",

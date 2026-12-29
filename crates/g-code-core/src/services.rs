@@ -520,9 +520,13 @@ async fn pump_lines<R: AsyncRead + Unpin>(
     };
     let mut reader = BufReader::new(reader);
     let mut raw_buf = Vec::with_capacity(256);
+    const MAX_LINE_BYTES: usize = 64 * 1024;
     while let Ok(n) = reader.read_until(b'\n', &mut raw_buf).await {
         if n == 0 {
             break;
+        }
+        if raw_buf.len() > MAX_LINE_BYTES {
+            raw_buf.truncate(MAX_LINE_BYTES);
         }
         while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
             raw_buf.pop();

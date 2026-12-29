@@ -499,13 +499,19 @@ pub async fn run_agent_loop(
         let mut idx = 0usize;
         while idx < tool_calls.len() {
             if *cancel_rx.borrow() {
+                cancel_bg_subagents(&mut bg_subagents);
                 emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
                 let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                 return;
             }
 
             // Concurrent fast-path for contiguous runs of auto-allowed read-only tools and read-only subagents.
-            let batch_end = {
+            let batch_end = if config.chat_only
+                || !config.hooks.pre_tool_use.is_empty()
+                || !config.hooks.post_tool_use.is_empty()
+            {
+                idx
+            } else {
                 let mut end = idx;
                 let guard = policy.lock().unwrap_or_else(|e| e.into_inner());
                 while end < tool_calls.len() {
@@ -620,6 +626,7 @@ pub async fn run_agent_loop(
                         },
                         _ = wait_for_cancel(&mut cancel_rx) => {
                             join_set.abort_all();
+                            cancel_bg_subagents(&mut bg_subagents);
                             emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
                             let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                             return;
@@ -859,7 +866,7 @@ pub async fn run_agent_loop(
                                 }
                                 let _ = res_tx.send(sub_out);
                             });
-                            bg_subagents.insert(
+                            if let Some(prev) = bg_subagents.insert(
                                 bg_id.clone(),
                                 BgSubagent {
                                     id: bg_id.clone(),
@@ -870,7 +877,9 @@ pub async fn run_agent_loop(
                                     cached_result: None,
                                     notified_done: false,
                                 },
-                            );
+                            ) {
+                                let _ = prev.cancel_tx.send(true);
+                            }
                             ToolExecutionOutput::ok(
                                 format!("task bg:{bg_id}"),
                                 format!(
@@ -1039,7 +1048,8 @@ pub async fn run_agent_loop(
                         }
                         Some(false) => continue,
                         None => {
-                            emit_cancelled_tool_results(&tool_calls[idx..], &mut history, &tx);
+                            cancel_bg_subagents(&mut bg_subagents);
+                            emit_cancelled_tool_results(&tool_calls[idx - 1..], &mut history, &tx);
                             let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                             return;
                         }
@@ -1048,6 +1058,7 @@ pub async fn run_agent_loop(
             };
 
             let Some(mut result) = outcome else {
+                cancel_bg_subagents(&mut bg_subagents);
                 emit_cancelled_tool_results(&tool_calls[idx - 1..], &mut history, &tx);
                 let _ = tx.send(AgentUiEvent::Cancelled { steps: step + 1 });
                 return;

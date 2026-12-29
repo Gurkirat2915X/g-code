@@ -283,25 +283,60 @@ pub async fn exec_web_fetch(pool: &HttpPool, args: &Value) -> ToolExecutionOutpu
         .unwrap_or(DEFAULT_FETCH_CHARS);
     let raw_mode = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
 
-    let resp = match pool
-        .client()
-        .get(url.clone())
+    let no_redir_client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(WEB_TIMEOUT)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .header(
-            reqwest::header::ACCEPT,
-            "text/markdown, text/html;q=0.9, application/json;q=0.9, text/plain;q=0.8",
-        )
-        .send()
-        .await
+        .build()
     {
-        Ok(r) => r,
-        Err(err) => {
-            return ToolExecutionOutput::err(
-                format!("web_fetch {}", url.host_str().unwrap_or("url")),
-                format!("HTTP request failed for {url}: {err}"),
-            );
+        Ok(c) => c,
+        Err(_) => pool.client().clone(),
+    };
+    let mut cur_url = url.clone();
+    let mut hops = 0usize;
+    let resp = loop {
+        let r = match no_redir_client
+            .get(cur_url.clone())
+            .timeout(WEB_TIMEOUT)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .header(
+                reqwest::header::ACCEPT,
+                "text/markdown, text/html;q=0.9, application/json;q=0.9, text/plain;q=0.8",
+            )
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return ToolExecutionOutput::err(
+                    format!("web_fetch {}", cur_url.host_str().unwrap_or("url")),
+                    format!("HTTP request failed for {cur_url}: {err}"),
+                );
+            }
+        };
+        if r.status().is_redirection()
+            && let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+            && hops < 5
+        {
+            let next = match cur_url.join(loc) {
+                Ok(u) => u,
+                Err(err) => {
+                    return ToolExecutionOutput::err(
+                        "web_fetch redirect",
+                        format!("Invalid redirect URL `{loc}`: {err}"),
+                    );
+                }
+            };
+            if let Err(reason) = validate_fetch_url(next.as_str()) {
+                return ToolExecutionOutput::err(
+                    "web_fetch blocked redirect",
+                    format!("Redirect to `{next}` blocked: {reason}"),
+                );
+            }
+            cur_url = next;
+            hops += 1;
+            continue;
         }
+        break r;
     };
 
     let status = resp.status();
@@ -846,7 +881,10 @@ pub fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<WebSearchRes
         let raw_title = &html[after_tag..title_end];
         let title = collapse_inline_whitespace(&decode_html_entities(&strip_all_tags(raw_title)));
 
-        let block_tail_end = (title_end + 2500).min(html.len());
+        let mut block_tail_end = title_end.saturating_add(2500).min(html.len());
+        while block_tail_end > title_end && !html.is_char_boundary(block_tail_end) {
+            block_tail_end -= 1;
+        }
         let block_tail = &html[title_end..block_tail_end];
         let next_result = block_tail.find(marker).unwrap_or(block_tail.len());
         let scope = &block_tail[..next_result];
