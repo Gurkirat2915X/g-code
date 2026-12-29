@@ -193,9 +193,21 @@ pub async fn run_tui(
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
 
-        let current_cwd = std::env::current_dir()
+        let raw_cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".into());
+        let current_cwd = {
+            let low = raw_cwd.to_ascii_lowercase();
+            if low.contains(r"\programs\g-code\bin") || low.ends_with(r"\windows\system32") {
+                std::env::var("USERPROFILE")
+                    .or_else(|_| std::env::var("HOME"))
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or(raw_cwd)
+            } else {
+                raw_cwd
+            }
+        };
 
         let mut state = AppState::new(
             config,
@@ -220,7 +232,12 @@ pub async fn run_tui(
         if opts.open_sessions_on_start {
             state.open_session_picker();
         }
-        if opts.open_setup_on_start {
+        let has_any_key = state.config.profiles.iter().any(|(name, profile)| {
+            profile
+                .resolve_api_key_with_sources(name, &state.dotenv, &state.auth)
+                .is_ok()
+        });
+        if opts.open_setup_on_start || (!has_any_key && opts.resume_session_id.is_none() && !opts.continue_latest) {
             state.setup.open_with(&state.config, true);
         }
 

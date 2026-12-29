@@ -575,7 +575,7 @@ impl Default for AppConfig {
         );
 
         Self {
-            default_profile: "nvidia".into(),
+            default_profile: String::new(),
             max_steps: 25,
             profiles,
             mcp: McpConfig::default(),
@@ -767,7 +767,7 @@ mod tests {
     #[test]
     fn default_config_includes_nvidia_and_openrouter_presets() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.default_profile, "nvidia");
+        assert_eq!(cfg.default_profile, "");
         assert!(cfg.profiles.contains_key("nvidia"));
         assert!(cfg.profiles.contains_key("openrouter"));
         assert!(cfg.profiles.contains_key("anthropic"));
@@ -800,9 +800,7 @@ max_steps = 40
         assert_eq!(profile.kind, ProviderKind::OpenAiCompat);
         assert_eq!(model, "deepseek/deepseek-r1");
 
-        let (def_name, _, def_model) = cfg.resolve_target(None).unwrap();
-        assert_eq!(def_name, "nvidia");
-        assert_eq!(def_model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert!(cfg.resolve_target(None).is_err());
     }
 
     #[test]

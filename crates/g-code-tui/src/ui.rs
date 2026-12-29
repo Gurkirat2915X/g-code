@@ -285,7 +285,11 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
     state.hitboxes.mode_badge = Some(Rect::new(mode_x, area.y, mode_w.min(header_cols[1].width), 1));
 
     // Left: brand + clean model name (+ live badges ONLY when active)
-    let model_name = &state.active_model;
+    let model_name = if state.active_model.trim().is_empty() {
+        "no provider configured"
+    } else {
+        state.active_model.as_str()
+    };
     let model_x = area.x + brand_w + 2;
     let model_w = model_name.chars().count() as u16;
     if model_x < avail_end {
@@ -303,7 +307,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Th
         Span::styled(brand, theme.pill_active()),
         Span::styled("  ", bg_style),
         Span::styled(
-            model_name.clone(),
+            model_name.to_string(),
             Style::default().fg(theme.text).bg(theme.surface),
         ),
     ];

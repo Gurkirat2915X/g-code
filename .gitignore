@@ -4,6 +4,5 @@
 .env.*
 **/*.rs.bk
 .DS_Store
-g-space/g-hub/node_modules/
-g-space/g-hub/dist/
-g-space/g-hub/src-tauri/target/
+g-space/g-hub/target/
+g-space/g-code-setup/target/
