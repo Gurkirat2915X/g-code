@@ -854,6 +854,7 @@ dependencies = [
  "image",
  "pulldown-cmark",
  "ratatui",
+ "serde_json",
  "tokio",
  "unicode-width",
 ]

@@ -44,6 +44,23 @@ use g_code_core::server::ServerEvent;
 use g_code_core::installer::{
     install_downloaded_binary, looks_like_dev_cargo_run, relaunch_and_wait,
 };
+
+static ACTIVE_DAEMON: std::sync::OnceLock<std::sync::Mutex<Option<DaemonClient>>> =
+    std::sync::OnceLock::new();
+
+fn active_daemon() -> Option<DaemonClient> {
+    ACTIVE_DAEMON
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+fn set_active_daemon(client: Option<DaemonClient>) {
+    let slot = ACTIVE_DAEMON.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = client;
+    }
+}
 use g_code_core::{GSpaceInstallStage, McpServerConfig, install_gmodule_from_github};
 use g_code_core::updater::{
     DEFAULT_RELEASE_REPO, ReleaseInfo, UpdateCheckResult, check_for_update,
@@ -264,6 +281,7 @@ pub async fn run_tui(
         } else {
             None
         };
+        set_active_daemon(daemon_client.clone());
         let daemon_sse_task = daemon_client
             .as_ref()
             .map(|c| c.spawn_sse_reader(state.paths.clone(), daemon_ev_tx));
@@ -673,6 +691,7 @@ pub async fn run_tui(
         if let Some(task) = daemon_sse_task {
             task.abort();
         }
+        set_active_daemon(None);
         if let Some(client) = daemon_client {
             client.shutdown_if_idle().await;
         }
@@ -694,16 +713,30 @@ fn apply_daemon_sync_event(state: &mut AppState, ev: ServerEvent, local_running:
         !sid.is_empty() && state.active_session_id.as_deref() == Some(sid)
     };
     match ev {
+        ServerEvent::SessionStarted { id, .. } => {
+            if !id.is_empty() && state.active_session_id.is_none() && state.is_streaming {
+                state.active_session_id = Some(id);
+            }
+            if state.sessions_picker.open {
+                state.open_session_picker();
+            }
+        }
         ServerEvent::UserMessage { session_id, prompt, .. } => {
             if !local_running && matches_active(&session_id) {
-                state.entries.push(crate::app::ChatEntry {
-                    role: crate::app::ChatRole::User,
-                    thinking: String::new(),
-                    content: prompt,
-                    tool_calls: Vec::new(),
-                });
+                let already_there = state
+                    .entries
+                    .last()
+                    .is_some_and(|e| e.role == crate::app::ChatRole::User && e.content == prompt);
+                if !already_there {
+                    state.entries.push(crate::app::ChatEntry {
+                        role: crate::app::ChatRole::User,
+                        thinking: String::new(),
+                        content: prompt,
+                        tool_calls: Vec::new(),
+                    });
+                    state.status_notice = "Synced from G-HUB".into();
+                }
                 state.is_streaming = true;
-                state.status_notice = "Synced from G-HUB".into();
             }
         }
         ServerEvent::ThinkingDelta { session_id, text } => {
@@ -888,9 +921,19 @@ async fn recv_agent_event(active: &mut Option<ActiveAgent>) -> Option<AgentUiEve
 
 fn cancel_active_agent(active: &mut Option<ActiveAgent>, state: &mut AppState) {
     let mut was_compaction = false;
+    let had_local = active.is_some();
     if let Some(agent) = active.take() {
         was_compaction = agent.is_compaction;
         let _ = agent.cancel_tx.send(true);
+    }
+    if !had_local
+        && let Some(daemon) = active_daemon()
+    {
+        let mut body = serde_json::json!({});
+        if let Some(sid) = state.active_session_id.clone() {
+            body["session_id"] = serde_json::Value::String(sid);
+        }
+        daemon.spawn_post("/v1/cancel", body);
     }
     if was_compaction {
         state.is_streaming = false;
@@ -2000,6 +2043,37 @@ async fn submit_and_start_agent(
             system_prompt: fallback_prompt,
             history,
         }) => {
+            if !state.secret_mode
+                && let Some(daemon) = active_daemon()
+            {
+                let prompt_text = history
+                    .last()
+                    .map(|m| {
+                        m.content
+                            .iter()
+                            .filter_map(|b| match b {
+                                g_code_core::model::ContentBlock::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let mut body = serde_json::json!({
+                    "prompt": prompt_text,
+                    "mode": state.permission_mode.label(),
+                    "chat_only": state.chat_mode,
+                    "secret_mode": false,
+                    "cwd": cwd.to_string_lossy().to_string(),
+                    "profile": profile_name,
+                    "model": model,
+                });
+                if let Some(sid) = state.active_session_id.clone() {
+                    body["session_id"] = serde_json::Value::String(sid);
+                }
+                daemon.spawn_post("/v1/prompt", body);
+                return SubmitOutcome::Handled;
+            }
             let provider: Arc<dyn g_code_core::LlmProvider> =
                 Arc::from(build_provider(profile_name, http_pool, profile, api_key));
             let (tx, rx) = mpsc::unbounded_channel();

@@ -2,6 +2,7 @@
 
 mod cosmos;
 mod daemon;
+mod markdown;
 mod theme;
 
 use std::sync::Arc;
@@ -386,6 +387,7 @@ impl GHubApp {
                 if !cwd.is_empty() {
                     self.cwd = cwd;
                 }
+                self.daemon.refresh_state();
             }
             DaemonEvent::SessionDeletedEvent { session_id } => {
                 self.sessions.retain(|s| s.id != session_id);
@@ -1226,11 +1228,24 @@ impl GHubApp {
 
     fn view_header(&self, th: GTheme) -> Element<'_, Message> {
         let pulse = PULSE_SEQ[(self.t * 4.0) as usize % PULSE_SEQ.len()];
-        let model_label = if self.active_model.is_empty() {
+        let model_raw = if self.active_model.is_empty() {
             "select model"
         } else {
             self.active_model.as_str()
         };
+        let short_model: String = {
+            let base = model_raw.split('/').next_back().unwrap_or(model_raw);
+            if base.chars().count() > 26 {
+                format!("{}…", base.chars().take(25).collect::<String>())
+            } else {
+                base.to_string()
+            }
+        };
+        let cwd_short = std::path::Path::new(&self.cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.cwd);
 
         let brand = row![
             pill("G-HUB", th.accent, th.badge_fg),
@@ -1255,12 +1270,12 @@ impl GHubApp {
                     .padding([2, 5])
                     .style(transparent_btn(th.surface_alt, th.muted))
                     .on_press(Message::ToggleSidebar),
-                button(text(&self.cwd).font(MONO).size(11.0).color(th.text_dim))
+                button(text(cwd_short).font(MONO).size(11.0).color(th.text_dim))
                     .padding([2, 5])
                     .style(transparent_btn(th.surface_alt, th.muted))
                     .on_press(Message::PickFolder),
                 text("·").font(MONO).size(11.0).color(th.muted),
-                button(text(model_label).font(MONO).size(11.0).color(th.text))
+                button(text(short_model).font(MONO).size(11.0).color(th.text))
                     .padding([2, 6])
                     .style(transparent_btn(th.surface_alt, th.muted))
                     .on_press(Message::ToggleModelModal),
@@ -1286,7 +1301,7 @@ impl GHubApp {
                     th.badge_fg,
                 ))
                 .on_press(Message::CyclePermissionMode),
-                button(text(if self.secret_mode { "stealth plum" } else { "cosmic" }).font(MONO).size(10.5).color(th.text_dim))
+                button(text(if self.secret_mode { "plum" } else { "cosmic" }).font(MONO).size(10.5).color(th.text_dim))
                     .padding([2, 7])
                     .style(transparent_btn(th.surface_alt, th.muted))
                     .on_press(Message::ToggleSecret),
@@ -1473,9 +1488,7 @@ impl GHubApp {
                         }
                     }
                     if !turn.body.is_empty() {
-                        inner = inner.push(
-                            text(&turn.body).font(PROSE).size(13.5).line_height(1.48).color(th.text),
-                        );
+                        inner = inner.push(markdown::render_markdown(&turn.body, th));
                     }
                     feed = feed.push(container(inner).padding([2, 4]).width(Length::Fill));
                 }
