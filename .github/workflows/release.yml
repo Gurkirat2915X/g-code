@@ -1,0 +1,93 @@
+name: Release Windows Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUST_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 toolchain (gcc & windres)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-binutils
+
+      - name: Add MinGW-w64 to PATH
+        run: |
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\msys64\mingw64\bin"
+
+      - name: Install Rust GNU toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Cache Cargo (main workspace)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: main-gnu
+
+      - name: Cache Cargo (G-HUB)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: g-space/g-hub -> target
+          key: ghub-gnu
+
+      - name: Cache Cargo (g-code-setup)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: g-space/g-code-setup -> target
+          key: setup-gnu
+
+      - name: Run core server live-sync tests
+        run: cargo test -p g-code-core server::tests
+
+      - name: Build g-code.exe
+        run: cargo build --release -p g-code-cli
+
+      - name: Build g-hub.exe (pure-Rust iced)
+        run: cargo build --release --manifest-path g-space/g-hub/Cargo.toml
+
+      - name: Build g-code-setup.exe (ratatui installer)
+        run: cargo build --release --manifest-path g-space/g-code-setup/Cargo.toml
+
+      - name: Stage artifacts and SHA256SUMS.txt
+        run: |
+          mkdir -Force dist | Out-Null
+          Copy-Item target/release/g-code.exe dist/g-code.exe
+          Copy-Item g-space/g-hub/target/release/g-hub.exe dist/g-hub.exe
+          Copy-Item g-space/g-code-setup/target/release/g-code-setup.exe dist/g-code-setup.exe
+          $hashes = Get-FileHash dist/*.exe -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash)  $(Split-Path $_.Path -Leaf)"
+          }
+          $hashes | Set-Content -Path dist/SHA256SUMS.txt -Encoding UTF8
+          Get-Item dist/* | Select-Object Name, Length
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/g-code.exe
+            dist/g-hub.exe
+            dist/g-code-setup.exe
+            dist/SHA256SUMS.txt

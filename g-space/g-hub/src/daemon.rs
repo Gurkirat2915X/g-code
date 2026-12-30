@@ -140,16 +140,22 @@ pub enum DaemonEvent {
     ModuleActionDone(Result<String, String>),
     FolderPicked(String),
     SessionStarted { id: String, cwd: String },
-    ThinkingDelta(String),
-    TextDelta(String),
-    ToolStarted { id: String, name: String, target: String },
-    ToolFinished { id: String, summary: String, is_error: bool, diff: Option<String> },
-    ApprovalRequested { id: String, tool: String, detail: String },
+    SessionDeletedEvent { session_id: String },
+    UserMessage { session_id: String, prompt: String },
+    ThinkingDelta { session_id: String, text: String },
+    TextDelta { session_id: String, text: String },
+    ToolStarted { session_id: String, id: String, name: String, target: String },
+    ToolFinished { session_id: String, id: String, summary: String, is_error: bool, diff: Option<String> },
+    ApprovalRequested { session_id: String, id: String, tool: String, detail: String },
+    ApprovalResolved { id: String },
+    ModelSwitchedEvent { profile: String, model: String, context_window: u64 },
+    SettingsUpdatedEvent,
+    WorkspaceChangedEvent { cwd: String },
     Usage { input_tokens: u64, output_tokens: u64 },
     StatusNotice(String),
-    Completed,
-    Cancelled,
-    Failed(String),
+    Completed { session_id: String },
+    Cancelled { session_id: String },
+    Failed { session_id: String, error: String },
 }
 
 pub struct DaemonClient {
@@ -272,10 +278,10 @@ impl DaemonClient {
             return Ok((info, ver));
         }
 
-        // Auto-spawn `g-code serve` silently in background
+        // Auto-spawn `g-code serve --auto-exit` silently in background
         let bin = find_gcode_binary();
         let mut cmd = Command::new(&bin);
-        cmd.arg("serve")
+        cmd.args(["serve", "--auto-exit"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -376,32 +382,55 @@ impl DaemonClient {
                     continue;
                 };
                 let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+                let sid = v.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
                 let ev = match kind {
                     "session_started" => Some(DaemonEvent::SessionStarted {
                         id: v.get("id").and_then(Value::as_str).unwrap_or("").into(),
                         cwd: v.get("cwd").and_then(Value::as_str).unwrap_or("").into(),
                     }),
-                    "thinking_delta" => Some(DaemonEvent::ThinkingDelta(
-                        v.get("text").and_then(Value::as_str).unwrap_or("").into(),
-                    )),
-                    "text_delta" => Some(DaemonEvent::TextDelta(
-                        v.get("text").and_then(Value::as_str).unwrap_or("").into(),
-                    )),
+                    "session_deleted" => Some(DaemonEvent::SessionDeletedEvent { session_id: sid }),
+                    "user_message" => Some(DaemonEvent::UserMessage {
+                        session_id: sid,
+                        prompt: v.get("prompt").and_then(Value::as_str).unwrap_or("").into(),
+                    }),
+                    "thinking_delta" => Some(DaemonEvent::ThinkingDelta {
+                        session_id: sid,
+                        text: v.get("text").and_then(Value::as_str).unwrap_or("").into(),
+                    }),
+                    "text_delta" => Some(DaemonEvent::TextDelta {
+                        session_id: sid,
+                        text: v.get("text").and_then(Value::as_str).unwrap_or("").into(),
+                    }),
                     "tool_started" => Some(DaemonEvent::ToolStarted {
+                        session_id: sid,
                         id: v.get("id").and_then(Value::as_str).unwrap_or("").into(),
                         name: v.get("name").and_then(Value::as_str).unwrap_or("").into(),
                         target: v.get("target").and_then(Value::as_str).unwrap_or("").into(),
                     }),
                     "tool_finished" => Some(DaemonEvent::ToolFinished {
+                        session_id: sid,
                         id: v.get("id").and_then(Value::as_str).unwrap_or("").into(),
                         summary: v.get("summary").and_then(Value::as_str).unwrap_or("").into(),
                         is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                         diff: v.get("diff").and_then(Value::as_str).map(ToOwned::to_owned),
                     }),
                     "approval_needed" => Some(DaemonEvent::ApprovalRequested {
+                        session_id: sid,
                         id: v.get("id").and_then(Value::as_str).unwrap_or("").into(),
                         tool: v.get("tool_name").and_then(Value::as_str).unwrap_or("").into(),
                         detail: v.get("summary").and_then(Value::as_str).unwrap_or("").into(),
+                    }),
+                    "approval_resolved" => Some(DaemonEvent::ApprovalResolved {
+                        id: v.get("id").and_then(Value::as_str).unwrap_or("").into(),
+                    }),
+                    "model_switched" => Some(DaemonEvent::ModelSwitchedEvent {
+                        profile: v.get("profile").and_then(Value::as_str).unwrap_or("").into(),
+                        model: v.get("model").and_then(Value::as_str).unwrap_or("").into(),
+                        context_window: v.get("context_window").and_then(Value::as_u64).unwrap_or(0),
+                    }),
+                    "settings_updated" => Some(DaemonEvent::SettingsUpdatedEvent),
+                    "workspace_changed" => Some(DaemonEvent::WorkspaceChangedEvent {
+                        cwd: v.get("cwd").and_then(Value::as_str).unwrap_or("").into(),
                     }),
                     "usage" => Some(DaemonEvent::Usage {
                         input_tokens: v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
@@ -410,11 +439,12 @@ impl DaemonClient {
                     "status_notice" => Some(DaemonEvent::StatusNotice(
                         v.get("text").and_then(Value::as_str).unwrap_or("").into(),
                     )),
-                    "completed" => Some(DaemonEvent::Completed),
-                    "cancelled" => Some(DaemonEvent::Cancelled),
-                    "failed" => Some(DaemonEvent::Failed(
-                        v.get("error").and_then(Value::as_str).unwrap_or("Error").into(),
-                    )),
+                    "completed" => Some(DaemonEvent::Completed { session_id: sid }),
+                    "cancelled" => Some(DaemonEvent::Cancelled { session_id: sid }),
+                    "failed" => Some(DaemonEvent::Failed {
+                        session_id: sid,
+                        error: v.get("error").and_then(Value::as_str).unwrap_or("Error").into(),
+                    }),
                     _ => None,
                 };
                 if let Some(e) = ev {
@@ -437,6 +467,7 @@ impl DaemonClient {
     pub fn send_prompt(
         self: &Arc<Self>,
         prompt: String,
+        session_id: Option<String>,
         mode: String,
         chat_only: bool,
         secret_mode: bool,
@@ -453,6 +484,9 @@ impl DaemonClient {
                 "secret_mode": secret_mode,
                 "cwd": cwd,
             });
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                body["session_id"] = Value::String(sid);
+            }
             if let Some(p) = profile.filter(|s| !s.trim().is_empty()) {
                 body["profile"] = Value::String(p);
             }
@@ -460,16 +494,20 @@ impl DaemonClient {
                 body["model"] = Value::String(m);
             }
             if let Err(e) = me.post_json("/v1/prompt", &body) {
-                me.push(DaemonEvent::Failed(e));
+                me.push(DaemonEvent::Failed { session_id: String::new(), error: e });
             }
         });
     }
 
-    pub fn cancel(self: &Arc<Self>) {
+    pub fn cancel(self: &Arc<Self>, session_id: Option<String>) {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            if let Err(e) = me.post_json("/v1/cancel", &json!({})) {
-                me.push(DaemonEvent::Failed(e));
+            let mut body = json!({});
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                body["session_id"] = Value::String(sid);
+            }
+            if let Err(e) = me.post_json("/v1/cancel", &body) {
+                me.push(DaemonEvent::Failed { session_id: String::new(), error: e });
             }
         });
     }
@@ -479,7 +517,7 @@ impl DaemonClient {
         std::thread::spawn(move || {
             let decision = if allow { "allow" } else { "deny" };
             if let Err(e) = me.post_json("/v1/approve", &json!({ "id": id, "decision": decision })) {
-                me.push(DaemonEvent::Failed(e));
+                me.push(DaemonEvent::Failed { session_id: String::new(), error: e });
             }
         });
     }
@@ -488,7 +526,7 @@ impl DaemonClient {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
             if let Err(e) = me.post_json("/v1/session/new", &json!({})) {
-                me.push(DaemonEvent::Failed(e));
+                me.push(DaemonEvent::Failed { session_id: String::new(), error: e });
             }
             if let Ok(st) = me.get_json("/v1/state") {
                 me.push(DaemonEvent::StateLoaded(st));
@@ -523,7 +561,7 @@ impl DaemonClient {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
             if let Err(e) = me.post_json("/v1/workspace", &json!({ "cwd": path })) {
-                me.push(DaemonEvent::Failed(e));
+                me.push(DaemonEvent::Failed { session_id: String::new(), error: e });
             }
             if let Ok(st) = me.get_json("/v1/state") {
                 me.push(DaemonEvent::StateLoaded(st));
@@ -615,9 +653,6 @@ impl DaemonClient {
     }
 
     pub fn shutdown_if_spawned(&self) {
-        if !self.spawned_by_us.load(Ordering::SeqCst) {
-            return;
-        }
         if let Ok(g) = self.active.lock()
             && let Some(info) = g.as_ref()
         {
@@ -626,7 +661,9 @@ impl DaemonClient {
                 .post(format!("{}/v1/shutdown", info.url))
                 .bearer_auth(&info.token)
                 .timeout(Duration::from_millis(700))
+                .json(&json!({ "if_idle": true }))
                 .send();
         }
+        let _ = self.spawned_by_us.load(Ordering::SeqCst);
     }
 }

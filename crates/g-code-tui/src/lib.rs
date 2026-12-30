@@ -39,6 +39,8 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::{mpsc, watch};
 
+use g_code_core::daemon_client::DaemonClient;
+use g_code_core::server::ServerEvent;
 use g_code_core::installer::{
     install_downloaded_binary, looks_like_dev_cargo_run, relaunch_and_wait,
 };
@@ -253,6 +255,18 @@ pub async fn run_tui(
         let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateEvent>();
         let (mcp_tx, mut mcp_rx) = mpsc::unbounded_channel::<Vec<McpServerSnapshot>>();
         let (gspace_tx, mut gspace_rx) = mpsc::unbounded_channel::<(String, GSpaceInstallStage)>();
+        let (daemon_ev_tx, mut daemon_ev_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let daemon_client: Option<DaemonClient> = if !opts.secret_mode {
+            match DaemonClient::connect_or_spawn(&state.paths).await {
+                Ok(client) => Some(client),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let daemon_sse_task = daemon_client
+            .as_ref()
+            .map(|c| c.spawn_sse_reader(state.paths.clone(), daemon_ev_tx));
         let mut deferred_update: Option<(ReleaseInfo, PathBuf)> = None;
         let mut last_mcp_cwd = state.current_cwd.clone();
         let mut last_mouse_capture = state.mouse_capture_enabled;
@@ -623,6 +637,12 @@ pub async fn run_tui(
                         }
                     }
                 }
+                maybe_daemon = daemon_ev_rx.recv() => {
+                    if let Some(ev) = maybe_daemon {
+                        apply_daemon_sync_event(&mut state, ev, active_agent.is_some());
+                        dirty_render = true;
+                    }
+                }
                 _ = spinner_tick.tick(), if is_loading => {
                     state.tick();
                     if last_draw.elapsed() >= Duration::from_millis(33) {
@@ -650,6 +670,12 @@ pub async fn run_tui(
                 }
             }
         }
+        if let Some(task) = daemon_sse_task {
+            task.abort();
+        }
+        if let Some(client) = daemon_client {
+            client.shutdown_if_idle().await;
+        }
         state.services.stop_all_sync();
         state.mcp.shutdown_all().await;
     }
@@ -661,6 +687,155 @@ pub async fn run_tui(
     }
 
     Ok(())
+}
+
+fn apply_daemon_sync_event(state: &mut AppState, ev: ServerEvent, local_running: bool) {
+    let matches_active = |sid: &str| {
+        !sid.is_empty() && state.active_session_id.as_deref() == Some(sid)
+    };
+    match ev {
+        ServerEvent::UserMessage { session_id, prompt, .. } => {
+            if !local_running && matches_active(&session_id) {
+                state.entries.push(crate::app::ChatEntry {
+                    role: crate::app::ChatRole::User,
+                    thinking: String::new(),
+                    content: prompt,
+                    tool_calls: Vec::new(),
+                });
+                state.is_streaming = true;
+                state.status_notice = "Synced from G-HUB".into();
+            }
+        }
+        ServerEvent::ThinkingDelta { session_id, text } => {
+            if !local_running && matches_active(&session_id) {
+                let needs_new = state
+                    .entries
+                    .last()
+                    .is_none_or(|e| e.role != crate::app::ChatRole::Assistant);
+                if needs_new {
+                    state.entries.push(crate::app::ChatEntry {
+                        role: crate::app::ChatRole::Assistant,
+                        thinking: String::new(),
+                        content: String::new(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+                if let Some(last) = state.entries.last_mut() {
+                    last.thinking.push_str(&text);
+                }
+            }
+        }
+        ServerEvent::TextDelta { session_id, text } => {
+            if !local_running && matches_active(&session_id) {
+                let needs_new = state
+                    .entries
+                    .last()
+                    .is_none_or(|e| e.role != crate::app::ChatRole::Assistant);
+                if needs_new {
+                    state.entries.push(crate::app::ChatEntry {
+                        role: crate::app::ChatRole::Assistant,
+                        thinking: String::new(),
+                        content: String::new(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+                if let Some(last) = state.entries.last_mut() {
+                    last.content.push_str(&text);
+                }
+            }
+        }
+        ServerEvent::ToolStarted { session_id, id, name, target } => {
+            if !local_running && matches_active(&session_id) {
+                let needs_new = state
+                    .entries
+                    .last()
+                    .is_none_or(|e| e.role != crate::app::ChatRole::Assistant);
+                if needs_new {
+                    state.entries.push(crate::app::ChatEntry {
+                        role: crate::app::ChatRole::Assistant,
+                        thinking: String::new(),
+                        content: String::new(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+                if let Some(last) = state.entries.last_mut() {
+                    last.tool_calls.push(crate::app::ToolCallCard {
+                        id,
+                        name,
+                        target,
+                        status: crate::app::ToolCardStatus::Running,
+                        summary: String::new(),
+                        output: String::new(),
+                        diff: None,
+                        expanded: false,
+                    });
+                }
+            }
+        }
+        ServerEvent::ToolFinished { session_id, id, summary, is_error, diff, .. } => {
+            if !local_running
+                && matches_active(&session_id)
+                && let Some(last) = state.entries.last_mut()
+                && let Some(card) = last.tool_calls.iter_mut().find(|c| c.id == id)
+            {
+                card.status = if is_error {
+                    crate::app::ToolCardStatus::Error
+                } else {
+                    crate::app::ToolCardStatus::Done
+                };
+                card.summary = summary;
+                card.diff = diff;
+            }
+        }
+        ServerEvent::Completed { session_id, .. } => {
+            if !local_running && matches_active(&session_id) {
+                state.is_streaming = false;
+                state.status_notice = "Ready".into();
+            }
+        }
+        ServerEvent::Cancelled { session_id, .. } => {
+            if !local_running && matches_active(&session_id) {
+                state.is_streaming = false;
+                state.status_notice = "Cancelled".into();
+            }
+        }
+        ServerEvent::Failed { session_id, error } => {
+            if !local_running && matches_active(&session_id) {
+                state.is_streaming = false;
+                state.status_notice = format!("Error: {error}");
+            }
+        }
+        ServerEvent::SessionDeleted { session_id } => {
+            if state.active_session_id.as_deref() == Some(session_id.as_str()) {
+                state.clear_chat();
+                state.status_notice = "Session deleted in another window".into();
+            }
+        }
+        ServerEvent::ModelSwitched { profile, model, .. } => {
+            if let Ok(cfg) = AppConfig::load_from_paths(&state.paths) {
+                state.config = cfg;
+            }
+            if !local_running {
+                state.active_profile = profile;
+                state.active_model = model;
+                state.status_notice = "Model synced".into();
+            }
+        }
+        ServerEvent::SettingsUpdated => {
+            if let Ok(cfg) = AppConfig::load_from_paths(&state.paths) {
+                state.config = cfg;
+            }
+            if let Ok(auth) = AuthStore::load(&state.paths.auth_file()) {
+                state.auth = auth;
+            }
+            state.refresh_after_config_change();
+            state.status_notice = "Settings synced".into();
+        }
+        ServerEvent::StatusNotice { text } => {
+            state.status_notice = text;
+        }
+        _ => {}
+    }
 }
 
 async fn run_splash_intro(

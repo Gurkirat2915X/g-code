@@ -4,6 +4,7 @@ pub mod agent;
 pub mod anthropic;
 pub mod compact;
 pub mod config;
+pub mod daemon_client;
 pub mod diagnostics;
 pub mod gspace;
 pub mod hashline;

@@ -4,13 +4,14 @@
 //! writes discovery metadata + bearer token to `<data_dir>/server.json`, and fans out live
 //! agent events to every connected client (`g-code` TUI, `g-hub`, scripts) via SSE.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -97,25 +98,43 @@ fn generate_token() -> String {
 }
 
 /// Live events broadcast over `GET /v1/events` (SSE).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
     SessionStarted {
         id: String,
         cwd: String,
     },
+    SessionDeleted {
+        session_id: String,
+    },
+    UserMessage {
+        #[serde(default)]
+        session_id: String,
+        prompt: String,
+        #[serde(default)]
+        chat_only: bool,
+    },
     ThinkingDelta {
+        #[serde(default)]
+        session_id: String,
         text: String,
     },
     TextDelta {
+        #[serde(default)]
+        session_id: String,
         text: String,
     },
     ToolStarted {
+        #[serde(default)]
+        session_id: String,
         id: String,
         name: String,
         target: String,
     },
     ToolFinished {
+        #[serde(default)]
+        session_id: String,
         id: String,
         name: String,
         summary: String,
@@ -137,11 +156,21 @@ pub enum ServerEvent {
         output_preview: String,
     },
     ApprovalNeeded {
+        #[serde(default)]
+        session_id: String,
         id: String,
         tool_name: String,
         summary: String,
     },
+    ApprovalResolved {
+        #[serde(default)]
+        session_id: String,
+        id: String,
+        allowed: bool,
+    },
     Usage {
+        #[serde(default)]
+        session_id: String,
         input_tokens: u64,
         output_tokens: u64,
         cached_tokens: u64,
@@ -151,13 +180,28 @@ pub enum ServerEvent {
         module: String,
         stage: String,
     },
+    ModelSwitched {
+        profile: String,
+        model: String,
+        context_window: u64,
+    },
+    SettingsUpdated,
+    WorkspaceChanged {
+        cwd: String,
+    },
     Completed {
+        #[serde(default)]
+        session_id: String,
         steps: usize,
     },
     Cancelled {
+        #[serde(default)]
+        session_id: String,
         steps: usize,
     },
     Failed {
+        #[serde(default)]
+        session_id: String,
         error: String,
     },
     StatusNotice {
@@ -242,6 +286,8 @@ struct ServerStateSnapshot {
     context_window: u64,
     cwd: String,
     active_session_id: Option<String>,
+    running_sessions: Vec<String>,
+    active_clients: usize,
     profiles: Vec<ServerProfileOption>,
     modules: Vec<ServerModuleInfo>,
     sessions: Vec<ServerSessionInfo>,
@@ -286,6 +332,8 @@ struct PromptImage {
 struct PromptRequest {
     prompt: String,
     #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
     cwd: String,
     #[serde(default)]
     mode: String,
@@ -299,6 +347,18 @@ struct PromptRequest {
     model: Option<String>,
     #[serde(default)]
     images: Vec<PromptImage>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CancelRequest {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShutdownRequest {
+    #[serde(default)]
+    if_idle: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,6 +436,22 @@ struct ModuleRequest {
     module_name: String,
 }
 
+struct SessionRuntime {
+    history: Vec<Message>,
+    cancel_tx: Option<watch::Sender<bool>>,
+    running: bool,
+}
+
+impl Default for SessionRuntime {
+    fn default() -> Self {
+        Self {
+            history: Vec::new(),
+            cancel_tx: None,
+            running: false,
+        }
+    }
+}
+
 /// Shared runtime owned by the `g-code serve` daemon process.
 pub struct DaemonState {
     pub paths: AppPaths,
@@ -388,8 +464,12 @@ pub struct DaemonState {
     sessions: SessionStore,
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     shutdown_tx: watch::Sender<bool>,
-    pending_approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
+    pending_approvals: Mutex<HashMap<String, (String, oneshot::Sender<ApprovalDecision>)>>,
     history: Mutex<Vec<Message>>,
+    running_sessions: Mutex<HashSet<String>>,
+    runtimes: Mutex<HashMap<String, SessionRuntime>>,
+    active_sse_clients: Arc<AtomicUsize>,
+    ever_had_client: Arc<AtomicBool>,
     active_session_id: Mutex<Option<String>>,
     active_cwd: Mutex<String>,
     events_tx: broadcast::Sender<ServerEvent>,
@@ -413,6 +493,10 @@ impl DaemonState {
             shutdown_tx,
             pending_approvals: Mutex::new(HashMap::new()),
             history: Mutex::new(Vec::new()),
+            running_sessions: Mutex::new(HashSet::new()),
+            runtimes: Mutex::new(HashMap::new()),
+            active_sse_clients: Arc::new(AtomicUsize::new(0)),
+            ever_had_client: Arc::new(AtomicBool::new(false)),
             active_session_id: Mutex::new(None),
             active_cwd: Mutex::new(cwd),
             events_tx,
@@ -493,12 +577,21 @@ impl DaemonState {
             })
             .collect();
 
+        let running_sessions: Vec<String> = self
+            .running_sessions
+            .lock()
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        let active_clients = self.active_sse_clients.load(Ordering::SeqCst);
+
         ServerStateSnapshot {
             profile,
             model,
             context_window,
             cwd,
             active_session_id,
+            running_sessions,
+            active_clients,
             profiles,
             modules,
             sessions,
@@ -548,6 +641,12 @@ impl DaemonState {
             .collect();
 
         let wire_history = loaded.to_messages();
+        if let Ok(mut rt) = self.runtimes.lock() {
+            let entry = rt.entry(loaded.meta.id.clone()).or_default();
+            if !entry.running {
+                entry.history = wire_history.clone();
+            }
+        }
         if let Ok(mut h) = self.history.lock() {
             *h = wire_history;
         }
@@ -596,7 +695,7 @@ impl DaemonState {
         }
     }
 
-    fn spawn_prompt(self: &Arc<Self>, req: PromptRequest) -> Result<(), String> {
+    fn spawn_prompt(self: &Arc<Self>, req: PromptRequest) -> Result<(), (u16, String)> {
         let config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
         let auth = AuthStore::load(&self.paths.auth_file()).unwrap_or_default();
         let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
@@ -608,16 +707,16 @@ impl DaemonState {
             .map(ToOwned::to_owned)
             .or_else(|| config.effective_default_profile(&dotenv, &auth))
             .ok_or_else(|| {
-                "No provider configured. Run `g-code setup` or select a model.".to_string()
+                (400u16, "No provider configured. Run `g-code setup` or select a model.".to_string())
             })?;
         let profile = config
             .profiles
             .get(&profile_name)
-            .ok_or_else(|| format!("Profile `{profile_name}` not found in config."))?;
+            .ok_or_else(|| (400u16, format!("Profile `{profile_name}` not found in config.")))?;
         let (api_key, _) = profile
             .resolve_api_key_with_sources(&profile_name, &dotenv, &auth)
             .map_err(|_| {
-                format!("No API key configured for profile `{profile_name}`. Run `g-code setup`.")
+                (400u16, format!("No API key configured for profile `{profile_name}`. Run `g-code setup`."))
             })?;
         let model = req
             .model
@@ -672,16 +771,24 @@ impl DaemonState {
 
         let secret_mode = req.secret_mode;
         let session_id = if secret_mode {
-            String::new()
+            "__secret__".to_string()
         } else {
-            let existing = self.active_session_id.lock().ok().and_then(|g| g.clone());
+            let requested = req
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let existing = requested.or_else(|| {
+                self.active_session_id.lock().ok().and_then(|g| g.clone())
+            });
             match existing {
                 Some(id) => id,
                 None => {
                     let meta = self
                         .sessions
                         .create_session(&req.prompt, &cwd_str, &profile_name, &model)
-                        .map_err(|e| format!("Failed creating session: {e}"))?;
+                        .map_err(|e| (500u16, format!("Failed creating session: {e}")))?;
                     if let Ok(mut sid) = self.active_session_id.lock() {
                         *sid = Some(meta.id.clone());
                     }
@@ -693,6 +800,22 @@ impl DaemonState {
                 }
             }
         };
+
+        // Per-session concurrency lock: return 409 Conflict if this session is already streaming.
+        {
+            let mut running = self
+                .running_sessions
+                .lock()
+                .map_err(|_| (500u16, "Runtime lock poisoned".to_string()))?;
+            if running.contains(&session_id) {
+                return Err((
+                    409u16,
+                    "This session is currently streaming in another window — stop it first."
+                        .to_string(),
+                ));
+            }
+            running.insert(session_id.clone());
+        }
 
         let user_msg = if req.images.is_empty() {
             Message::user(req.prompt.clone())
@@ -712,25 +835,41 @@ impl DaemonState {
                 content: blocks,
             }
         };
-        if !secret_mode && !session_id.is_empty() {
+        if !secret_mode && !session_id.is_empty() && session_id != "__secret__" {
             let _ = self.sessions.append_message(&session_id, &user_msg);
         }
-        let pre_turn_len = {
-            let mut h = self
-                .history
+        let (pre_turn_len, history_snapshot) = {
+            let mut rt_map = self
+                .runtimes
                 .lock()
-                .map_err(|_| "History lock poisoned".to_string())?;
-            let before = h.len();
-            h.push(user_msg.clone());
-            before
+                .map_err(|_| (500u16, "Runtime lock poisoned".to_string()))?;
+            let rt = rt_map.entry(session_id.clone()).or_default();
+            if rt.history.is_empty()
+                && !secret_mode
+                && session_id != "__secret__"
+                && let Ok(loaded) = self.sessions.load_session(&session_id)
+            {
+                let mut h = loaded.to_messages();
+                // Avoid duplicating the user message we just appended
+                if h.last().is_some_and(|m| m.role == Role::User) {
+                    h.pop();
+                }
+                rt.history = h;
+            }
+            rt.running = true;
+            let before = rt.history.len();
+            rt.history.push(user_msg.clone());
+            let snap = rt.history.clone();
+            (before, snap)
         };
-        let history_snapshot = {
-            let h = self
-                .history
-                .lock()
-                .map_err(|_| "History lock poisoned".to_string())?;
-            h.clone()
-        };
+        if let Ok(mut h) = self.history.lock() {
+            *h = history_snapshot.clone();
+        }
+        self.emit(ServerEvent::UserMessage {
+            session_id: if secret_mode { String::new() } else { session_id.clone() },
+            prompt: req.prompt.clone(),
+            chat_only: req.chat_only,
+        });
 
         // Capture shadow-git checkpoint in coding mode so g-hub sessions support rollback.
         if !secret_mode && !req.chat_only && !cwd_str.is_empty() && !session_id.is_empty() {
@@ -744,13 +883,10 @@ impl DaemonState {
         }
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        if let Ok(mut map) = self.pending_approvals.lock() {
-            map.clear();
+        if let Ok(mut rt_map) = self.runtimes.lock() {
+            rt_map.entry(session_id.clone()).or_default().cancel_tx = Some(cancel_tx.clone());
         }
         if let Ok(mut slot) = self.cancel_tx.lock() {
-            if let Some(prev) = slot.take() {
-                let _ = prev.send(true);
-            }
             *slot = Some(cancel_tx);
         }
 
@@ -808,15 +944,25 @@ impl DaemonState {
         });
 
         let state_ev = Arc::clone(self);
+        let ev_sid = if secret_mode { String::new() } else { session_id.clone() };
         tokio::spawn(async move {
             let mut approval_seq = 0u64;
             while let Some(ev) = ev_rx.recv().await {
                 let mapped = match ev {
-                    AgentUiEvent::ThinkingDelta(text) => Some(ServerEvent::ThinkingDelta { text }),
-                    AgentUiEvent::TextDelta(text) => Some(ServerEvent::TextDelta { text }),
+                    AgentUiEvent::ThinkingDelta(text) => Some(ServerEvent::ThinkingDelta {
+                        session_id: ev_sid.clone(),
+                        text,
+                    }),
+                    AgentUiEvent::TextDelta(text) => Some(ServerEvent::TextDelta {
+                        session_id: ev_sid.clone(),
+                        text,
+                    }),
                     AgentUiEvent::MessageProduced(msg) => {
-                        if !secret_mode && !session_id.is_empty() {
+                        if !secret_mode && !session_id.is_empty() && session_id != "__secret__" {
                             let _ = state_ev.sessions.append_message(&session_id, &msg);
+                        }
+                        if let Ok(mut rt_map) = state_ev.runtimes.lock() {
+                            rt_map.entry(session_id.clone()).or_default().history.push(msg.clone());
                         }
                         if let Ok(mut h) = state_ev.history.lock() {
                             h.push(msg);
@@ -824,13 +970,19 @@ impl DaemonState {
                         None
                     }
                     AgentUiEvent::Usage(u) => Some(ServerEvent::Usage {
+                        session_id: ev_sid.clone(),
                         input_tokens: u.input_tokens,
                         output_tokens: u.output_tokens,
                         cached_tokens: u.cached_tokens,
                         reasoning_tokens: u.reasoning_tokens,
                     }),
                     AgentUiEvent::ToolStarted { id, name, target } => {
-                        Some(ServerEvent::ToolStarted { id, name, target })
+                        Some(ServerEvent::ToolStarted {
+                            session_id: ev_sid.clone(),
+                            id,
+                            name,
+                            target,
+                        })
                     }
                     AgentUiEvent::ToolFinished {
                         id,
@@ -840,6 +992,7 @@ impl DaemonState {
                         diff,
                         ..
                     } => Some(ServerEvent::ToolFinished {
+                        session_id: ev_sid.clone(),
                         id,
                         name,
                         summary,
@@ -864,7 +1017,7 @@ impl DaemonState {
                         let id = format!("apr-{approval_seq}");
                         let (tx, rx) = oneshot::channel::<ApprovalDecision>();
                         if let Ok(mut map) = state_ev.pending_approvals.lock() {
-                            map.insert(id.clone(), tx);
+                            map.insert(id.clone(), (session_id.clone(), tx));
                         }
                         let tool_name = req.preview.tool_name.clone();
                         let summary = req.preview.summary.clone();
@@ -877,16 +1030,24 @@ impl DaemonState {
                             let _ = reply_tx.send(decision);
                         });
                         Some(ServerEvent::ApprovalNeeded {
+                            session_id: ev_sid.clone(),
                             id,
                             tool_name,
                             summary,
                         })
                     }
-                    AgentUiEvent::Completed { steps, .. } => {
-                        Some(ServerEvent::Completed { steps })
-                    }
-                    AgentUiEvent::Cancelled { steps } => Some(ServerEvent::Cancelled { steps }),
-                    AgentUiEvent::Failed(error) => Some(ServerEvent::Failed { error }),
+                    AgentUiEvent::Completed { steps, .. } => Some(ServerEvent::Completed {
+                        session_id: ev_sid.clone(),
+                        steps,
+                    }),
+                    AgentUiEvent::Cancelled { steps } => Some(ServerEvent::Cancelled {
+                        session_id: ev_sid.clone(),
+                        steps,
+                    }),
+                    AgentUiEvent::Failed(error) => Some(ServerEvent::Failed {
+                        session_id: ev_sid.clone(),
+                        error,
+                    }),
                     AgentUiEvent::StatusNotice(text) => Some(ServerEvent::StatusNotice { text }),
                     _ => None,
                 };
@@ -895,7 +1056,16 @@ impl DaemonState {
                 }
             }
             if let Ok(mut map) = state_ev.pending_approvals.lock() {
-                map.clear();
+                map.retain(|_, (sid, _)| sid != &session_id);
+            }
+            if let Ok(mut running) = state_ev.running_sessions.lock() {
+                running.remove(&session_id);
+            }
+            if let Ok(mut rt_map) = state_ev.runtimes.lock()
+                && let Some(rt) = rt_map.get_mut(&session_id)
+            {
+                rt.running = false;
+                rt.cancel_tx = None;
             }
             let _ = state_run;
         });
@@ -988,8 +1158,15 @@ impl DaemonState {
     }
 }
 
-/// Starts the `g-code` localhost HTTP + SSE daemon on `127.0.0.1:<port>`.
+/// Starts the `g-code` localhost HTTP + SSE daemon on `127.0.0.1:<port>` (stays alive until stopped).
 pub async fn run_server(port: u16) -> Result<(), String> {
+    run_server_with_options(port, false).await
+}
+
+/// Starts the `g-code` localhost HTTP + SSE daemon with optional `--auto-exit`.
+/// When `auto_exit` is true, the daemon exits cleanly ~5 seconds after the last SSE client
+/// disconnects and no session is actively running.
+pub async fn run_server_with_options(port: u16, auto_exit: bool) -> Result<(), String> {
     let paths = AppPaths::detect();
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
@@ -1013,6 +1190,34 @@ pub async fn run_server(port: u16) -> Result<(), String> {
 
     let state = Arc::new(DaemonState::new(paths.clone(), token));
     let mut shutdown_rx = state.shutdown_tx.subscribe();
+
+    if auto_exit {
+        let wd = Arc::clone(&state);
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let mut idle_since: Option<std::time::Instant> = None;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let clients = wd.active_sse_clients.load(Ordering::SeqCst);
+                let running = wd.running_sessions.lock().map(|s| !s.is_empty()).unwrap_or(false);
+                let ever = wd.ever_had_client.load(Ordering::SeqCst);
+                let idle_limit = if ever {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(20)
+                };
+                if clients == 0 && !running {
+                    let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= idle_limit && (ever || started.elapsed() >= idle_limit) {
+                        let _ = wd.shutdown_tx.send(true);
+                        break;
+                    }
+                } else {
+                    idle_since = None;
+                }
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -1158,6 +1363,16 @@ async fn write_empty(stream: &mut TcpStream, status: &str) -> std::io::Result<()
     stream.flush().await
 }
 
+struct SseClientGuard {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Result<()> {
     let req = match read_http_request(&mut stream).await {
         ReadHttpResult::Ok(r) => r,
@@ -1204,10 +1419,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
             let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
             stream.write_all(header.as_bytes()).await?;
             stream.flush().await?;
+            state.active_sse_clients.fetch_add(1, Ordering::SeqCst);
+            state.ever_had_client.store(true, Ordering::SeqCst);
+            let _guard = SseClientGuard {
+                count: Arc::clone(&state.active_sse_clients),
+            };
             let mut rx = state.events_tx.subscribe();
             loop {
-                match rx.recv().await {
-                    Ok(ev) => {
+                match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                    Ok(Ok(ev)) => {
                         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                         let frame = format!("data: {data}\n\n");
                         if stream.write_all(frame.as_bytes()).await.is_err() {
@@ -1217,8 +1437,17 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => {
+                        // SSE keepalive comment detects dropped/killed clients promptly.
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            break;
+                        }
+                        if stream.flush().await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1226,34 +1455,79 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
         ("POST", "/v1/prompt") => match serde_json::from_slice::<PromptRequest>(&req.body) {
             Ok(body) => match state.spawn_prompt(body) {
                 Ok(()) => write_json(&mut stream, "202 Accepted", &serde_json::json!({ "ok": true })).await,
-                Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })).await,
+                Err((409, e)) => write_json(&mut stream, "409 Conflict", &serde_json::json!({ "error": e })).await,
+                Err((500, e)) => write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "error": e })).await,
+                Err((_, e)) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })).await,
             },
             Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
         },
         ("POST", "/v1/cancel") => {
-            if let Ok(mut map) = state.pending_approvals.lock() {
-                map.clear();
-            }
-            if let Ok(guard) = state.cancel_tx.lock()
-                && let Some(tx) = guard.as_ref()
-            {
-                let _ = tx.send(true);
+            let target_sid = serde_json::from_slice::<CancelRequest>(&req.body)
+                .ok()
+                .and_then(|r| r.session_id)
+                .filter(|s| !s.trim().is_empty());
+            if let Some(sid) = target_sid {
+                if let Ok(mut map) = state.pending_approvals.lock() {
+                    map.retain(|_, (s, _)| s != &sid);
+                }
+                if let Ok(rt_map) = state.runtimes.lock()
+                    && let Some(rt) = rt_map.get(&sid)
+                    && let Some(tx) = rt.cancel_tx.as_ref()
+                {
+                    let _ = tx.send(true);
+                }
+            } else {
+                if let Ok(mut map) = state.pending_approvals.lock() {
+                    map.clear();
+                }
+                if let Ok(rt_map) = state.runtimes.lock() {
+                    for rt in rt_map.values() {
+                        if let Some(tx) = rt.cancel_tx.as_ref() {
+                            let _ = tx.send(true);
+                        }
+                    }
+                }
+                if let Ok(guard) = state.cancel_tx.lock()
+                    && let Some(tx) = guard.as_ref()
+                {
+                    let _ = tx.send(true);
+                }
             }
             write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await
         }
         ("POST", "/v1/shutdown") => {
+            let if_idle = serde_json::from_slice::<ShutdownRequest>(&req.body)
+                .map(|r| r.if_idle)
+                .unwrap_or(false);
+            if if_idle {
+                let clients = state.active_sse_clients.load(Ordering::SeqCst);
+                let running = state
+                    .running_sessions
+                    .lock()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if clients > 0 || running {
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({ "ok": true, "shutting_down": false, "active_clients": clients }),
+                    )
+                    .await;
+                }
+            }
             let _ = state.shutdown_tx.send(true);
-            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await
+            write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true, "shutting_down": true })).await
         }
         ("POST", "/v1/approve") => match serde_json::from_slice::<ApproveRequest>(&req.body) {
             Ok(body) => {
-                let sender = state
+                let entry = state
                     .pending_approvals
                     .lock()
                     .ok()
                     .and_then(|mut map| map.remove(&body.id));
-                if let Some(tx) = sender {
-                    let decision = if body.decision.eq_ignore_ascii_case("allow") {
+                if let Some((sid, tx)) = entry {
+                    let allowed = body.decision.eq_ignore_ascii_case("allow");
+                    let decision = if allowed {
                         ApprovalDecision::AllowOnce
                     } else {
                         ApprovalDecision::Deny(
@@ -1261,6 +1535,11 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                         )
                     };
                     let _ = tx.send(decision);
+                    state.emit(ServerEvent::ApprovalResolved {
+                        session_id: if sid == "__secret__" { String::new() } else { sid },
+                        id: body.id,
+                        allowed,
+                    });
                     write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await
                 } else {
                     write_json(
@@ -1293,6 +1572,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
             Ok(body) => {
                 match state.sessions.delete_session(&body.session_id) {
                     Ok(()) => {
+                        if let Ok(mut rt) = state.runtimes.lock() {
+                            rt.remove(&body.session_id);
+                        }
                         if let Ok(mut sid) = state.active_session_id.lock()
                             && sid.as_deref() == Some(&body.session_id)
                         {
@@ -1301,6 +1583,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                                 h.clear();
                             }
                         }
+                        state.emit(ServerEvent::SessionDeleted {
+                            session_id: body.session_id,
+                        });
                         write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await
                     }
                     Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
@@ -1323,6 +1608,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                     if let Ok(mut c) = state.active_cwd.lock() {
                         *c = canonical.clone();
                     }
+                    state.emit(ServerEvent::WorkspaceChanged {
+                        cwd: canonical.clone(),
+                    });
                     write_json(&mut stream, "200 OK", &serde_json::json!({ "cwd": canonical })).await
                 }
             }
@@ -1651,6 +1939,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                     )
                     .await;
                 }
+                state.emit(ServerEvent::SettingsUpdated);
                 write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await
             }
             Err(e) => write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() })).await,
@@ -1705,16 +1994,24 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                 }
                 let model = prof.default_model.clone();
                 match config.save_to_path(&state.paths.config_file()) {
-                    Ok(()) => write_json(
-                        &mut stream,
-                        "200 OK",
-                        &serde_json::json!({
-                            "profile": body.profile,
-                            "model": model,
-                            "context_window": infer_context_window(&model),
-                        }),
-                    )
-                    .await,
+                    Ok(()) => {
+                        let cw = infer_context_window(&model);
+                        state.emit(ServerEvent::ModelSwitched {
+                            profile: body.profile.clone(),
+                            model: model.clone(),
+                            context_window: cw,
+                        });
+                        write_json(
+                            &mut stream,
+                            "200 OK",
+                            &serde_json::json!({
+                                "profile": body.profile,
+                                "model": model,
+                                "context_window": cw,
+                            }),
+                        )
+                        .await
+                    }
                     Err(e) => write_json(
                         &mut stream,
                         "500 Internal Server Error",
@@ -1796,6 +2093,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(authed.status(), 200);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn live_sync_broadcast_and_if_idle_shutdown() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("g-code-sync-test-{}", std::process::id()));
+        let paths = AppPaths {
+            config_dir: tmp_dir.join("cfg"),
+            data_dir: tmp_dir.join("data"),
+            install_dir: tmp_dir.join("bin"),
+        };
+        let state = Arc::new(DaemonState::new(paths, "sync-tok".into()));
+        let mut rx_a = state.events_tx.subscribe();
+        let mut rx_b = state.events_tx.subscribe();
+
+        state.emit(ServerEvent::TextDelta {
+            session_id: "sess-1".into(),
+            text: "hi".into(),
+        });
+        let ev_a = rx_a.recv().await.unwrap();
+        let ev_b = rx_b.recv().await.unwrap();
+        let j_a = serde_json::to_value(&ev_a).unwrap();
+        let j_b = serde_json::to_value(&ev_b).unwrap();
+        assert_eq!(j_a, j_b);
+        assert_eq!(j_a["session_id"], "sess-1");
+
+        // Mark an active SSE client and verify shutdown {if_idle: true} refuses to exit.
+        state.active_sse_clients.store(1, Ordering::SeqCst);
+        let st_srv = Arc::clone(&state);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let st = Arc::clone(&st_srv);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, st).await;
+                    });
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let resp: serde_json::Value = client
+            .post(format!("http://{addr}/v1/shutdown"))
+            .bearer_auth("sync-tok")
+            .json(&serde_json::json!({ "if_idle": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["shutting_down"], false);
+
+        state.active_sse_clients.store(0, Ordering::SeqCst);
+        let resp2: serde_json::Value = client
+            .post(format!("http://{addr}/v1/shutdown"))
+            .bearer_auth("sync-tok")
+            .json(&serde_json::json!({ "if_idle": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp2["shutting_down"], true);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

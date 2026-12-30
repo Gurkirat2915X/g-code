@@ -387,49 +387,105 @@ impl GHubApp {
                     self.cwd = cwd;
                 }
             }
-            DaemonEvent::ThinkingDelta(d) => {
-                self.ensure_assistant_turn().thinking.push_str(&d);
-            }
-            DaemonEvent::TextDelta(d) => {
-                self.ensure_assistant_turn().body.push_str(&d);
-            }
-            DaemonEvent::ToolStarted { id, name, target } => {
-                self.ensure_assistant_turn().tools.push(ToolRow {
-                    id,
-                    name,
-                    target,
-                    done: false,
-                    is_error: false,
-                    summary: String::new(),
-                    diff: None,
-                });
-            }
-            DaemonEvent::ToolFinished { id, summary, is_error, diff } => {
-                let turn = self.ensure_assistant_turn();
-                if let Some(tc) = turn.tools.iter_mut().find(|t| t.id == id) {
-                    tc.done = true;
-                    tc.is_error = is_error;
-                    tc.summary = summary;
-                    tc.diff = diff;
+            DaemonEvent::SessionDeletedEvent { session_id } => {
+                self.sessions.retain(|s| s.id != session_id);
+                if self.active_session_id == session_id {
+                    self.active_session_id.clear();
+                    self.turns.clear();
+                    self.streaming = false;
                 }
             }
-            DaemonEvent::ApprovalRequested { id, tool, detail } => {
-                self.pending_approval = Some(PendingApproval { id, tool, detail });
+            DaemonEvent::UserMessage { session_id, prompt } => {
+                if (session_id.is_empty() || session_id == self.active_session_id)
+                    && self.turns.last().is_none_or(|t| !(t.role == "user" && t.body == prompt))
+                {
+                    self.turns.push(ChatTurn {
+                        role: "user",
+                        thinking: String::new(),
+                        body: prompt,
+                        tools: Vec::new(),
+                        expanded_thinking: false,
+                    });
+                    self.streaming = true;
+                }
             }
-            DaemonEvent::Completed => {
-                self.streaming = false;
-                self.pending_approval = None;
+            DaemonEvent::ThinkingDelta { session_id, text } => {
+                if session_id.is_empty() || session_id == self.active_session_id {
+                    self.ensure_assistant_turn().thinking.push_str(&text);
+                }
+            }
+            DaemonEvent::TextDelta { session_id, text } => {
+                if session_id.is_empty() || session_id == self.active_session_id {
+                    self.ensure_assistant_turn().body.push_str(&text);
+                }
+            }
+            DaemonEvent::ToolStarted { session_id, id, name, target } => {
+                if session_id.is_empty() || session_id == self.active_session_id {
+                    self.ensure_assistant_turn().tools.push(ToolRow {
+                        id,
+                        name,
+                        target,
+                        done: false,
+                        is_error: false,
+                        summary: String::new(),
+                        diff: None,
+                    });
+                }
+            }
+            DaemonEvent::ToolFinished { session_id, id, summary, is_error, diff } => {
+                if session_id.is_empty() || session_id == self.active_session_id {
+                    let turn = self.ensure_assistant_turn();
+                    if let Some(tc) = turn.tools.iter_mut().find(|t| t.id == id) {
+                        tc.done = true;
+                        tc.is_error = is_error;
+                        tc.summary = summary;
+                        tc.diff = diff;
+                    }
+                }
+            }
+            DaemonEvent::ApprovalRequested { session_id, id, tool, detail } => {
+                if session_id.is_empty() || session_id == self.active_session_id {
+                    self.pending_approval = Some(PendingApproval { id, tool, detail });
+                }
+            }
+            DaemonEvent::ApprovalResolved { id } => {
+                if self.pending_approval.as_ref().is_some_and(|a| a.id == id) {
+                    self.pending_approval = None;
+                }
+            }
+            DaemonEvent::ModelSwitchedEvent { profile, model, context_window } => {
+                self.active_profile = profile;
+                self.active_model = model;
+                self.context_window = context_window;
+            }
+            DaemonEvent::SettingsUpdatedEvent => {
                 self.daemon.refresh_state();
             }
-            DaemonEvent::Cancelled => {
-                self.streaming = false;
-                self.pending_approval = None;
-                self.toast("Cancelled");
+            DaemonEvent::WorkspaceChangedEvent { cwd } => {
+                if !cwd.is_empty() {
+                    self.cwd = cwd;
+                }
             }
-            DaemonEvent::Failed(err) => {
-                self.streaming = false;
-                self.pending_approval = None;
-                self.toast(format!("Error: {err}"));
+            DaemonEvent::Completed { session_id } => {
+                if session_id.is_empty() || session_id == self.active_session_id {
+                    self.streaming = false;
+                    self.pending_approval = None;
+                }
+                self.daemon.refresh_state();
+            }
+            DaemonEvent::Cancelled { session_id } => {
+                if session_id.is_empty() || session_id == self.active_session_id {
+                    self.streaming = false;
+                    self.pending_approval = None;
+                    self.toast("Cancelled");
+                }
+            }
+            DaemonEvent::Failed { session_id, error } => {
+                if session_id.is_empty() || session_id == self.active_session_id {
+                    self.streaming = false;
+                    self.pending_approval = None;
+                }
+                self.toast(format!("Error: {error}"));
             }
         }
     }
@@ -585,6 +641,7 @@ impl GHubApp {
                 let cwd = if chat_only { String::new() } else { self.cwd.clone() };
                 self.daemon.send_prompt(
                     text_val,
+                    (!self.active_session_id.is_empty()).then(|| self.active_session_id.clone()),
                     self.permission_mode.into(),
                     chat_only,
                     self.secret_mode,
@@ -593,7 +650,9 @@ impl GHubApp {
                     Some(self.active_model.clone()),
                 );
             }
-            Message::CancelStream => self.daemon.cancel(),
+            Message::CancelStream => self
+                .daemon
+                .cancel((!self.active_session_id.is_empty()).then(|| self.active_session_id.clone())),
             Message::RunSlash(cmd) => {
                 self.input.clear();
                 match cmd {

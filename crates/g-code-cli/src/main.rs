@@ -29,6 +29,7 @@ enum CliAction {
     Setup,
     Serve {
         port: u16,
+        auto_exit: bool,
     },
     Tui {
         target: Option<String>,
@@ -80,9 +81,12 @@ fn parse_args(args: &[String]) -> CliAction {
         "setup" => return CliAction::Setup,
         "serve" => {
             let mut port = 0u16;
+            let mut auto_exit = false;
             let mut j = 1;
             while j < args.len() {
-                if args[j] == "--port"
+                if args[j] == "--auto-exit" {
+                    auto_exit = true;
+                } else if args[j] == "--port"
                     && let Some(val) = args.get(j + 1)
                 {
                     if let Ok(p) = val.parse::<u16>() {
@@ -96,7 +100,7 @@ fn parse_args(args: &[String]) -> CliAction {
                 }
                 j += 1;
             }
-            return CliAction::Serve { port };
+            return CliAction::Serve { port, auto_exit };
         }
         "exec" => return parse_exec_args(&args[1..]),
         _ => {}
@@ -272,8 +276,8 @@ async fn main() {
     let auth = AuthStore::load(&paths.auth_file()).unwrap_or_default();
 
     match action {
-        CliAction::Serve { port } => {
-            if let Err(err) = g_code_core::server::run_server(port).await {
+        CliAction::Serve { port, auto_exit } => {
+            if let Err(err) = g_code_core::server::run_server_with_options(port, auto_exit).await {
                 eprintln!("Server error: {err}");
                 std::process::exit(1);
             }
