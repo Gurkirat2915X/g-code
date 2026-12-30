@@ -569,7 +569,7 @@ impl Default for AppConfig {
                 kind: ProviderKind::Anthropic,
                 base_url: "https://api.anthropic.com/v1".into(),
                 api_key_env: "ANTHROPIC_API_KEY".into(),
-                default_model: "claude-sonnet-4-20250514".into(),
+                default_model: "claude-sonnet-5-6".into(),
                 quirks: ProviderQuirks::default(),
             },
         );
