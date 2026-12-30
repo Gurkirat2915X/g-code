@@ -357,7 +357,11 @@ fn render_usage_modal_with_breakdown(
         ]),
         stacked_context_bar(&bd, bar_w, limit, theme),
         Line::from(Span::styled(
-            format!("  {}:{}", state.active_profile, state.active_model),
+            if state.active_profile.trim().is_empty() && state.active_model.trim().is_empty() {
+                "  (no provider configured)".to_string()
+            } else {
+                format!("  {}:{}", state.active_profile, state.active_model)
+            },
             Style::default().fg(theme.muted),
         )),
         widgets::divider_line(sections[0].width, theme),

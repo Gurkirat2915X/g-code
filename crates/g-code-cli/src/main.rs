@@ -153,6 +153,12 @@ fn parse_args(args: &[String]) -> CliAction {
             prompt: positionals[1..].join(" "),
         };
     }
+    if positionals.len() >= 2 {
+        return CliAction::InvalidArg(
+            "Unexpected trailing arguments for TUI mode (use `g-code exec` for scripted prompts)"
+                .to_string(),
+        );
+    }
 
     CliAction::Tui {
         target: positionals.into_iter().next(),
@@ -357,35 +363,54 @@ fn parse_exec_args(args: &[String]) -> CliAction {
     let mut prompt_parts: Vec<String> = Vec::new();
 
     let mut i = 0;
+    let mut after_sep = false;
     while i < args.len() {
+        if after_sep {
+            prompt_parts.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => after_sep = true,
             "--json" => json_output = true,
             "--ask" => permission_mode = PermissionMode::Ask,
             "--auto" => permission_mode = PermissionMode::Auto,
             "--yolo" => permission_mode = PermissionMode::Yolo,
             "--model" | "-m" => {
-                if let Some(val) = args.get(i + 1) {
-                    target = Some(val.clone());
-                    i += 1;
-                }
+                let Some(val) = args.get(i + 1) else {
+                    return CliAction::InvalidArg("--model requires a value".to_string());
+                };
+                target = Some(val.clone());
+                i += 1;
             }
             "--max-steps" => {
-                if let Some(val) = args.get(i + 1) {
-                    max_steps = val.parse::<usize>().ok();
-                    i += 1;
+                let Some(val) = args.get(i + 1) else {
+                    return CliAction::InvalidArg("--max-steps requires a positive integer".to_string());
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if n > 0 => max_steps = Some(n),
+                    _ => {
+                        return CliAction::InvalidArg(format!("invalid --max-steps value: {val}"));
+                    }
                 }
+                i += 1;
             }
             "--verify" => {
-                if let Some(val) = args.get(i + 1) {
-                    verify_cmd = Some(val.clone());
-                    i += 1;
-                }
+                let Some(val) = args.get(i + 1) else {
+                    return CliAction::InvalidArg("--verify requires a command string".to_string());
+                };
+                verify_cmd = Some(val.clone());
+                i += 1;
             }
             "--trace" => {
-                if let Some(val) = args.get(i + 1) {
-                    trace_path = Some(val.clone());
-                    i += 1;
-                }
+                let Some(val) = args.get(i + 1) else {
+                    return CliAction::InvalidArg("--trace requires a file path".to_string());
+                };
+                trace_path = Some(val.clone());
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return CliAction::InvalidArg(format!("unknown exec flag: {other}"));
             }
             other => prompt_parts.push(other.to_string()),
         }
@@ -680,6 +705,8 @@ fn print_help() {
     println!("  g-code <profile[:model]> <prompt...>   Run one-shot streaming CLI query\n");
     println!("Commands:");
     println!("  setup       Open interactive Provider, Default Model & API Key Setup Wizard");
+    println!("  serve       Start localhost HTTP+SSE daemon for G-HUB and scripts (--port N)");
+    println!("  exec        Run a headless CI prompt (--model, --json, --verify, --trace, --max-steps)");
     println!("  doctor      Check config/data paths, API keys, and live provider connectivity");
     println!("  update      Check GitHub Releases, auto-install newer version, and report result");
     println!("  install     Install/replace g-code.exe and register User PATH if missing");

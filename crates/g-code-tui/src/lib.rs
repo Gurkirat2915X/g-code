@@ -1027,10 +1027,26 @@ async fn handle_terminal_event(
                                 dirty = true;
                             }
                             8 => {
-                                let def_profile = state.config.default_profile.clone();
+                                let def_profile = if !state.config.default_profile.trim().is_empty() {
+                                    state.config.default_profile.clone()
+                                } else {
+                                    state
+                                        .config
+                                        .profiles
+                                        .iter()
+                                        .find(|(n, p)| {
+                                            p.resolve_api_key_with_sources(n, &state.dotenv, &state.auth)
+                                                .is_ok()
+                                        })
+                                        .or_else(|| state.config.profiles.iter().next())
+                                        .map(|(n, _)| n.clone())
+                                        .unwrap_or_default()
+                                };
                                 state.settings_open = false;
-                                state.open_default_model_picker(&def_profile, false);
-                                ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
+                                if !def_profile.is_empty() {
+                                    state.open_default_model_picker(&def_profile, false);
+                                    ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
+                                }
                             }
                             9 => {
                                 state.settings_open = false;
@@ -1307,22 +1323,50 @@ async fn handle_key_event(
                         dirty = true;
                     }
                     8 => {
-                        let def_profile = state.config.default_profile.clone();
+                        if matches!(key.code, KeyCode::Left | KeyCode::Right) {
+                            return false;
+                        }
+                        let def_profile = if !state.config.default_profile.trim().is_empty() {
+                            state.config.default_profile.clone()
+                        } else {
+                            state
+                                .config
+                                .profiles
+                                .iter()
+                                .find(|(n, p)| {
+                                    p.resolve_api_key_with_sources(n, &state.dotenv, &state.auth)
+                                        .is_ok()
+                                })
+                                .or_else(|| state.config.profiles.iter().next())
+                                .map(|(n, _)| n.clone())
+                                .unwrap_or_default()
+                        };
                         state.settings_open = false;
-                        state.open_default_model_picker(&def_profile, false);
-                        ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
+                        if !def_profile.is_empty() {
+                            state.open_default_model_picker(&def_profile, false);
+                            ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
+                        }
                     }
                     9 => {
+                        if matches!(key.code, KeyCode::Left | KeyCode::Right) {
+                            return false;
+                        }
                         state.settings_open = false;
                         state.setup.open_with(&state.config, false);
                     }
                     10 => {
+                        if matches!(key.code, KeyCode::Left | KeyCode::Right) {
+                            return false;
+                        }
                         state.settings_open = false;
                         state.setup.open_with(&state.config, false);
                         // Jump selection straight to the first Web Search API key row
                         state.setup.selected_idx = state.setup.providers.len() + 1;
                     }
                     11 => {
+                        if matches!(key.code, KeyCode::Left | KeyCode::Right) {
+                            return false;
+                        }
                         state.settings_open = false;
                         state.gspace_modal.open_modal();
                     }
@@ -1384,7 +1428,10 @@ async fn handle_key_event(
         if !state.is_streaming {
             let profile = state.active_profile.clone();
             state.open_model_picker(&profile, "");
-            ensure_catalog_loaded(&profile, state, http_pool, catalog_tx, false);
+            let resolved = state.picker.active_provider().to_string();
+            if !resolved.is_empty() {
+                ensure_catalog_loaded(&resolved, state, http_pool, catalog_tx, false);
+            }
         }
         return false;
     }
@@ -2405,6 +2452,10 @@ fn handle_setup_key(
             run_setup_action("setup_default", state, http_pool, catalog_tx, key_test_tx);
             return false;
         }
+        if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            run_setup_action("setup_save", state, http_pool, catalog_tx, key_test_tx);
+            return false;
+        }
         if ctrl && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I')) {
             run_setup_action("setup_import", state, http_pool, catalog_tx, key_test_tx);
             return false;
@@ -2520,6 +2571,20 @@ fn run_setup_action(
                 SetupMode::Browse => {}
             }
         }
+        "setup_default_current" => {
+            let target = state
+                .config
+                .effective_default_profile(&state.dotenv, &state.auth);
+            if let Some(name) = target {
+                state.setup.open = false;
+                state.open_default_model_picker(&name, true);
+                ensure_catalog_loaded(&name, state, http_pool, catalog_tx, false);
+            } else {
+                state.setup.status_line =
+                    "Add an API key for a provider first (Enter), then choose its default model."
+                        .into();
+            }
+        }
         "setup_default" => {
             if let Some(name) = state.setup.selected_provider().map(ToOwned::to_owned) {
                 if let Some(prof) = state.config.profiles.get(&name) {
@@ -2621,60 +2686,22 @@ fn run_setup_action(
             });
         }
         "setup_save" => {
-            let default_has_key = state
-                .config
-                .profiles
-                .get(&state.config.default_profile)
-                .is_some_and(|p| {
-                    p.resolve_api_key_with_sources(
-                        &state.config.default_profile,
-                        &state.dotenv,
-                        &state.auth,
-                    )
-                    .is_ok()
-                });
-            let mut auto_switched_default = false;
-            if !default_has_key {
-                if let Some(keyed_name) = state
-                    .setup
-                    .providers
-                    .iter()
-                    .find(|name| {
-                        state.config.profiles.get(name.as_str()).is_some_and(|p| {
-                            p.resolve_api_key_with_sources(name, &state.dotenv, &state.auth)
-                                .is_ok()
-                        })
-                    })
-                    .cloned()
-                {
-                    if let Some(prof) = state.config.profiles.get(&keyed_name) {
-                        state.config.default_profile = keyed_name.clone();
-                        state.active_profile = keyed_name;
-                        state.active_model = prof.default_model.clone();
-                        auto_switched_default = true;
-                    }
-                }
-            }
-
-            let was_first_boot = state.setup.first_boot;
-            let picked = state.setup.default_explicitly_chosen;
             let cfg_res = state.config.save_to_path(&state.paths.config_file());
             let auth_res = state.auth.save(&state.paths.auth_file());
             state.refresh_after_config_change();
             match cfg_res.and(auth_res) {
                 Ok(()) => {
-                    state.setup.close();
                     let def_profile = state.config.default_profile.clone();
-                    let def_has_key = state.config.profiles.get(&def_profile).is_some_and(|p| {
-                        p.resolve_api_key_with_sources(&def_profile, &state.dotenv, &state.auth)
-                            .is_ok()
-                    });
-                    if (was_first_boot || auto_switched_default) && !picked && def_has_key {
-                        state.open_default_model_picker(&def_profile, false);
-                        ensure_catalog_loaded(&def_profile, state, http_pool, catalog_tx, false);
-                        state.status_notice = format!("Pick default model for {def_profile}");
-                    } else {
+                    let def_has_key = !def_profile.trim().is_empty()
+                        && state.config.profiles.get(&def_profile).is_some_and(|p| {
+                            p.resolve_api_key_with_sources(&def_profile, &state.dotenv, &state.auth)
+                                .is_ok()
+                        });
+                    state.setup.close();
+                    if def_has_key {
                         state.status_notice = "Setup saved".into();
+                    } else {
+                        state.status_notice = "Saved — select a provider & press Ctrl+D to set default model".into();
                     }
                 }
                 Err(err) => {

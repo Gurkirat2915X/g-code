@@ -893,10 +893,9 @@ impl AppState {
                 }
                 if self.current_cwd != prev_cwd {
                     let env_path = Path::new(&self.current_cwd).join(".env");
-                    if env_path.exists() {
-                        self.dotenv = g_code_core::config::load_dotenv_file(&env_path);
-                    }
+                    self.dotenv = g_code_core::config::load_dotenv_file(&env_path);
                 }
+                self.subagents.clear();
                 self.refresh_workspace_context();
                 self.secret_mode = false;
                 self.scroll_from_bottom = 0;
@@ -1062,9 +1061,10 @@ impl AppState {
         self.config.default_profile = profile_name.to_string();
         self.setup.default_explicitly_chosen = true;
 
+        let auth_err = self.auth.save(&self.paths.auth_file()).err();
         let save_err = self.config.save_to_path(&self.paths.config_file()).err();
         self.apply_model_selection(profile_name, model.clone());
-        if let Some(ref err) = save_err {
+        if let Some(ref err) = save_err.as_ref().or(auth_err.as_ref()) {
             self.push_system(format!(
                 "Default updated in memory (config save failed: {err})"
             ));
@@ -1165,6 +1165,7 @@ impl AppState {
                 &Path::new(&self.current_cwd).join(".env"),
             );
         }
+        self.subagents.clear();
         self.refresh_workspace_context();
         self.last_usage = None;
         self.session_usage = TokenUsage::default();
@@ -1331,14 +1332,14 @@ impl AppState {
                     }
                 }
             }
-            if self.hitboxes.setup_modal.is_some_and(|m| !m.contains(pos)) {
-                return Some(ClickAction::SetupAction("setup_save"));
-            }
             for (rect, cmd) in &self.hitboxes.footer_actions {
                 if rect.contains(pos) && *cmd == "/help" {
                     self.help.toggle(ScreenContext::SetupWizard);
                     return Some(ClickAction::Redraw);
                 }
+            }
+            if self.hitboxes.setup_modal.is_some_and(|m| !m.contains(pos)) {
+                return Some(ClickAction::SetupAction("setup_save"));
             }
             return None;
         }
@@ -1727,7 +1728,8 @@ impl AppState {
         if !self.is_streaming && self.hitboxes.model_badge.is_some_and(|r| r.contains(pos)) {
             let profile = self.active_profile.clone();
             self.open_model_picker(&profile, "");
-            return Some(ClickAction::OpenModelPicker(profile));
+            let resolved = self.picker.active_provider().to_string();
+            return Some(ClickAction::OpenModelPicker(resolved));
         }
 
         if self.hitboxes.usage_badge.is_some_and(|r| r.contains(pos)) {
@@ -2836,7 +2838,8 @@ impl AppState {
         if arg.is_empty() {
             let profile = self.active_profile.clone();
             self.open_model_picker(&profile, "");
-            return Some(SubmitAction::OpenModelPicker { profile });
+            let resolved = self.picker.active_provider().to_string();
+            return Some(SubmitAction::OpenModelPicker { profile: resolved });
         }
 
         if arg.contains(':') {
@@ -2857,9 +2860,8 @@ impl AppState {
 
         let target_profile = self.active_profile.clone();
         self.open_model_picker(&target_profile, arg);
-        Some(SubmitAction::OpenModelPicker {
-            profile: target_profile,
-        })
+        let resolved = self.picker.active_provider().to_string();
+        Some(SubmitAction::OpenModelPicker { profile: resolved })
     }
 
     pub fn push_system_notice(&mut self, text: impl Into<String>) {

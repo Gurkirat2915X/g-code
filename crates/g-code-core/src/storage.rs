@@ -534,7 +534,11 @@ fn extract_turn_timestamp_fast(trimmed: &str) -> Option<u64> {
     if !trimmed.starts_with("{\"type\":\"turn\"") || !trimmed.ends_with('}') {
         return None;
     }
-    let head = &trimmed[..trimmed.len().min(128)];
+    let mut cap = trimmed.len().min(128);
+    while cap > 0 && !trimmed.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let head = &trimmed[..cap];
     let needle = "\"timestamp\":";
     let pos = head.find(needle)?;
     let rest = head[pos + needle.len()..].trim_start();

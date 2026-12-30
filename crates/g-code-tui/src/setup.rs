@@ -331,17 +331,32 @@ fn render_browse_body(
     hitboxes: &mut UiHitboxes,
 ) {
     let mut lines = Vec::new();
-    let def_model = config
-        .profiles
-        .get(&config.default_profile)
-        .map(|p| p.default_model.as_str())
-        .unwrap_or("(unset)");
+    let def_label = if config.default_profile.trim().is_empty() {
+        "(not configured)".to_string()
+    } else {
+        let def_model = config
+            .profiles
+            .get(&config.default_profile)
+            .map(|p| p.default_model.as_str())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("(unset)");
+        format!("{} / {def_model}", config.default_profile)
+    };
+    let def_row_y = area.y;
+    hitboxes
+        .setup_actions
+        .push((Rect::new(area.x, def_row_y, area.width, 1), "setup_default_current"));
     lines.push(Line::from(vec![
         Span::styled("Default model  ", theme.title_bold(theme.accent_soft)),
         Span::styled(
-            format!("{} / {def_model}", config.default_profile),
-            Style::default().fg(theme.warning),
+            def_label,
+            Style::default().fg(if config.default_profile.trim().is_empty() {
+                theme.muted
+            } else {
+                theme.warning
+            }),
         ),
+        Span::styled("  [Ctrl+D: change]", Style::default().fg(theme.muted)),
     ]));
     lines.push(Line::default());
     for (idx, name) in setup.providers.iter().enumerate() {
@@ -658,7 +673,21 @@ fn render_setup_footer(
 ) {
     match setup.mode {
         SetupMode::Browse => {
-            widgets::render_options_footer(frame, area, false, theme, &mut hitboxes.footer_actions);
+            let line = widgets::action_strip(
+                &[
+                    ("[Edit ↵]", "setup_edit"),
+                    ("[Test ^T]", "setup_test"),
+                    ("[Default ^D]", "setup_default"),
+                    ("[Import ^I]", "setup_import"),
+                    ("[Save Esc]", "setup_save"),
+                ],
+                area.x,
+                area.y,
+                " · ",
+                theme,
+                &mut hitboxes.setup_actions,
+            );
+            frame.render_widget(Paragraph::new(line), area);
         }
         SetupMode::EditingKey { .. } | SetupMode::AddingCustom { .. } => {
             let line = widgets::action_strip(

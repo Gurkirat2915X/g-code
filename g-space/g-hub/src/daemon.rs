@@ -342,11 +342,20 @@ impl DaemonClient {
         });
     }
 
-    fn run_sse_loop(&self, info: &ServerInfo) {
+    fn run_sse_loop(&self, initial_info: &ServerInfo) {
         let sse_client = reqwest::blocking::Client::builder()
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let mut info = initial_info.clone();
         loop {
+            if let Some(fresh) = read_server_info()
+                && (fresh.url != info.url || fresh.token != info.token)
+            {
+                info = fresh.clone();
+                if let Ok(mut g) = self.active.lock() {
+                    *g = Some(fresh);
+                }
+            }
             let resp = sse_client
                 .get(format!("{}/v1/events", info.url))
                 .bearer_auth(&info.token)
@@ -432,16 +441,24 @@ impl DaemonClient {
         chat_only: bool,
         secret_mode: bool,
         cwd: String,
+        profile: Option<String>,
+        model: Option<String>,
     ) {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            let body = json!({
+            let mut body = json!({
                 "prompt": prompt,
                 "mode": mode,
                 "chat_only": chat_only,
                 "secret_mode": secret_mode,
                 "cwd": cwd,
             });
+            if let Some(p) = profile.filter(|s| !s.trim().is_empty()) {
+                body["profile"] = Value::String(p);
+            }
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                body["model"] = Value::String(m);
+            }
             if let Err(e) = me.post_json("/v1/prompt", &body) {
                 me.push(DaemonEvent::Failed(e));
             }
@@ -552,9 +569,18 @@ impl DaemonClient {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
             let path = if install { "/v1/gspace/install" } else { "/v1/gspace/uninstall" };
-            let res = me
-                .post_json(path, &json!({ "module_name": name }))
-                .map(|_| format!("{} {name}", if install { "Installed" } else { "Uninstalled" }));
+            let res = me.ensure_connected().and_then(|(info, _)| {
+                let resp = me
+                    .http
+                    .post(format!("{}{path}", info.url))
+                    .bearer_auth(&info.token)
+                    .timeout(Duration::from_secs(300))
+                    .json(&json!({ "module_name": name }))
+                    .send()
+                    .map_err(|e| e.to_string())?;
+                extract_error_msg(resp)
+                    .map(|_| format!("{} {name}", if install { "Installed" } else { "Uninstalled" }))
+            });
             me.push(DaemonEvent::ModuleActionDone(res));
             if let Ok(st) = me.get_json("/v1/state") {
                 me.push(DaemonEvent::StateLoaded(st));

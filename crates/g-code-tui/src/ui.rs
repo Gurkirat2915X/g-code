@@ -602,7 +602,11 @@ fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: 
         Line::from(vec![
             Span::styled("Model  ", Style::default().fg(theme.muted)),
             Span::styled(
-                format!("{}:{}", state.active_profile, state.active_model),
+                if state.active_profile.trim().is_empty() && state.active_model.trim().is_empty() {
+                    "(not configured)".to_string()
+                } else {
+                    format!("{}:{}", state.active_profile, state.active_model)
+                },
                 theme.title_bold(theme.text),
             ),
         ]),
@@ -625,7 +629,7 @@ fn render_empty_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: 
             Span::styled("Keys   ", Style::default().fg(theme.muted)),
             Span::styled("/", theme.title_bold(theme.accent_soft)),
             Span::styled(" cmds  ", Style::default().fg(theme.text_dim)),
-            Span::styled("Ctrl+K", theme.title_bold(theme.accent_soft)),
+            Span::styled("Ctrl+M", theme.title_bold(theme.accent_soft)),
             Span::styled(" models  ", Style::default().fg(theme.text_dim)),
             Span::styled("Ctrl+S", theme.title_bold(theme.accent_soft)),
             Span::styled(" chats  ", Style::default().fg(theme.text_dim)),

@@ -446,8 +446,8 @@ impl GHubApp {
         if let Some(s) = v.get("model").and_then(Value::as_str) {
             self.active_model = s.to_string();
         }
-        if let Some(s) = v.get("active_session_id").and_then(Value::as_str) {
-            self.active_session_id = s.to_string();
+        if let Some(slot) = v.get("active_session_id") {
+            self.active_session_id = slot.as_str().unwrap_or("").to_string();
         }
         if let Some(n) = v.get("context_window").and_then(Value::as_u64) {
             self.context_window = n;
@@ -546,8 +546,6 @@ impl GHubApp {
                 self.daemon.new_session();
             }
             Message::SelectSession(id) => {
-                self.active_session_id = id.clone();
-                self.turns.clear();
                 self.daemon.load_session(id);
             }
             Message::AskDeleteSession(id) => {
@@ -591,6 +589,8 @@ impl GHubApp {
                     chat_only,
                     self.secret_mode,
                     cwd,
+                    Some(self.active_profile.clone()),
+                    Some(self.active_model.clone()),
                 );
             }
             Message::CancelStream => self.daemon.cancel(),
@@ -715,7 +715,11 @@ impl GHubApp {
                 } else {
                     self.settings.default_profile.clone()
                 };
-                if !key.is_empty() && !prof.is_empty() {
+                if key.is_empty() {
+                    self.toast("Paste an API key first");
+                } else if prof.is_empty() {
+                    self.toast("Select a provider model first (Ctrl+K)");
+                } else {
                     self.api_key_draft.clear();
                     self.daemon.save_settings(SettingsUpdate {
                         max_steps: None, sound_enabled: None, sound_complete: None,
@@ -1269,6 +1273,11 @@ impl GHubApp {
             text(err).font(MONO).size(11.0).color(th.error)
         } else if !self.connected {
             text("connecting to g-code daemon…").font(MONO).size(11.0).color(th.muted)
+        } else if self.active_profile.trim().is_empty() && self.active_model.trim().is_empty() {
+            text(format!("{} · no provider configured", self.daemon_version))
+                .font(MONO)
+                .size(11.0)
+                .color(th.muted)
         } else {
             text(format!("{} · {}:{}", self.daemon_version, self.active_profile, self.active_model))
                 .font(MONO)

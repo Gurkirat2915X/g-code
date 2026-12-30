@@ -690,6 +690,23 @@ impl AppConfig {
         Ok(config)
     }
 
+    /// Returns `default_profile` if present in `profiles`, otherwise falls back to the first
+    /// profile that has an API key configured (or `None` if no provider is ready).
+    pub fn effective_default_profile(
+        &self,
+        dotenv: &BTreeMap<String, String>,
+        auth: &AuthStore,
+    ) -> Option<String> {
+        let def = self.default_profile.trim();
+        if !def.is_empty() && self.profiles.contains_key(def) {
+            return Some(def.to_string());
+        }
+        self.profiles
+            .iter()
+            .find(|(name, p)| p.resolve_api_key_with_sources(name, dotenv, auth).is_ok())
+            .map(|(name, _)| name.clone())
+    }
+
     /// Resolves `"profile"` or `"profile:model"` (or the default profile when `None`) into `(name, profile, model)`.
     pub fn resolve_target<'a>(
         &'a self,
@@ -703,6 +720,11 @@ impl AppConfig {
             }
             None => (raw.trim(), None),
         };
+        if profile_name.is_empty() {
+            return Err(ProviderError::UnknownProfile(
+                "(not configured — run `g-code setup` or pass `--model <profile[:model]>`)".into(),
+            ));
+        }
 
         let (stored_name, profile) = self
             .profiles

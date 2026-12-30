@@ -294,6 +294,10 @@ struct PromptRequest {
     #[serde(default)]
     secret_mode: bool,
     #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     images: Vec<PromptImage>,
 }
 
@@ -423,7 +427,11 @@ impl DaemonState {
 
     fn state_snapshot(&self) -> ServerStateSnapshot {
         let config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
-        let profile = config.default_profile.clone();
+        let auth = AuthStore::load(&self.paths.auth_file()).unwrap_or_default();
+        let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
+        let profile = config
+            .effective_default_profile(&dotenv, &auth)
+            .unwrap_or_default();
         let model = config
             .profiles
             .get(&profile)
@@ -590,19 +598,34 @@ impl DaemonState {
 
     fn spawn_prompt(self: &Arc<Self>, req: PromptRequest) -> Result<(), String> {
         let config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
-        let profile_name = config.default_profile.clone();
+        let auth = AuthStore::load(&self.paths.auth_file()).unwrap_or_default();
+        let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
+        let profile_name = req
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| config.effective_default_profile(&dotenv, &auth))
+            .ok_or_else(|| {
+                "No provider configured. Run `g-code setup` or select a model.".to_string()
+            })?;
         let profile = config
             .profiles
             .get(&profile_name)
             .ok_or_else(|| format!("Profile `{profile_name}` not found in config."))?;
-        let auth = AuthStore::load(&self.paths.auth_file()).unwrap_or_default();
-        let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
         let (api_key, _) = profile
             .resolve_api_key_with_sources(&profile_name, &dotenv, &auth)
             .map_err(|_| {
                 format!("No API key configured for profile `{profile_name}`. Run `g-code setup`.")
             })?;
-        let model = profile.default_model.clone();
+        let model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| profile.default_model.clone());
         let provider: Arc<dyn LlmProvider> = match profile.kind {
             crate::config::ProviderKind::Anthropic => Arc::new(
                 crate::anthropic::AnthropicProvider::with_pool(
@@ -1027,22 +1050,34 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
+
+enum ReadHttpResult {
+    Ok(HttpRequest),
+    TooLarge,
+    Eof,
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
     const MAX_HEADER_LINE: usize = 16 * 1024;
     const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut request_line))
-        .await
-        .ok()?
-        .ok()?;
+    let Ok(Ok(n)) = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut request_line)).await
+    else {
+        return ReadHttpResult::Eof;
+    };
     if n == 0 || request_line.len() > MAX_HEADER_LINE {
-        return None;
+        return ReadHttpResult::Eof;
     }
     let mut parts = request_line.trim().split_whitespace();
-    let method = parts.next()?.to_string();
-    let raw_path = parts.next()?.to_string();
+    let Some(method) = parts.next().map(ToOwned::to_owned) else {
+        return ReadHttpResult::Eof;
+    };
+    let Some(raw_path) = parts.next().map(ToOwned::to_owned) else {
+        return ReadHttpResult::Eof;
+    };
     let path = raw_path.split('?').next().unwrap_or(&raw_path).to_string();
 
     let mut content_len = 0usize;
@@ -1050,22 +1085,26 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut header_count = 0usize;
     loop {
         let mut line = String::new();
-        let n = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .ok()?
-            .ok()?;
+        let Ok(Ok(n)) = tokio::time::timeout(READ_TIMEOUT, reader.read_line(&mut line)).await
+        else {
+            return ReadHttpResult::Eof;
+        };
         header_count += 1;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if line.len() > MAX_HEADER_LINE || header_count > 128 {
-            return None;
+            return ReadHttpResult::Eof;
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if key == "content-length" {
-                content_len = val.parse::<usize>().unwrap_or(0).min(8 * 1024 * 1024);
+                let parsed = val.parse::<usize>().unwrap_or(0);
+                if parsed > MAX_HTTP_BODY {
+                    return ReadHttpResult::TooLarge;
+                }
+                content_len = parsed;
             } else if key == "authorization" {
                 auth = Some(val.to_string());
             }
@@ -1073,14 +1112,16 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     }
 
     let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        tokio::time::timeout(READ_TIMEOUT, reader.read_exact(&mut body))
-            .await
-            .ok()?
-            .ok()?;
+    if content_len > 0
+        && !matches!(
+            tokio::time::timeout(READ_TIMEOUT, reader.read_exact(&mut body)).await,
+            Ok(Ok(_))
+        )
+    {
+        return ReadHttpResult::Eof;
     }
 
-    Some(HttpRequest {
+    ReadHttpResult::Ok(HttpRequest {
         method,
         path,
         auth,
@@ -1101,7 +1142,7 @@ fn is_authorized(auth_header: Option<&str>, expected_token: &str) -> bool {
 async fn write_json(stream: &mut TcpStream, status: &str, value: &impl Serialize) -> std::io::Result<()> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: http://tauri.localhost\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -1111,15 +1152,24 @@ async fn write_json(stream: &mut TcpStream, status: &str, value: &impl Serialize
 
 async fn write_empty(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\nAccess-Control-Allow-Origin: http://tauri.localhost\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n"
+        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(header.as_bytes()).await?;
     stream.flush().await
 }
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Result<()> {
-    let Some(req) = read_http_request(&mut stream).await else {
-        return Ok(());
+    let req = match read_http_request(&mut stream).await {
+        ReadHttpResult::Ok(r) => r,
+        ReadHttpResult::TooLarge => {
+            return write_json(
+                &mut stream,
+                "413 Payload Too Large",
+                &serde_json::json!({ "error": "Request body exceeds 8 MiB limit" }),
+            )
+            .await;
+        }
+        ReadHttpResult::Eof => return Ok(()),
     };
 
     if req.method == "OPTIONS" {
@@ -1151,7 +1201,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/state") => write_json(&mut stream, "200 OK", &state.state_snapshot()).await,
         ("GET", "/v1/events") => {
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: http://tauri.localhost\r\n\r\n";
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
             stream.write_all(header.as_bytes()).await?;
             stream.flush().await?;
             let mut rx = state.events_tx.subscribe();
@@ -1424,12 +1474,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
                 .ok()
                 .and_then(|r| r.focus);
             let config = AppConfig::load_from_paths(&state.paths).unwrap_or_default();
-            let profile_name = config.default_profile.clone();
+            let auth = AuthStore::load(&state.paths.auth_file()).unwrap_or_default();
+            let dotenv = load_dotenv_file(&state.paths.config_dir.join(".env"));
+            let Some(profile_name) = config.effective_default_profile(&dotenv, &auth) else {
+                return write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": "No provider configured" })).await;
+            };
             let Some(profile) = config.profiles.get(&profile_name) else {
                 return write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": "Profile not found" })).await;
             };
-            let auth = AuthStore::load(&state.paths.auth_file()).unwrap_or_default();
-            let dotenv = load_dotenv_file(&state.paths.config_dir.join(".env"));
             let Ok((api_key, _)) = profile.resolve_api_key_with_sources(&profile_name, &dotenv, &auth) else {
                 return write_json(&mut stream, "400 Bad Request", &serde_json::json!({ "error": "No API key configured" })).await;
             };

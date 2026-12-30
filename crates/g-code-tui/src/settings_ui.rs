@@ -121,7 +121,11 @@ pub fn render_settings_modal(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  profile: {}", config.default_profile),
+                if config.default_profile.trim().is_empty() {
+                    "  profile: (none)".to_string()
+                } else {
+                    format!("  profile: {}", config.default_profile)
+                },
                 Style::default().fg(Color::Rgb(140, 150, 195)),
             ),
         ])),
@@ -259,7 +263,11 @@ pub fn render_settings_modal(
     let key_rows: [(&str, String); 4] = [
         (
             "Default model",
-            format!("{} / {def_model}  [Enter: change]", config.default_profile),
+            if config.default_profile.trim().is_empty() {
+                "(not configured)  [Enter: change]".to_string()
+            } else {
+                format!("{} / {def_model}  [Enter: change]", config.default_profile)
+            },
         ),
         (
             "Providers & API keys",
