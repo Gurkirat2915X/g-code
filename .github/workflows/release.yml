@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install MinGW-w64 toolchain (gcc & windres)
         uses: msys2/setup-msys2@v2
@@ -81,11 +83,44 @@ jobs:
           Get-Item dist/* | Select-Object Name, Length
           Get-Content dist/SHA256SUMS.txt
 
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $curated = "docs/releases/$tag.md"
+          $notes = @()
+          if (Test-Path $curated) {
+            $notes += (Get-Content $curated -Raw).Trim()
+          } else {
+            $notes += "## g-code $tag"
+            $notes += ""
+            $prevTag = git describe --tags --abbrev=0 "$tag^" 2>$null
+            $range = if ($LASTEXITCODE -eq 0 -and $prevTag) { "$prevTag..$tag" } else { "$tag" }
+            $commits = git log $range --no-merges --pretty=format:"- %s (%h)"
+            $notes += "### Changes"
+            if ($commits) {
+              $notes += $commits
+            } else {
+              $notes += "- Release $tag"
+            }
+            if ($prevTag) {
+              $notes += ""
+              $notes += "**Full Changelog**: https://github.com/${{ github.repository }}/compare/$prevTag...$tag"
+            }
+          }
+          $notes += ""
+          $notes += "### Assets & SHA-256 Checksums"
+          $notes += '```text'
+          $notes += (Get-Content dist/SHA256SUMS.txt)
+          $notes += '```'
+          $notes -join "`n" | Set-Content -Path dist/RELEASE_NOTES.md -Encoding UTF8
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: "g-code ${{ github.ref_name }}"
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/g-code.exe
             dist/g-hub.exe
