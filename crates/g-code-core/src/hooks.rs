@@ -3,8 +3,12 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+/// Hard wall-clock limit for one lifecycle hook subprocess.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configured lifecycle shell hooks loaded from `[hooks]` in `config.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +83,7 @@ fn run_hook_list(cmds: &[String], cwd: &Path, env_pairs: &[(&str, &str)]) -> Hoo
             continue;
         }
         let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("powershell");
+            let mut c = Command::new(crate::sysbin::resolve("powershell"));
             c.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
             #[cfg(windows)]
             {
@@ -88,7 +92,7 @@ fn run_hook_list(cmds: &[String], cwd: &Path, env_pairs: &[(&str, &str)]) -> Hoo
             }
             c
         } else {
-            let mut c = Command::new("sh");
+            let mut c = Command::new(crate::sysbin::resolve("sh"));
             c.args(["-c", cmd_str]);
             c
         };
@@ -96,22 +100,58 @@ fn run_hook_list(cmds: &[String], cwd: &Path, env_pairs: &[(&str, &str)]) -> Hoo
         for (k, v) in env_pairs {
             cmd.env(k, v);
         }
-        if let Ok(output) = cmd.output()
-            && output.status.code() == Some(2)
-        {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let reason = if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                format!("Blocked by hook `{cmd_str}` (exit 2).")
-            };
-            return HookOutcome::Blocked(reason);
+        match run_hook_with_timeout(cmd) {
+            Some(output) if output.status.code() == Some(2) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let reason = if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    format!("Blocked by hook `{cmd_str}` (exit 2).")
+                };
+                return HookOutcome::Blocked(reason);
+            }
+            None => {
+                // Hook failed to start or exceeded the timeout: treat it as a failed hook
+                // (non-blocking) instead of hanging the agent turn forever.
+                eprintln!(
+                    "g-code: hook `{cmd_str}` timed out or failed to run after {}s; skipping it.",
+                    HOOK_TIMEOUT.as_secs()
+                );
+            }
+            _ => {}
         }
     }
     HookOutcome::Continue
+}
+
+/// Runs a hook subprocess with a hard timeout, killing it if the limit is exceeded.
+/// Returns `None` on spawn failure or timeout.
+fn run_hook_with_timeout(mut cmd: Command) -> Option<std::process::Output> {
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + HOOK_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(test)]

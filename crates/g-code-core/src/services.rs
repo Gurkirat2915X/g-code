@@ -12,7 +12,7 @@ use process_wrap::tokio::JobObject;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::watch;
 
 const MAX_SERVICE_LOG_LINES: usize = 1000;
@@ -118,10 +118,13 @@ impl ManagedService {
 
 /// Spawns a shell command wrapped in a Windows Job Object or Unix Process Group for clean tree termination.
 pub fn spawn_shell_wrapped(cwd: &Path, command: &str) -> std::io::Result<Box<dyn ChildWrapper>> {
-    let (program, flags): (&str, &[&str]) = if cfg!(windows) {
-        ("powershell", &["-NoProfile", "-NonInteractive", "-Command"])
+    let (program, flags): (PathBuf, &[&str]) = if cfg!(windows) {
+        (
+            crate::sysbin::resolve("powershell"),
+            &["-NoProfile", "-NonInteractive", "-Command"],
+        )
     } else {
-        ("sh", &["-c"])
+        (crate::sysbin::resolve("sh"), &["-c"])
     };
 
     let mut cmd = CommandWrap::with_new(program, |c| {
@@ -519,19 +522,16 @@ async fn pump_lines<R: AsyncRead + Unpin>(
         return;
     };
     let mut reader = BufReader::new(reader);
-    let mut raw_buf = Vec::with_capacity(256);
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(256);
     const MAX_LINE_BYTES: usize = 64 * 1024;
-    while let Ok(n) = reader.read_until(b'\n', &mut raw_buf).await {
-        if n == 0 {
-            break;
-        }
-        if raw_buf.len() > MAX_LINE_BYTES {
-            raw_buf.truncate(MAX_LINE_BYTES);
-        }
+    const READ_CHUNK: usize = 8 * 1024;
+    let mut chunk = [0u8; READ_CHUNK];
+
+    let push_line = |raw_buf: &mut Vec<u8>| -> bool {
         while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
             raw_buf.pop();
         }
-        let line = String::from_utf8_lossy(&raw_buf).into_owned();
+        let line = String::from_utf8_lossy(raw_buf).into_owned();
         raw_buf.clear();
 
         let formatted = if is_stderr {
@@ -540,18 +540,42 @@ async fn pump_lines<R: AsyncRead + Unpin>(
             line
         };
         let Some(inner) = weak_inner.upgrade() else {
-            break;
+            return false;
         };
         let Ok(mut map) = inner.lock() else {
-            break;
+            return false;
         };
         let Some(svc) = map.get_mut(&name) else {
-            break;
+            return false;
         };
         if svc.generation != gen_id {
-            break;
+            return false;
         }
         svc.push_log_line(formatted);
+        true
+    };
+
+    // Chunked reads with a hard per-line cap: `read_until(b'\n')` would buffer a whole
+    // unterminated line (however large) before the 64 KiB truncation ever runs.
+    'pump: loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                if !push_line(&mut raw_buf) {
+                    break 'pump;
+                }
+            } else if raw_buf.len() < MAX_LINE_BYTES {
+                raw_buf.push(b);
+            }
+        }
+    }
+    // Emit a final unterminated line at EOF (mirrors read_until's last non-empty read).
+    if !raw_buf.is_empty() {
+        let _ = push_line(&mut raw_buf);
     }
 
     if let Some(inner) = weak_inner.upgrade()

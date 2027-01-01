@@ -5,15 +5,20 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::input::{
+    DispatchKeyEventParams, DispatchKeyEventType,
+};
 use chromiumoxide::cdp::browser_protocol::network::{
     ClearBrowserCookiesParams, GetCookiesParams, SetCookieParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
 use chromiumoxide::cdp::js_protocol::runtime::EventConsoleApiCalled;
+use chromiumoxide::keys::get_key_definition;
 use chromiumoxide::page::ScreenshotParams;
 use chromiumoxide::Page;
 use futures_util::StreamExt;
@@ -28,6 +33,9 @@ const MAX_CONSOLE_LOGS: usize = 120;
 struct BrowserState {
     browser: Option<Browser>,
     page: Option<Page>,
+    /// Cleared when the CDP handler loop breaks (Chrome crashed), so the
+    /// cached `Page` is never handed out dead.
+    browser_alive: Arc<AtomicBool>,
     current_url: String,
     console_logs: Arc<Mutex<VecDeque<String>>>,
     profile_dir: PathBuf,
@@ -39,6 +47,7 @@ impl BrowserState {
         Self {
             browser: None,
             page: None,
+            browser_alive: Arc::new(AtomicBool::new(false)),
             current_url: String::new(),
             console_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CONSOLE_LOGS))),
             profile_dir,
@@ -46,6 +55,15 @@ impl BrowserState {
     }
 
     async fn ensure_page(&mut self) -> Result<Page, String> {
+        // A broken CDP handler loop means the cached Page is dead — drop it
+        // and relaunch instead of returning a channel to a crashed browser.
+        if !self.browser_alive.load(Ordering::SeqCst) {
+            self.page = None;
+            if let Some(mut b) = self.browser.take() {
+                let _ = b.close().await;
+                let _ = b.wait().await;
+            }
+        }
         if let Some(p) = &self.page {
             return Ok(p.clone());
         }
@@ -71,12 +89,16 @@ impl BrowserState {
             .await
             .map_err(|e| format!("failed to launch browser: {e}"))?;
 
+        self.browser_alive.store(true, Ordering::SeqCst);
+        let alive = Arc::clone(&self.browser_alive);
         tokio::spawn(async move {
             while let Some(res) = handler.next().await {
                 if res.is_err() {
                     break;
                 }
             }
+            // Handler loop ended: Chrome crashed or the connection closed.
+            alive.store(false, Ordering::SeqCst);
         });
 
         let page = browser
@@ -119,6 +141,7 @@ impl BrowserState {
 
     async fn close(&mut self) {
         self.page = None;
+        self.browser_alive.store(false, Ordering::SeqCst);
         if let Some(mut b) = self.browser.take() {
             let _ = b.close().await;
             let _ = b.wait().await;
@@ -154,6 +177,19 @@ async fn main() {
             continue;
         }
         let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            // A malformed line must still get a JSON-RPC error reply, or the
+            // client blocks until its own timeout.
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Parse error" }
+            });
+            let mut out = err.to_string();
+            out.push('\n');
+            if stdout.write_all(out.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdout.flush().await;
             continue;
         };
         let id = req.get("id").cloned();
@@ -403,6 +439,12 @@ async fn handle_tool_call(state: &Arc<Mutex<BrowserState>>, name: &str, args: &V
         "type" => {
             let sel = args.get("selector").and_then(Value::as_str).unwrap_or("");
             let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            if sel.is_empty() {
+                return text_err("Missing required string `selector`.");
+            }
+            if text.is_empty() {
+                return text_err("Missing required string `text`.");
+            }
             match page.find_element(sel).await {
                 Ok(el) => match el.click().await {
                     Ok(_) => match el.type_str(text).await {
@@ -415,14 +457,43 @@ async fn handle_tool_call(state: &Arc<Mutex<BrowserState>>, name: &str, args: &V
             }
         }
         "key" => {
-            let key = args.get("key").and_then(Value::as_str).unwrap_or("Enter");
-            let js = format!(
-                "document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', {{ key: {}, bubbles: true }}))",
-                serde_json::to_string(key).unwrap_or_else(|_| "\"Enter\"".into())
-            );
-            match page.evaluate(js).await {
-                Ok(_) => text_ok(format!("Dispatched key `{key}`.")),
-                Err(e) => text_err(format!("Key failed: {e}")),
+            let key = args.get("key").and_then(Value::as_str).unwrap_or("Enter").trim();
+            if key.is_empty() {
+                return text_err("Missing required string `key`.");
+            }
+            let Some(def) = get_key_definition(key) else {
+                return text_err(format!(
+                    "Unknown key `{key}` (use e.g. `Enter`, `Tab`, `Escape`)."
+                ));
+            };
+            // Real CDP input, not a synthetic DOM event: untrusted
+            // (`isTrusted=false`) KeyboardEvents never trigger default
+            // actions like Enter-to-submit.
+            let mut cmd = DispatchKeyEventParams::builder()
+                .key(def.key)
+                .code(def.code)
+                .windows_virtual_key_code(def.key_code)
+                .native_virtual_key_code(def.key_code);
+            let down_type = if let Some(txt) = def.text {
+                cmd = cmd.text(txt);
+                DispatchKeyEventType::KeyDown
+            } else if def.key.len() == 1 {
+                cmd = cmd.text(def.key);
+                DispatchKeyEventType::KeyDown
+            } else {
+                DispatchKeyEventType::RawKeyDown
+            };
+            let down = cmd.clone().r#type(down_type).build();
+            let up = cmd.r#type(DispatchKeyEventType::KeyUp).build();
+            match (down, up) {
+                (Ok(down), Ok(up)) => match page.execute(down).await {
+                    Ok(_) => match page.execute(up).await {
+                        Ok(_) => text_ok(format!("Dispatched key `{key}`.")),
+                        Err(e) => text_err(format!("Key dispatch failed: {e}")),
+                    },
+                    Err(e) => text_err(format!("Key dispatch failed: {e}")),
+                },
+                (Err(e), _) | (_, Err(e)) => text_err(format!("Key mapping failed: {e}")),
             }
         }
         "scroll" => {
@@ -522,14 +593,30 @@ fn default_profile_dir() -> PathBuf {
 fn detect_chromium_binary() -> Option<String> {
     #[cfg(windows)]
     {
-        for c in [
+        let mut candidates: Vec<String> = [
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        ] {
-            if Path::new(c).exists() {
-                return Some(c.to_string());
+        ]
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+        // Per-user installs live under %LOCALAPPDATA%.
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local);
+            candidates.push(
+                base.join(r"Google\Chrome\Application\chrome.exe").to_string_lossy().to_string(),
+            );
+            candidates.push(
+                base.join(r"Microsoft\Edge\Application\msedge.exe")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        for c in candidates {
+            if Path::new(&c).exists() {
+                return Some(c);
             }
         }
         None

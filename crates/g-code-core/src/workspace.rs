@@ -175,7 +175,7 @@ pub fn build_agent_system_prompt_with_extras(
 }
 
 fn read_git_status(cwd: &Path) -> (Option<String>, usize) {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(crate::sysbin::resolve("git"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

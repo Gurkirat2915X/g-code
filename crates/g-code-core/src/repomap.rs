@@ -88,7 +88,7 @@ pub fn build_repo_map(root: &Path, max_bytes: usize) -> Option<String> {
 }
 
 fn read_dirty_files(root: &Path) -> Vec<String> {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = std::process::Command::new(crate::sysbin::resolve("git"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

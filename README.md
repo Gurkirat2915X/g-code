@@ -21,7 +21,7 @@ Use it in the terminal (**`g-code`** TUI built with `ratatui`), on the desktop (
 
 ## Key Features
 
-- **Multi-Provider Support:** Works with **Anthropic (Claude)**, **OpenRouter**, **NVIDIA NIM**, **OpenAI**, and any custom OpenAI-compatible endpoint.
+- **Multi-Provider Support:** Works with **OpenCode Go** (GLM, Kimi, Grok, DeepSeek — subscription gateway), **Anthropic (Claude)**, **OpenRouter**, **NVIDIA NIM**, **OpenAI**, and any custom OpenAI-compatible endpoint.
 - **No Forced Defaults:** Starts clean with no hardcoded provider — if no API keys exist on first launch, `g-code` opens the interactive `/setup` wizard automatically.
 - **Unified Settings (`/settings`):** Configure `max_steps`, web search provider (`auto`, `duckduckgo`, `tavily`, `brave`, `exa`), default model, provider/search API keys, and sci-fi sound toggles (`startup`, `complete`, `permission`, `error`, `tool`) in one place — shared live between TUI and `G-HUB`.
 - **Decoupled Localhost Daemon (`g-code serve`):** Zero-bloat `127.0.0.1` HTTP/1.1 + SSE runtime with ephemeral port + bearer token (`<data_dir>/server.json`). `G-HUB` discovers or auto-spawns it cleanly and shuts it down on exit.
@@ -80,7 +80,7 @@ cargo build --release --manifest-path g-space/g-code-setup/Cargo.toml
 
 If no API keys are configured on launch, `g-code` automatically opens **`/setup`** (open anytime with `g-code setup` or `/setup`):
 
-1. **Add an API Key (`Enter`):** Choose a provider (`anthropic`, `nvidia`, `openrouter`, `openai`) or add a custom OpenAI-compatible endpoint.
+1. **Add an API Key (`Enter`):** Choose a provider (`anthropic`, `nvidia`, `openrouter`, `openai`, `opencode-go`) or add a custom OpenAI-compatible endpoint.
 2. **Test Live Connectivity (`Ctrl+T`):** Verifies the key against the provider's `/models` endpoint.
 3. **Pick Default Model (`Ctrl+D`):** Selects your default model from the live catalog.
 4. **Save (`Esc`):** Writes keys to `%APPDATA%\g-code\auth.json` and preferences to `%APPDATA%\g-code\config.toml`.
@@ -91,7 +91,7 @@ Check paths, keys, and live endpoints anytime:
 g-code doctor
 ```
 
-> **Key Lookup Precedence:** Process environment (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, etc.) → local `.env` → `%APPDATA%\g-code\auth.json`.
+> **Key Lookup Precedence:** Process environment (`OPENCODE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, etc.) → local `.env` → `%APPDATA%\g-code\auth.json`.
 
 ---
 

@@ -85,13 +85,14 @@ impl AnthropicProvider {
         let req = self.apply_headers(self.client.get(self.models_url()));
         let response = req.send().await?;
         let status = response.status();
-        let body = response.text().await?;
         if !status.is_success() {
+            let err_body = response.text().await.unwrap_or_default();
             return Err(ProviderError::HttpStatus {
                 status: status.as_u16(),
-                body,
+                body: err_body,
             });
         }
+        let body = response.text().await?;
         parse_models_json(&body)
     }
 }
@@ -179,6 +180,10 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
                     })
                     .collect();
                 let mut blocks = Vec::new();
+                // Attach images to the first tool_result only; cloning them into every
+                // result would duplicate image payloads when one Tool message carries
+                // multiple tool_result blocks.
+                let mut first_tool_result = true;
                 for block in &msg.content {
                     if let ContentBlock::ToolResult {
                         tool_call_id,
@@ -186,13 +191,14 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
                         is_error,
                     } = block
                     {
-                        let tool_content = if extra_images.is_empty() {
+                        let tool_content = if extra_images.is_empty() || !first_tool_result {
                             Value::String(content.clone())
                         } else {
                             let mut arr = vec![json!({ "type": "text", "text": content })];
                             arr.extend(extra_images.clone());
                             Value::Array(arr)
                         };
+                        first_tool_result = false;
                         blocks.push(json!({
                             "type": "tool_result",
                             "tool_use_id": tool_call_id,
@@ -533,8 +539,11 @@ fn parse_sse_payload(
                 .and_then(Value::as_str)
                 .unwrap_or(data)
                 .to_string();
+            // The HTTP response was already 200; report 503 so the agent's
+            // `is_transient_provider_error` retry logic treats mid-stream provider
+            // failures (e.g. transient overload) as retryable.
             return Err(ProviderError::HttpStatus {
-                status: 400,
+                status: 503,
                 body: msg,
             });
         }
@@ -634,6 +643,51 @@ mod tests {
         assert_eq!(body["messages"][2]["role"], "user");
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "toolu_1");
+    }
+
+    #[test]
+    fn attaches_extra_images_to_only_the_first_tool_result() {
+        let req = CompletionRequest::new(
+            "claude-sonnet-4-20250514",
+            vec![Message {
+                role: Role::Tool,
+                content: vec![
+                    ContentBlock::ToolResult {
+                        tool_call_id: "toolu_1".into(),
+                        content: "first".into(),
+                        is_error: false,
+                    },
+                    ContentBlock::ToolResult {
+                        tool_call_id: "toolu_2".into(),
+                        content: "second".into(),
+                        is_error: false,
+                    },
+                    ContentBlock::Image {
+                        media_type: "image/png".into(),
+                        data_base64: "aGVsbG8=".into(),
+                        label: None,
+                    },
+                ],
+            }],
+        );
+
+        let body = build_request_body(&req);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        let results: Vec<&Value> = content
+            .iter()
+            .filter(|b| b["type"] == "tool_result")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["type"] == "image")
+                .count(),
+            1
+        );
+        assert!(results[1]["content"].is_string());
     }
 
     #[test]

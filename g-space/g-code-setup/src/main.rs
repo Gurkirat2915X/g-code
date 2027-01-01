@@ -60,6 +60,7 @@ struct SetupApp {
     page: Page,
     cursor: usize,
     local: LocalInstall,
+    local_slot: Arc<Mutex<Option<LocalInstall>>>,
     catalog_slot: Arc<Mutex<Result<Option<RemoteCatalog>, String>>>,
     catalog: Option<RemoteCatalog>,
     catalog_error: Option<String>,
@@ -79,8 +80,6 @@ struct SetupApp {
 
 impl SetupApp {
     fn new() -> Self {
-        let local = detect_local();
-        let has_any = local.any_installed();
         let catalog_slot = Arc::new(Mutex::new(Ok(None)));
         let slot_bg = Arc::clone(&catalog_slot);
         std::thread::spawn(move || {
@@ -89,19 +88,30 @@ impl SetupApp {
                 *g = res;
             }
         });
+        // Local detection probes `g-code.exe --version`; run it off the UI
+        // thread (a hung old binary must not stall the first render).
+        let local_slot: Arc<Mutex<Option<LocalInstall>>> = Arc::new(Mutex::new(None));
+        let local_bg = Arc::clone(&local_slot);
+        std::thread::spawn(move || {
+            let l = detect_local();
+            if let Ok(mut g) = local_bg.lock() {
+                *g = Some(l);
+            }
+        });
         Self {
             tick: 0,
             page: Page::Welcome,
             cursor: 0,
-            sel_gcode: if has_any { local.gcode_installed } else { true },
-            sel_ghub: if has_any { local.ghub_installed } else { true },
-            sel_browser: local.browser_installed,
+            sel_gcode: true,
+            sel_ghub: true,
+            sel_browser: false,
             add_to_path: true,
             create_shortcut: true,
             remove_user_data: false,
             launch_gcode: true,
             last_action: WizardAction::Install,
-            local,
+            local: LocalInstall::default(),
+            local_slot,
             catalog_slot,
             catalog: None,
             catalog_error: None,
@@ -121,6 +131,16 @@ impl SetupApp {
 
     fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if let Ok(mut g) = self.local_slot.try_lock()
+            && let Some(local) = g.take()
+        {
+            self.local = local;
+            // Mirror the original startup defaults now that detection landed.
+            let has_any = self.local.any_installed();
+            self.sel_gcode = if has_any { self.local.gcode_installed } else { true };
+            self.sel_ghub = if has_any { self.local.ghub_installed } else { true };
+            self.sel_browser = self.local.browser_installed;
+        }
         if self.catalog.is_none() && self.catalog_error.is_none() {
             if let Ok(g) = self.catalog_slot.try_lock() {
                 match &*g {

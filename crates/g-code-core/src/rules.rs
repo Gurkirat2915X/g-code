@@ -59,15 +59,22 @@ fn parse_rule_file(source: String, raw: &str) -> Option<PathRule> {
         let front = &rest[..end];
         let body = rest[end + 3..].trim();
         let mut globs = Vec::new();
+        // Accept both `globs: [a, b]` and the common multi-line dashed list form
+        // (`globs:\n  - a\n  - b`).
+        let mut in_globs_list = false;
         for line in front.lines() {
             let l = line.trim();
             if let Some(val) = l.strip_prefix("globs:") {
                 let inner = val.trim().trim_matches(['[', ']']);
                 for part in inner.split(',') {
-                    let g = part.trim().trim_matches(['"', '\'']);
-                    if !g.is_empty() {
-                        globs.push(g.to_string());
-                    }
+                    push_glob(part, &mut globs);
+                }
+                in_globs_list = inner.is_empty();
+            } else if in_globs_list {
+                if let Some(item) = l.strip_prefix('-') {
+                    push_glob(item, &mut globs);
+                } else if !l.is_empty() {
+                    in_globs_list = false;
                 }
             }
         }
@@ -81,6 +88,14 @@ fn parse_rule_file(source: String, raw: &str) -> Option<PathRule> {
         });
     }
     None
+}
+
+/// Trims quotes/whitespace from one frontmatter glob entry and appends it if non-empty.
+fn push_glob(raw: &str, globs: &mut Vec<String>) {
+    let g = raw.trim().trim_matches(['"', '\'']);
+    if !g.is_empty() {
+        globs.push(g.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -109,5 +124,30 @@ mod tests {
         assert!(matching_rules(&rules, "README.md").is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_multi_line_dashed_glob_lists() {
+        let raw = "---\nglobs:\n  - \"*.rs\"\n  - '**/*.rs'\n---\nAlways handle errors cleanly.\n";
+        let rule = parse_rule_file("rust.md".into(), raw).unwrap();
+        assert_eq!(rule.globs, vec!["*.rs", "**/*.rs"]);
+        assert_eq!(rule.body, "Always handle errors cleanly.");
+
+        // Single-line form still parses.
+        let single = parse_rule_file(
+            "rust.md".into(),
+            "---\nglobs: [\"*.rs\"]\n---\nBody.\n",
+        )
+        .unwrap();
+        assert_eq!(single.globs, vec!["*.rs"]);
+
+        // A glob list ends at the next frontmatter key, so its dashed values are
+        // not swallowed into the globs.
+        let mixed = parse_rule_file(
+            "note.md".into(),
+            "---\nglobs:\n  - \"*.rs\"\ndescription:\n  - not-a-glob\n---\nBody.\n",
+        )
+        .unwrap();
+        assert_eq!(mixed.globs, vec!["*.rs"]);
     }
 }

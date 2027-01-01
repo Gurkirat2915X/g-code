@@ -5,6 +5,7 @@ mod daemon;
 mod markdown;
 mod theme;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -72,6 +73,9 @@ struct ChatTurn {
     body: String,
     tools: Vec<ToolRow>,
     expanded_thinking: bool,
+    /// Pre-parsed Markdown blocks for `body`; parsed once per message change
+    /// so the transcript is not re-parsed on every UI frame.
+    md: Arc<Vec<markdown::MdBlock>>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,7 +159,10 @@ struct GHubApp {
     active_session_id: String,
     turns: Vec<ChatTurn>,
     modules: Vec<ModuleSummary>,
-    pending_approval: Option<PendingApproval>,
+    pending_approvals: VecDeque<PendingApproval>,
+    /// Set when a streaming delta changed the last assistant body; the
+    /// Markdown cache for that turn is refreshed on the next tick.
+    md_dirty: bool,
 
     // Model picker modal
     model_modal: bool,
@@ -207,7 +214,8 @@ impl Default for GHubApp {
             active_session_id: String::new(),
             turns: Vec::new(),
             modules: Vec::new(),
-            pending_approval: None,
+            pending_approvals: VecDeque::new(),
+            md_dirty: false,
             model_modal: false,
             model_filter: String::new(),
             picker_profile: String::new(),
@@ -222,7 +230,10 @@ impl Default for GHubApp {
 
 impl Drop for GHubApp {
     fn drop(&mut self) {
-        self.daemon.shutdown_if_spawned();
+        // Never block the iced UI thread on the shutdown POST at close; the
+        // daemon's `--auto-exit` covers a request cut off by process exit.
+        let daemon = Arc::clone(&self.daemon);
+        std::thread::spawn(move || daemon.shutdown_if_spawned());
     }
 }
 
@@ -272,6 +283,7 @@ impl GHubApp {
                 body: String::new(),
                 tools: Vec::new(),
                 expanded_thinking: false,
+                md: Arc::new(Vec::new()),
             });
         }
         self.turns.last_mut().unwrap()
@@ -307,15 +319,19 @@ impl GHubApp {
                     self.turns = loaded
                         .messages
                         .into_iter()
-                        .map(|m| ChatTurn {
-                            role: if m.role == "user" { "user" } else { "assistant" },
-                            thinking: m.thinking,
-                            body: m.content,
-                            tools: Vec::new(),
-                            expanded_thinking: false,
+                        .map(|m| {
+                            let md = Arc::new(markdown::parse_markdown(&m.content));
+                            ChatTurn {
+                                role: if m.role == "user" { "user" } else { "assistant" },
+                                thinking: m.thinking,
+                                body: m.content,
+                                tools: Vec::new(),
+                                expanded_thinking: false,
+                                md,
+                            }
                         })
                         .collect();
-                    self.pending_approval = None;
+                    self.pending_approvals.clear();
                     self.streaming = false;
                     self.view = if loaded.cwd.trim().is_empty() {
                         View::GChat
@@ -407,6 +423,7 @@ impl GHubApp {
                         body: prompt,
                         tools: Vec::new(),
                         expanded_thinking: false,
+                        md: Arc::new(Vec::new()),
                     });
                     self.streaming = true;
                 }
@@ -419,6 +436,7 @@ impl GHubApp {
             DaemonEvent::TextDelta { session_id, text } => {
                 if session_id.is_empty() || session_id == self.active_session_id {
                     self.ensure_assistant_turn().body.push_str(&text);
+                    self.md_dirty = true;
                 }
             }
             DaemonEvent::ToolStarted { session_id, id, name, target } => {
@@ -447,13 +465,13 @@ impl GHubApp {
             }
             DaemonEvent::ApprovalRequested { session_id, id, tool, detail } => {
                 if session_id.is_empty() || session_id == self.active_session_id {
-                    self.pending_approval = Some(PendingApproval { id, tool, detail });
+                    // Queue rather than overwrite: the daemon waits on each
+                    // approval, so the earlier request must stay resolvable.
+                    self.pending_approvals.push_back(PendingApproval { id, tool, detail });
                 }
             }
             DaemonEvent::ApprovalResolved { id } => {
-                if self.pending_approval.as_ref().is_some_and(|a| a.id == id) {
-                    self.pending_approval = None;
-                }
+                self.pending_approvals.retain(|a| a.id != id);
             }
             DaemonEvent::ModelSwitchedEvent { profile, model, context_window } => {
                 self.active_profile = profile;
@@ -471,21 +489,21 @@ impl GHubApp {
             DaemonEvent::Completed { session_id } => {
                 if session_id.is_empty() || session_id == self.active_session_id {
                     self.streaming = false;
-                    self.pending_approval = None;
+                    self.pending_approvals.clear();
                 }
                 self.daemon.refresh_state();
             }
             DaemonEvent::Cancelled { session_id } => {
                 if session_id.is_empty() || session_id == self.active_session_id {
                     self.streaming = false;
-                    self.pending_approval = None;
+                    self.pending_approvals.clear();
                     self.toast("Cancelled");
                 }
             }
             DaemonEvent::Failed { session_id, error } => {
                 if session_id.is_empty() || session_id == self.active_session_id {
                     self.streaming = false;
-                    self.pending_approval = None;
+                    self.pending_approvals.clear();
                 }
                 self.toast(format!("Error: {error}"));
             }
@@ -540,6 +558,16 @@ impl GHubApp {
 
                 for ev in self.daemon.drain_events() {
                     self.handle_daemon_event(ev);
+                }
+                // Re-parse only the streaming turn when its body changed,
+                // instead of re-parsing every transcript body each frame.
+                if self.md_dirty {
+                    self.md_dirty = false;
+                    if let Some(turn) = self.turns.last_mut()
+                        && turn.role == "assistant"
+                    {
+                        turn.md = Arc::new(markdown::parse_markdown(&turn.body));
+                    }
                 }
                 if let Some((_, until)) = &self.toast
                     && self.t > *until
@@ -596,7 +624,7 @@ impl GHubApp {
                 self.turns.clear();
                 self.active_session_id.clear();
                 self.used_tokens = 0;
-                self.pending_approval = None;
+                self.pending_approvals.clear();
                 self.streaming = false;
                 if self.view != View::GChat {
                     self.view = View::GCode;
@@ -638,6 +666,7 @@ impl GHubApp {
                     body: text_val.clone(),
                     tools: Vec::new(),
                     expanded_thinking: false,
+                    md: Arc::new(Vec::new()),
                 });
                 self.streaming = true;
                 let cwd = if chat_only { String::new() } else { self.cwd.clone() };
@@ -676,7 +705,7 @@ impl GHubApp {
                 }
             }
             Message::ApprovalDecision(allow) => {
-                if let Some(ap) = self.pending_approval.take() {
+                if let Some(ap) = self.pending_approvals.pop_front() {
                     self.daemon.approve(ap.id, allow);
                 }
             }
@@ -1488,7 +1517,7 @@ impl GHubApp {
                         }
                     }
                     if !turn.body.is_empty() {
-                        inner = inner.push(markdown::render_markdown(&turn.body, th));
+                        inner = inner.push(markdown::render_blocks(turn.md.as_slice(), th));
                     }
                     feed = feed.push(container(inner).padding([2, 4]).width(Length::Fill));
                 }
@@ -1641,7 +1670,7 @@ impl GHubApp {
     }
 
     fn view_approval_banner(&self, th: GTheme) -> Element<'_, Message> {
-        let Some(ap) = &self.pending_approval else {
+        let Some(ap) = self.pending_approvals.front() else {
             return Space::new(0, 0).into();
         };
         container(
@@ -1650,6 +1679,14 @@ impl GHubApp {
                     pill("APPROVAL", th.warning, th.badge_fg),
                     text(&ap.tool).font(MONO_BOLD).size(11.5).color(th.accent_soft),
                     text(&ap.detail).font(MONO).size(11.0).color(th.text),
+                    if self.pending_approvals.len() > 1 {
+                        text(format!("+{} queued", self.pending_approvals.len() - 1))
+                            .font(MONO)
+                            .size(10.0)
+                            .color(th.muted)
+                    } else {
+                        text("").size(10.0)
+                    },
                     Space::with_width(Length::Fill),
                     button(text("allow").font(MONO_BOLD).size(11.0).color(th.badge_fg))
                         .padding([4, 12]).style(solid_btn(th.success, th.badge_fg))

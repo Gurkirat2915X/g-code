@@ -1,10 +1,12 @@
 //! Download & install optional `g-space / modules` binaries from GitHub Releases.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::openai_compat::HttpPool;
 use crate::paths::AppPaths;
@@ -280,7 +282,19 @@ pub async fn install_gmodule_from_github(
         size_bytes: asset.size,
     });
 
-    let dl_resp = client
+    // Sibling `.sha256` asset: verify when published; warn (but continue) when absent.
+    let expected = match fetch_module_sha256(client, &release, &asset.name).await? {
+        Some(digest) => Some(digest),
+        None => {
+            eprintln!(
+                "g-code: release {} has no `{}.sha256` asset; installing `{}` without checksum verification",
+                release.tag_name, asset.name, asset.name
+            );
+            None
+        }
+    };
+
+    let mut dl_resp = client
         .get(&asset.browser_download_url)
         .timeout(Duration::from_secs(120))
         .header("User-Agent", concat!("g-code/", env!("CARGO_PKG_VERSION")))
@@ -296,21 +310,6 @@ pub async fn install_gmodule_from_github(
         ));
     }
 
-    let bytes = dl_resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading download stream: {e}"))?;
-
-    if bytes.is_empty() {
-        return Err(format!("Downloaded `{}` was empty (0 bytes).", asset.name));
-    }
-    if bytes.len() > 200 * 1024 * 1024 {
-        return Err(format!(
-            "Downloaded `{}` exceeded 200 MB safety limit.",
-            asset.name
-        ));
-    }
-
     on_stage(GSpaceInstallStage::Installing);
     let dest = paths.gspace_module_bin(module_name);
     let dir = paths.gspace_module_dir(module_name);
@@ -318,7 +317,59 @@ pub async fn install_gmodule_from_github(
     fs::create_dir_all(&dir).map_err(|e| format!("Failed creating module dir: {e}"))?;
     fs::create_dir_all(&data_dir).map_err(|e| format!("Failed creating module data dir: {e}"))?;
 
-    write_binary_atomic(&dest, &bytes)?;
+    // Stream to a temp sibling with a hard size cap (never buffer the asset in memory).
+    let tmp = dest.with_extension("tmp");
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut overflowed = false;
+    {
+        let mut file =
+            fs::File::create(&tmp).map_err(|e| format!("Failed writing temp file: {e}"))?;
+        loop {
+            let chunk = match dl_resp.chunk().await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("Failed reading download stream: {e}"));
+                }
+            };
+            total += chunk.len() as u64;
+            if total > crate::updater::MAX_DOWNLOAD_BYTES {
+                overflowed = true;
+                break;
+            }
+            hasher.update(&chunk);
+            if let Err(e) = file.write_all(&chunk) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed writing temp file: {e}"));
+            }
+        }
+    }
+    let hash = hasher.finalize();
+    if overflowed {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Downloaded `{}` exceeded {} MB safety limit.",
+            asset.name,
+            crate::updater::MAX_DOWNLOAD_BYTES / (1024 * 1024)
+        ));
+    }
+    if total == 0 {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Downloaded `{}` was empty (0 bytes).", asset.name));
+    }
+    if let Some(expected) = expected.as_deref()
+        && format!("{hash:x}") != expected
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Checksum mismatch for `{}` (expected {expected}, got {hash:x}).",
+            asset.name
+        ));
+    }
+
+    install_binary_from_tmp(&tmp, &dest)?;
 
     // Clean up legacy Tauri WebView2Loader.dll if upgrading to the pure-Rust iced G-HUB.
     #[cfg(target_os = "windows")]
@@ -335,33 +386,66 @@ pub async fn install_gmodule_from_github(
             module: module_name.to_string(),
             tag: release.tag_name,
             asset_name: asset.name.clone(),
-            size_bytes: bytes.len() as u64,
+            size_bytes: total,
         },
     );
     Ok(dest)
 }
 
-fn write_binary_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = dest.with_extension("tmp");
-    if let Err(e) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed writing temp file: {e}"));
+/// Downloads and parses the sibling `.<asset_name>.sha256` checksum asset, if published.
+async fn fetch_module_sha256(
+    client: &reqwest::Client,
+    release: &GithubRelease,
+    asset_name: &str,
+) -> Result<Option<String>, String> {
+    let sha_asset_name = format!("{asset_name}.sha256");
+    let Some(sha_url) = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&sha_asset_name) && !a.browser_download_url.is_empty())
+        .map(|a| a.browser_download_url.clone())
+    else {
+        return Ok(None);
+    };
+    let sha_resp = client
+        .get(&sha_url)
+        .timeout(Duration::from_secs(15))
+        .header("User-Agent", concat!("g-code/", env!("CARGO_PKG_VERSION")))
+        .send()
+        .await
+        .map_err(|e| format!("Checksum download failed: {e}"))?;
+    if !sha_resp.status().is_success() {
+        return Err(format!("Checksum download HTTP {}.", sha_resp.status()));
     }
+    let sha_text = sha_resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading checksum file: {e}"))?;
+    crate::updater::parse_sha256_digest(&sha_text)
+        .map(Some)
+        .ok_or_else(|| "Invalid SHA-256 checksum format in release.".to_string())
+}
+
+/// Installs a freshly downloaded temp file over `dest`: executable permissions on Unix,
+/// then an atomic rename-over (remove+rename fallback on Windows where rename-over fails).
+fn install_binary_from_tmp(tmp: &Path, dest: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o755);
-        if let Err(e) = fs::set_permissions(&tmp, perms) {
-            let _ = fs::remove_file(&tmp);
+        if let Err(e) = fs::set_permissions(tmp, perms) {
+            let _ = fs::remove_file(tmp);
             return Err(format!("Failed setting executable permission: {e}"));
         }
     }
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed installing binary: {e}"));
+    if fs::rename(tmp, dest).is_err() {
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+        if let Err(e) = fs::rename(tmp, dest) {
+            let _ = fs::remove_file(tmp);
+            return Err(format!("Failed installing binary: {e}"));
+        }
     }
     Ok(())
 }

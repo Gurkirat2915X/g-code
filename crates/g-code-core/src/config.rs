@@ -335,6 +335,10 @@ pub fn load_workspace_mcp_servers(cwd: &Path) -> BTreeMap<String, McpServerConfi
             continue;
         };
         let Ok(parsed) = serde_json::from_str::<McpJsonFile>(&raw) else {
+            eprintln!(
+                "warning: failed to parse MCP servers config `{}` — ignoring it",
+                path.display()
+            );
             continue;
         };
         for (k, v) in parsed.mcp_servers {
@@ -359,7 +363,13 @@ impl McpTrustStore {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_str(&raw).unwrap_or_else(|err| {
+            eprintln!(
+                "warning: failed to parse MCP trust store `{}` ({err}) — resetting to defaults",
+                path.display()
+            );
+            Self::default()
+        })
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -519,6 +529,10 @@ pub struct AppConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub permissions: PermissionRules,
     pub hooks: crate::hooks::HookConfig,
+    /// Opt-in: replace installed `g-space` module binaries (e.g. `g-hub`,
+    /// `g-code-browser`) automatically at TUI startup. Default `false` —
+    /// module updates should be an explicit user action.
+    pub auto_update_modules: bool,
 }
 
 impl Default for AppConfig {
@@ -574,6 +588,17 @@ impl Default for AppConfig {
             },
         );
 
+        profiles.insert(
+            "opencode-go".into(),
+            ProviderProfile {
+                kind: ProviderKind::OpenAiCompat,
+                base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+                api_key_env: "OPENCODE_API_KEY".into(),
+                default_model: "glm-5.3".into(),
+                quirks: ProviderQuirks::default(),
+            },
+        );
+
         Self {
             default_profile: String::new(),
             max_steps: 25,
@@ -583,6 +608,7 @@ impl Default for AppConfig {
             sound: SoundSettings::default(),
             permissions: BTreeMap::new(),
             hooks: crate::hooks::HookConfig::default(),
+            auto_update_modules: false,
         }
     }
 }
@@ -794,6 +820,16 @@ mod tests {
         assert!(cfg.profiles.contains_key("openrouter"));
         assert!(cfg.profiles.contains_key("anthropic"));
         assert!(cfg.profiles.contains_key("openai"));
+    }
+
+    #[test]
+    fn default_config_includes_opencode_go_preset() {
+        let cfg = AppConfig::default();
+        let profile = &cfg.profiles["opencode-go"];
+        assert_eq!(profile.kind, ProviderKind::OpenAiCompat);
+        assert_eq!(profile.base_url, "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(profile.api_key_env, "OPENCODE_API_KEY");
+        assert_eq!(profile.default_model, "glm-5.3");
     }
 
     #[test]

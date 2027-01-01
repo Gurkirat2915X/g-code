@@ -1,4 +1,4 @@
-//! OpenAI Chat Completions wire adapter covering NVIDIA NIM, OpenRouter, OpenAI, and Ollama.
+//! OpenAI Chat Completions wire adapter covering NVIDIA NIM, OpenRouter, OpenAI, OpenCode Go, and Ollama.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,6 +35,8 @@ pub struct OpenAiCompatProvider {
     client: reqwest::Client,
     profile: ProviderProfile,
     api_key: String,
+    /// Stable conversation ID sent as `x-opencode-session` on OpenCode Go endpoints.
+    go_session_id: Option<String>,
 }
 
 impl OpenAiCompatProvider {
@@ -64,11 +66,20 @@ impl OpenAiCompatProvider {
         profile: ProviderProfile,
         api_key: impl Into<String>,
     ) -> Self {
+        // OpenCode Go expects a stable per-conversation `x-opencode-session` header
+        // for routing optimization; providers are built per conversation, so one ID
+        // per provider instance approximates one per conversation.
+        let go_session_id = if profile.base_url.contains("opencode.ai/inference/go") {
+            Some(generate_go_session_id())
+        } else {
+            None
+        };
         Self {
             id: id.into(),
             client,
             profile,
             api_key: api_key.into(),
+            go_session_id,
         }
     }
 
@@ -143,6 +154,16 @@ impl OpenAiCompatProvider {
     }
 }
 
+/// Generates the stable conversation ID sent as `x-opencode-session` on OpenCode Go
+/// requests (recommended by the Go API for routing optimization).
+fn generate_go_session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("gcode-{}-{:x}", std::process::id(), nanos)
+}
+
 impl LlmProvider for OpenAiCompatProvider {
     fn id(&self) -> &str {
         &self.id
@@ -168,6 +189,9 @@ impl LlmProvider for OpenAiCompatProvider {
 
             for (header, value) in &self.profile.quirks.extra_headers {
                 builder = builder.header(header, value);
+            }
+            if let Some(session) = &self.go_session_id {
+                builder = builder.header("x-opencode-session", session);
             }
 
             let response = builder.send().await?;
@@ -608,6 +632,17 @@ mod tests {
         assert_eq!(body["messages"][2]["tool_calls"][0]["id"], "call_1");
         assert_eq!(body["messages"][3]["role"], "tool");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+    }
+
+    #[test]
+    fn opencode_go_profile_sends_session_header() {
+        let go = crate::config::AppConfig::default().profiles["opencode-go"].clone();
+        let provider = OpenAiCompatProvider::new("opencode-go", go, "test-key");
+        assert!(provider.go_session_id.is_some());
+
+        let openrouter = crate::config::AppConfig::default().profiles["openrouter"].clone();
+        let other = OpenAiCompatProvider::new("openrouter", openrouter, "test-key");
+        assert!(other.go_session_id.is_none());
     }
 
     #[test]

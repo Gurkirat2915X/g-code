@@ -250,39 +250,88 @@ pub fn exec_apply_patch(cwd: &Path, args: &Value) -> ToolExecutionOutput {
         }
     }
 
+    // Phase 1: stage every new file content in a temp sibling so a failure on file N can
+    // never leave files 1..N-1 already modified on disk.
+    let mut temps: Vec<Option<std::path::PathBuf>> = Vec::with_capacity(staged.len());
+    for (op, full_path, display, _, new) in staged.iter() {
+        if !matches!(op, PatchOp::DeleteFile { .. }) {
+            if let Some(parent) = full_path.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                return ToolExecutionOutput::err(
+                    format!("apply_patch {display}"),
+                    format!("Failed creating parent directory for `{display}`: {e}"),
+                );
+            }
+            let mut tmp_os = full_path.as_os_str().to_os_string();
+            tmp_os.push(".gcode-tmp");
+            let tmp = std::path::PathBuf::from(tmp_os);
+            let _ = fs::remove_file(&tmp);
+            if let Err(e) = fs::write(&tmp, new) {
+                for staged_tmp in temps.iter().flatten() {
+                    let _ = fs::remove_file(staged_tmp);
+                }
+                return ToolExecutionOutput::err(
+                    format!("apply_patch {display}"),
+                    format!("Failed writing `{display}`: {e}"),
+                );
+            }
+            temps.push(Some(tmp));
+        } else {
+            temps.push(None);
+        }
+    }
+
+    // Phase 2: commit everything by rename-over (remove+rename fallback on Windows) and
+    // deletion, continuing past per-file failures so as much of the patch as possible lands.
     let mut diffs = Vec::new();
     let mut labels = Vec::new();
-    for (op, full_path, display, old, new) in staged {
+    let mut failed: Vec<String> = Vec::new();
+    for ((op, full_path, display, old, new), tmp) in staged.into_iter().zip(temps) {
         match op {
             PatchOp::AddFile { .. } | PatchOp::UpdateFile { .. } => {
-                if let Some(parent) = full_path.parent()
-                    && let Err(e) = fs::create_dir_all(parent)
-                {
-                    return ToolExecutionOutput::err(
-                        format!("apply_patch {display}"),
-                        format!("Failed creating parent directory for `{display}`: {e}"),
-                    );
+                let Some(tmp) = tmp else { continue };
+                let mut committed = fs::rename(&tmp, &full_path).is_ok();
+                if !committed && full_path.exists() {
+                    let _ = fs::remove_file(&full_path);
+                    committed = fs::rename(&tmp, &full_path).is_ok();
                 }
-                if let Err(e) = fs::write(&full_path, &new) {
-                    return ToolExecutionOutput::err(
-                        format!("apply_patch {display}"),
-                        format!("Failed writing `{display}`: {e}"),
-                    );
+                if committed {
+                    diffs.push(build_unified_diff(&display, &old, &new));
+                    labels.push(display);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    failed.push(display);
                 }
-                diffs.push(build_unified_diff(&display, &old, &new));
-                labels.push(display);
             }
             PatchOp::DeleteFile { .. } => {
-                if let Err(e) = fs::remove_file(&full_path) {
-                    return ToolExecutionOutput::err(
-                        format!("apply_patch {display}"),
-                        format!("Failed deleting `{display}`: {e}"),
-                    );
+                if fs::remove_file(&full_path).is_ok() {
+                    diffs.push(format!("--- a/{display}\n+++ /dev/null\n(deleted)"));
+                    labels.push(format!("deleted {display}"));
+                } else {
+                    failed.push(display);
                 }
-                diffs.push(format!("--- a/{display}\n+++ /dev/null\n(deleted)"));
-                labels.push(format!("deleted {display}"));
             }
         }
+    }
+
+    if !failed.is_empty() {
+        return ToolExecutionOutput::err(
+            format!(
+                "apply_patch ({} of {} file(s) failed)",
+                failed.len(),
+                labels.len() + failed.len()
+            ),
+            format!(
+                "Partially applied patch — committed: {}; failed to commit: {}",
+                if labels.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    labels.join(", ")
+                },
+                failed.join(", ")
+            ),
+        );
     }
 
     ToolExecutionOutput::ok(

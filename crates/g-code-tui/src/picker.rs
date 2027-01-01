@@ -684,7 +684,10 @@ mod tests {
         for ch in "open".chars() {
             picker.provider_search.insert_char(ch);
         }
-        assert_eq!(picker.filtered_providers(), vec!["openai", "openrouter"]);
+        assert_eq!(
+            picker.filtered_providers(),
+            vec!["openai", "opencode-go", "openrouter"]
+        );
         for ch in "r".chars() {
             picker.provider_search.insert_char(ch);
         }
@@ -700,6 +703,7 @@ mod tests {
 
         picker.search.clear();
         assert_eq!(picker.next_provider(), "openai");
+        assert_eq!(picker.next_provider(), "opencode-go");
         assert_eq!(picker.next_provider(), "openrouter");
         assert_eq!(picker.filtered_models().len(), 1);
 

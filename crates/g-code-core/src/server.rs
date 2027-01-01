@@ -695,7 +695,7 @@ impl DaemonState {
         }
     }
 
-    fn spawn_prompt(self: &Arc<Self>, req: PromptRequest) -> Result<(), (u16, String)> {
+    async fn spawn_prompt(self: &Arc<Self>, req: PromptRequest) -> Result<(), (u16, String)> {
         let config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
         let auth = AuthStore::load(&self.paths.auth_file()).unwrap_or_default();
         let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
@@ -873,7 +873,14 @@ impl DaemonState {
 
         // Capture shadow-git checkpoint in coding mode so g-hub sessions support rollback.
         if !secret_mode && !req.chat_only && !cwd_str.is_empty() && !session_id.is_empty() {
-            let tree_sha = self.snapshots.capture(Path::new(&cwd_str));
+            // `git add -A` + write-tree over the whole workspace is blocking — keep it off
+            // the tokio worker so concurrent connections don't stall behind the snapshot.
+            let snapshots = self.snapshots.clone();
+            let capture_cwd = PathBuf::from(cwd_str.clone());
+            let tree_sha = tokio::task::spawn_blocking(move || snapshots.capture(&capture_cwd))
+                .await
+                .ok()
+                .flatten();
             let _ = self.sessions.append_checkpoint(
                 &session_id,
                 tree_sha,
@@ -910,7 +917,13 @@ impl DaemonState {
         let system_prompt = if chat_only {
             "You are g-code in simple chat mode. Answer concisely and clearly. Only web search/fetch tools are available.".to_string()
         } else {
-            build_agent_system_prompt_with_extras(&ws_cwd, None, None)
+            // git status + reading up to 80 workspace files is blocking work.
+            let prompt_cwd = ws_cwd.clone();
+            tokio::task::spawn_blocking(move || {
+                build_agent_system_prompt_with_extras(&prompt_cwd, None, None)
+            })
+            .await
+            .unwrap_or_else(|_| build_agent_system_prompt_with_extras(&ws_cwd, None, None))
         };
 
         let state_mcp = Arc::clone(self);
@@ -1014,7 +1027,10 @@ impl DaemonState {
                     }),
                     AgentUiEvent::ApprovalNeeded(req) => {
                         approval_seq += 1;
-                        let id = format!("apr-{approval_seq}");
+                        // Session-qualified ID: the map is shared across concurrent sessions,
+                        // so a bare counter would collide and overwrite another session's
+                        // pending approval (auto-denying it).
+                        let id = format!("apr-{session_id}-{approval_seq}");
                         let (tx, rx) = oneshot::channel::<ApprovalDecision>();
                         if let Ok(mut map) = state_ev.pending_approvals.lock() {
                             map.insert(id.clone(), (session_id.clone(), tx));
@@ -1148,13 +1164,31 @@ impl DaemonState {
     }
 
     async fn auto_update_modules(&self) -> Result<Vec<GModuleUpdateInfo>, String> {
-        auto_update_installed_gmodules(
+        // Stop running MCP children first so Windows releases the lock on the module
+        // binaries being replaced (mirrors uninstall_module).
+        self.mcp.shutdown_all().await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let updated = auto_update_installed_gmodules(
             &self.http_pool,
             &self.paths,
             &["g-code-browser"],
             Some(DEFAULT_RELEASE_REPO),
         )
-        .await
+        .await?;
+
+        // Reconnect MCP against the freshly installed binaries.
+        let cwd = self
+            .active_cwd
+            .lock()
+            .map(|g| PathBuf::from(g.clone()))
+            .unwrap_or_default();
+        if !cwd.as_os_str().is_empty() {
+            let config = AppConfig::load_from_paths(&self.paths).unwrap_or_default();
+            let dotenv = load_dotenv_file(&self.paths.config_dir.join(".env"));
+            self.ensure_mcp_configured(&cwd, &config, &dotenv, true)
+                .await;
+        }
+        Ok(updated)
     }
 }
 
@@ -1341,7 +1375,18 @@ fn is_authorized(auth_header: Option<&str>, expected_token: &str) -> bool {
     let Some(tok) = h.strip_prefix("Bearer ") else {
         return false;
     };
-    tok.trim() == expected_token
+    constant_time_eq(tok.trim().as_bytes(), expected_token.as_bytes())
+}
+
+/// Byte-wise constant-time equality (no early exit), so probing the daemon cannot leak
+/// the bearer token through comparison timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: u8 = usize::from(a.len() != b.len()) as u8;
+    let common = a.len().min(b.len());
+    for i in 0..common {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 async fn write_json(stream: &mut TcpStream, status: &str, value: &impl Serialize) -> std::io::Result<()> {
@@ -1453,7 +1498,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<DaemonState>) -> st
             Ok(())
         }
         ("POST", "/v1/prompt") => match serde_json::from_slice::<PromptRequest>(&req.body) {
-            Ok(body) => match state.spawn_prompt(body) {
+            Ok(body) => match state.spawn_prompt(body).await {
                 Ok(()) => write_json(&mut stream, "202 Accepted", &serde_json::json!({ "ok": true })).await,
                 Err((409, e)) => write_json(&mut stream, "409 Conflict", &serde_json::json!({ "error": e })).await,
                 Err((500, e)) => write_json(&mut stream, "500 Internal Server Error", &serde_json::json!({ "error": e })).await,

@@ -499,7 +499,7 @@
     <nav class="nav">
       <a class="brand" href="#">
         <span class="brand-pill">G-CODE</span>
-        <span class="ver-pill" id="ver-badge">v0.4.8</span>
+        <span class="ver-pill" id="ver-badge">v0.4.10</span>
       </a>
       <ul class="nav-links">
         <li><a href="#suite">Suite</a></li>
@@ -758,7 +758,7 @@ cargo build --release --manifest-path g-space/g-code-setup/Cargo.toml</pre>
       } catch (_) {}
     });
 
-    // Live release metadata (falls back silently to v0.4.8)
+    // Live release metadata (falls back silently to v0.4.10)
     fetch("https://api.github.com/repos/Gurkirat2915X/g-code/releases/latest")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {

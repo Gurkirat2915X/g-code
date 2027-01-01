@@ -2,8 +2,13 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 const MAX_DIAG_CHARS: usize = 1200;
+/// Wall-clock cap for `cargo check` (generous: it can briefly fight over a build lock).
+const CARGO_TIMEOUT_SECS: u64 = 60;
+/// Wall-clock cap for the lighter TS/Python checks.
+const OTHER_TIMEOUT_SECS: u64 = 30;
 
 /// Runs a lightweight language check appropriate for `edited_path` inside `workspace_cwd`.
 /// Returns `Some(formatted_diagnostics)` only when errors/warnings are reported; `None` when clean or unavailable.
@@ -30,18 +35,29 @@ pub fn run_quick_diagnostics(workspace_cwd: &Path, edited_path: &Path) -> Option
         }
         _ => return None,
     };
+    let timeout_secs = if program == "cargo" {
+        CARGO_TIMEOUT_SECS
+    } else {
+        OTHER_TIMEOUT_SECS
+    };
 
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(crate::sysbin::resolve(program));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd
-        .args(&args)
-        .current_dir(workspace_cwd)
-        .output()
-        .ok()?;
+    cmd.args(&args).current_dir(workspace_cwd);
+    let output = match run_cmd_with_timeout(cmd, timeout_secs) {
+        Some(Ok(output)) => output,
+        // Never hang the edit tool on a stalled `cargo` build lock or hung compiler.
+        Some(Err(())) => {
+            return Some(format!(
+                "\n\n[Diagnostics ({program})]: check timed out after {timeout_secs}s and was skipped."
+            ));
+        }
+        None => return None,
+    };
     if output.status.success() {
         return None;
     }
@@ -62,6 +78,36 @@ pub fn run_quick_diagnostics(workspace_cwd: &Path, edited_path: &Path) -> Option
         clipped.push_str("\n... [diagnostics truncated]");
     }
     Some(format!("\n\n[Diagnostics ({program})]:\n{clipped}"))
+}
+
+/// Runs `cmd` capturing its output with a hard wall-clock cap, killing the process on
+/// timeout. Returns `None` on spawn failure, `Some(Err(()))` when the limit was hit.
+fn run_cmd_with_timeout(
+    mut cmd: Command,
+    timeout_secs: u64,
+) -> Option<Result<std::process::Output, ()>> {
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    Some(loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break Ok(child.wait_with_output().ok()?),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    })
 }
 
 /// Returns `true` for quick diagnostics unit check (keeps module clean when unused in tests).

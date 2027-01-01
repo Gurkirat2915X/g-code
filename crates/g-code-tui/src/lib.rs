@@ -41,6 +41,7 @@ use tokio::sync::{mpsc, watch};
 
 use g_code_core::daemon_client::DaemonClient;
 use g_code_core::server::ServerEvent;
+use g_code_core::storage::unix_now_secs;
 use g_code_core::installer::{
     install_downloaded_binary, looks_like_dev_cargo_run, relaunch_and_wait,
 };
@@ -68,9 +69,9 @@ use g_code_core::updater::{
 };
 use g_code_core::{
     AgentConfig, AgentUiEvent, AppConfig, AppPaths, AuthStore, COMPACT_KEEP_RECENT_MESSAGES,
-    HttpPool, McpServerSnapshot, ModelInfo, PermissionMode, SkillCatalog, StopReason,
-    WebSearchConfig, WebSearchProvider, build_agent_system_prompt_with_extras, build_provider,
-    compact_messages_with_provider, encode_rgba_clipboard, is_image_extension,
+    HttpPool, McpServerSnapshot, ModelInfo, PermissionMode, SessionSummary, SkillCatalog,
+    StopReason, WebSearchConfig, WebSearchProvider, build_agent_system_prompt_with_extras,
+    build_provider, compact_messages_with_provider, encode_rgba_clipboard, is_image_extension,
     list_provider_models, load_global_instructions, resolve_web_key_with_source, run_agent_loop,
     test_search_provider_key, unquote_dragged_path,
 };
@@ -129,6 +130,24 @@ enum UpdateEvent {
         tag: String,
         err: String,
     },
+    /// Background install copy finished; the caller should restart.
+    InstallReady {
+        exe: PathBuf,
+        tag: String,
+        relaunch_args: Vec<OsString>,
+    },
+    /// Background install copy failed.
+    InstallFailed {
+        tag: String,
+        err: String,
+    },
+}
+
+/// Background g-space event: install progress stages or completed uninstalls
+/// (directory removal runs on a blocking thread and reports back here).
+enum GSpaceEvent {
+    InstallStage(String, GSpaceInstallStage),
+    Uninstalled(String, Result<(), String>),
 }
 
 /// Dedicated OS writer thread adapter so blocking Windows ConPTY stdout flushes
@@ -144,7 +163,10 @@ enum RenderMsg {
 }
 
 impl ChannelStdout {
-    fn spawn() -> Self {
+    /// Spawns the writer thread and returns the writer plus a clone of its
+    /// channel sender so raw escape sequences can be routed through the same
+    /// queue as frame bytes (never written directly to stdout mid-frame).
+    fn spawn() -> (Self, std::sync::mpsc::SyncSender<RenderMsg>) {
         let (tx, rx) = std::sync::mpsc::sync_channel::<RenderMsg>(32);
         std::thread::Builder::new()
             .name("g-code-render-out".into())
@@ -163,10 +185,13 @@ impl ChannelStdout {
                 let _ = out.flush();
             })
             .expect("spawn render writer thread");
-        Self {
-            buf: Vec::with_capacity(16 * 1024),
+        (
+            Self {
+                buf: Vec::with_capacity(16 * 1024),
+                tx: tx.clone(),
+            },
             tx,
-        }
+        )
     }
 }
 
@@ -208,7 +233,8 @@ pub async fn run_tui(
         stdout.flush()?;
         let _guard = TerminalGuard;
 
-        let backend = CrosstermBackend::new(ChannelStdout::spawn());
+        let (stdout_writer, render_tx) = ChannelStdout::spawn();
+        let backend = CrosstermBackend::new(stdout_writer);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
 
@@ -248,6 +274,11 @@ pub async fn run_tui(
                 }
             }
         }
+        // Off-thread session listing channel: `open_session_picker` sends the
+        // finished list here so the UI thread never reads session files itself.
+        let (session_list_tx, mut session_list_rx) =
+            mpsc::unbounded_channel::<Vec<SessionSummary>>();
+        state.session_list_tx = Some(session_list_tx);
         if opts.open_sessions_on_start {
             state.open_session_picker();
         }
@@ -271,7 +302,7 @@ pub async fn run_tui(
             mpsc::unbounded_channel::<(String, Result<usize, String>)>();
         let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateEvent>();
         let (mcp_tx, mut mcp_rx) = mpsc::unbounded_channel::<Vec<McpServerSnapshot>>();
-        let (gspace_tx, mut gspace_rx) = mpsc::unbounded_channel::<(String, GSpaceInstallStage)>();
+        let (gspace_tx, mut gspace_rx) = mpsc::unbounded_channel::<GSpaceEvent>();
         let (daemon_ev_tx, mut daemon_ev_rx) = mpsc::unbounded_channel::<ServerEvent>();
         let daemon_client: Option<DaemonClient> = if !opts.secret_mode {
             match DaemonClient::connect_or_spawn(&state.paths).await {
@@ -286,13 +317,19 @@ pub async fn run_tui(
             .as_ref()
             .map(|c| c.spawn_sse_reader(state.paths.clone(), daemon_ev_tx));
         let mut deferred_update: Option<(ReleaseInfo, PathBuf)> = None;
+        let mut update_install_pending = false;
         let mut last_mcp_cwd = state.current_cwd.clone();
         let mut last_mouse_capture = state.mouse_capture_enabled;
         spawn_mcp_configure(&state, &mcp_tx);
 
         if !opts.disable_update_check {
             spawn_update_check(&http_pool, &update_tx, false);
-            spawn_gspace_auto_update(&http_pool, state.paths.clone());
+            // Replacing installed module binaries is a mutating action: only do
+            // it when the user explicitly opted in via config.toml
+            // (`auto_update_modules = true`, top level). Default is disabled.
+            if gspace_auto_updates_enabled(&state.paths) {
+                spawn_gspace_auto_update(&http_pool, state.paths.clone());
+            }
         }
 
         let (term_tx, mut term_rx) = mpsc::unbounded_channel();
@@ -419,34 +456,94 @@ pub async fn run_tui(
                         last_draw = tokio::time::Instant::now();
                     }
                 }
+                maybe_sessions = session_list_rx.recv() => {
+                    if let Some(sessions) = maybe_sessions {
+                        state.sessions_picker.open_with(
+                            sessions,
+                            state.current_cwd.clone(),
+                            unix_now_secs(),
+                        );
+                        terminal.draw(|frame| ui::render(frame, &mut state))?;
+                        dirty_render = false;
+                        last_draw = tokio::time::Instant::now();
+                    }
+                }
                 maybe_gspace = gspace_rx.recv() => {
-                    if let Some((module_name, stage)) = maybe_gspace {
-                        let done_bin = match &stage {
-                            GSpaceInstallStage::Done { bin_path } => Some(bin_path.clone()),
-                            _ => None,
-                        };
-                        if let Some(inst) = state.gspace_modal.installing.as_mut()
-                            && inst.module_name == module_name
-                        {
-                            inst.stage = stage.clone();
-                        }
-                        if let Some(bin_path) = done_bin {
-                            match enable_gmodule_mcp(&module_name, &bin_path, &mut state, &mcp_tx) {
-                                Ok(()) => {
-                                    if let Some(inst) = state.gspace_modal.installing.as_mut()
-                                        && inst.module_name == module_name
-                                    {
-                                        inst.stage = GSpaceInstallStage::Done { bin_path };
-                                    }
+                    if let Some(ev) = maybe_gspace {
+                        match ev {
+                            GSpaceEvent::InstallStage(module_name, stage) => {
+                                let done_bin = match &stage {
+                                    GSpaceInstallStage::Done { bin_path } => Some(bin_path.clone()),
+                                    _ => None,
+                                };
+                                if let Some(inst) = state.gspace_modal.installing.as_mut()
+                                    && inst.module_name == module_name
+                                {
+                                    inst.stage = stage.clone();
                                 }
-                                Err(err) => {
-                                    if let Some(inst) = state.gspace_modal.installing.as_mut()
-                                        && inst.module_name == module_name
-                                    {
-                                        inst.stage = GSpaceInstallStage::Failed(err);
+                                if let Some(bin_path) = done_bin {
+                                    match enable_gmodule_mcp(
+                                        &module_name,
+                                        &bin_path,
+                                        &mut state,
+                                        &mcp_tx,
+                                    ) {
+                                        Ok(()) => {
+                                            if let Some(inst) =
+                                                state.gspace_modal.installing.as_mut()
+                                                && inst.module_name == module_name
+                                            {
+                                                inst.stage = GSpaceInstallStage::Done { bin_path };
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Some(inst) =
+                                                state.gspace_modal.installing.as_mut()
+                                                && inst.module_name == module_name
+                                            {
+                                                inst.stage = GSpaceInstallStage::Failed(err);
+                                            }
+                                        }
                                     }
+                                    // Installed state/version changed on disk.
+                                    state.gspace_modal.module_cache.clear();
                                 }
                             }
+                            GSpaceEvent::Uninstalled(module_name, res) => match res {
+                                Ok(()) => {
+                                    if let Some(spec) = gspace_ui::GSPACE_MODULES
+                                        .iter()
+                                        .find(|m| m.name == module_name)
+                                    {
+                                        if spec.is_mcp
+                                            && state
+                                                .config
+                                                .mcp
+                                                .servers
+                                                .remove(module_name.as_str())
+                                                .is_some()
+                                        {
+                                            let _ =
+                                                state.config.save_to_path(&state.paths.config_file());
+                                            spawn_mcp_configure(&state, &mcp_tx);
+                                        }
+                                        if spec.name == "g-hub" {
+                                            tokio::task::spawn_blocking(|| {
+                                                remove_desktop_shortcut("g-hub")
+                                            });
+                                        }
+                                    }
+                                    state.push_system_notice(format!(
+                                        "Uninstalled `{module_name}` from g-space."
+                                    ));
+                                    state.gspace_modal.module_cache.clear();
+                                }
+                                Err(err) => {
+                                    state.push_system_notice(format!(
+                                        "Failed uninstalling `{module_name}`: {err}"
+                                    ));
+                                }
+                            },
                         }
                         terminal.draw(|frame| ui::render(frame, &mut state))?;
                         dirty_render = false;
@@ -511,20 +608,35 @@ pub async fn run_tui(
                                     terminal.draw(|frame| ui::render(frame, &mut state))?;
                                     dirty_render = false;
                                     last_draw = tokio::time::Instant::now();
-                                } else if let Some(target) = apply_downloaded_update_and_prepare_restart(
-                                    &mut state,
-                                    &mut terminal,
-                                    release,
-                                    tmp_path,
-                                ) {
-                                    relaunch_after_exit = Some(target);
-                                    break;
+                                } else {
+                                    update_install_pending = true;
+                                    apply_downloaded_update_and_prepare_restart(
+                                        &mut state,
+                                        &mut terminal,
+                                        release,
+                                        tmp_path,
+                                        &update_tx,
+                                    );
                                 }
                             }
                             UpdateEvent::DownloadFailed { tag, err } => {
                                 state.status_notice = "Ready".into();
                                 state.push_system_notice(format!(
                                     "Auto-update to {tag} failed: {err}"
+                                ));
+                                terminal.draw(|frame| ui::render(frame, &mut state))?;
+                                dirty_render = false;
+                                last_draw = tokio::time::Instant::now();
+                            }
+                            UpdateEvent::InstallReady { exe, tag, relaunch_args } => {
+                                relaunch_after_exit = Some((exe, tag, relaunch_args));
+                                break;
+                            }
+                            UpdateEvent::InstallFailed { tag, err } => {
+                                update_install_pending = false;
+                                state.status_notice = "Ready".into();
+                                state.push_system_notice(format!(
+                                    "Failed to install update {tag}: {err}"
                                 ));
                                 terminal.draw(|frame| ui::render(frame, &mut state))?;
                                 dirty_render = false;
@@ -634,24 +746,51 @@ pub async fn run_tui(
 
                     if !state.is_streaming {
                         if let Some((release, tmp_path)) = deferred_update.take() {
-                            if let Some(target) = apply_downloaded_update_and_prepare_restart(
+                            update_install_pending = true;
+                            apply_downloaded_update_and_prepare_restart(
                                 &mut state,
                                 &mut terminal,
                                 release,
                                 tmp_path,
-                            ) {
-                                relaunch_after_exit = Some(target);
-                                break;
-                            }
-                        } else if active_agent.is_none()
-                            && let Some(action) = state.take_next_queued_prompt()
-                        {
-                            let _ = dispatch_submit_action_from_queue(
-                                action,
-                                &mut state,
-                                &mut active_agent,
-                                &http_pool,
+                                &update_tx,
                             );
+                        } else if active_agent.is_none()
+                            && !update_install_pending
+                            && !state.queued_prompts.is_empty()
+                        {
+                            // Preserve any draft the user was typing while the
+                            // last stream finished; the queued prompt only
+                            // borrows the composer for its submission.
+                            let draft = state.composer.text.clone();
+                            state.take_next_queued_prompt();
+                            match submit_and_start_agent(&mut state, &mut active_agent, &http_pool)
+                                .await
+                            {
+                                SubmitOutcome::Quit => break,
+                                SubmitOutcome::OpenPicker(profile) => {
+                                    ensure_catalog_loaded(
+                                        &profile,
+                                        &mut state,
+                                        &http_pool,
+                                        &catalog_tx,
+                                        false,
+                                    );
+                                }
+                                SubmitOutcome::OpenMcp => {
+                                    let snaps = state.mcp.snapshots().await;
+                                    state.mcp_modal.open_with(snaps);
+                                }
+                                SubmitOutcome::CheckForUpdates => {
+                                    state.push_system_notice(
+                                        "Checking GitHub for newer releases...",
+                                    );
+                                    spawn_update_check(&http_pool, &update_tx, true);
+                                }
+                                SubmitOutcome::Handled => {}
+                            }
+                            if !draft.trim().is_empty() {
+                                state.composer.set(draft);
+                            }
                         }
                     }
                 }
@@ -674,13 +813,16 @@ pub async fn run_tui(
                 _ = frame_flush.tick(), if dirty_render => {
                     if state.mouse_capture_enabled != last_mouse_capture {
                         last_mouse_capture = state.mouse_capture_enabled;
-                        let mut out = io::stdout();
+                        let mut esc = Vec::new();
                         if last_mouse_capture {
-                            let _ = execute!(out, EnableMouseCapture);
+                            let _ = execute!(esc, EnableMouseCapture);
                         } else {
-                            let _ = execute!(out, DisableMouseCapture);
+                            let _ = execute!(esc, DisableMouseCapture);
                         }
-                        let _ = out.flush();
+                        // Route the escapes through the render writer thread so
+                        // they never interleave with in-flight frame chunks.
+                        let _ = render_tx.send(RenderMsg::Chunk(esc));
+                        let _ = render_tx.send(RenderMsg::Flush);
                     }
                     terminal.draw(|frame| ui::render(frame, &mut state))?;
                     dirty_render = false;
@@ -953,7 +1095,7 @@ async fn handle_terminal_event(
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
     mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
-    gspace_tx: &mpsc::UnboundedSender<(String, GSpaceInstallStage)>,
+    gspace_tx: &mpsc::UnboundedSender<GSpaceEvent>,
 ) -> (bool, bool) {
     match event {
         Event::Key(key) => {
@@ -1195,7 +1337,7 @@ async fn handle_terminal_event(
                         (false, true)
                     }
                     Some(ClickAction::GSpaceUninstall(idx)) => {
-                        trigger_gspace_uninstall(idx, state, mcp_tx);
+                        trigger_gspace_uninstall(idx, state, gspace_tx);
                         (false, true)
                     }
                     Some(ClickAction::RemoveQueued(idx)) => {
@@ -1346,7 +1488,7 @@ async fn handle_key_event(
     key_test_tx: &mpsc::UnboundedSender<(String, Result<usize, String>)>,
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
     mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
-    gspace_tx: &mpsc::UnboundedSender<(String, GSpaceInstallStage)>,
+    gspace_tx: &mpsc::UnboundedSender<GSpaceEvent>,
 ) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
@@ -1457,7 +1599,7 @@ async fn handle_key_event(
             }
             KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
                 let idx = state.gspace_modal.selected_idx;
-                trigger_gspace_uninstall(idx, state, mcp_tx);
+                trigger_gspace_uninstall(idx, state, gspace_tx);
             }
             _ => {}
         }
@@ -1627,7 +1769,17 @@ async fn handle_key_event(
         return false;
     }
     if ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
-        state.toggle_secret_mode();
+        if state.is_streaming {
+            // Mirror `/secret` while streaming: queue the toggle so it runs
+            // after the stream finishes instead of clearing the in-flight reply.
+            state.queued_prompts.push_back("/secret".into());
+            state.status_notice = format!(
+                "Queued ({} pending · F2 / Ctrl+Enter force-sends)",
+                state.queued_prompts.len()
+            );
+        } else {
+            state.toggle_secret_mode();
+        }
         return false;
     }
     if ctrl && matches!(key.code, KeyCode::Char('l') | KeyCode::Char('L')) {
@@ -1909,60 +2061,6 @@ enum SubmitOutcome {
     OpenMcp,
     CheckForUpdates,
     Handled,
-}
-
-fn dispatch_submit_action_from_queue(
-    action: SubmitAction,
-    state: &mut AppState,
-    active_agent: &mut Option<ActiveAgent>,
-    http_pool: &HttpPool,
-) -> SubmitOutcome {
-    if let SubmitAction::StartAgent {
-        profile_name,
-        profile,
-        api_key,
-        model,
-        cwd,
-        history,
-        system_prompt,
-    } = action
-    {
-        let provider: Arc<dyn g_code_core::LlmProvider> =
-            Arc::from(build_provider(profile_name, http_pool, profile, api_key));
-        let (tx, rx) = mpsc::unbounded_channel();
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let mut agent_cfg = AgentConfig::new(model, system_prompt);
-        agent_cfg.max_steps = state.config.max_steps;
-        agent_cfg.chat_only = state.chat_mode;
-        agent_cfg.global_skills_dir = Some(state.paths.skills_dir());
-        agent_cfg.mcp_manager = Some(Arc::clone(&state.mcp));
-        agent_cfg.http_pool = Some(http_pool.clone());
-        agent_cfg.web_search = WebSearchConfig::resolve_with_settings(
-            &state.config.web_search,
-            &state.dotenv,
-            &state.auth,
-        );
-        agent_cfg.todos = state.todos.clone();
-        agent_cfg.hooks = state.config.hooks.clone();
-        let policy = Arc::clone(&state.policy);
-        let services = Arc::clone(&state.services);
-        tokio::spawn(run_agent_loop(
-            provider,
-            cwd,
-            agent_cfg,
-            history,
-            policy,
-            services,
-            tx,
-            cancel_rx,
-        ));
-        *active_agent = Some(ActiveAgent {
-            rx,
-            cancel_tx,
-            is_compaction: false,
-        });
-    }
-    SubmitOutcome::Handled
 }
 
 async fn submit_and_start_agent(
@@ -2429,7 +2527,7 @@ fn create_desktop_shortcut(name: &str, exe_path: &std::path::Path) -> bool {
          $s.IconLocation='{target},0';\
          $s.Save()"
     );
-    std::process::Command::new("powershell")
+    std::process::Command::new(g_code_core::sysbin::resolve("powershell"))
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2453,7 +2551,7 @@ fn remove_desktop_shortcut(name: &str) {
         "$lnk=Join-Path ([Environment]::GetFolderPath('Desktop')) '{safe_name}.lnk';\
          if (Test-Path $lnk) {{ Remove-Item $lnk -Force -ErrorAction SilentlyContinue }}"
     );
-    let _ = std::process::Command::new("powershell")
+    let _ = std::process::Command::new(g_code_core::sysbin::resolve("powershell"))
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2468,26 +2566,25 @@ fn remove_desktop_shortcut(_name: &str) {}
 fn trigger_gspace_uninstall(
     module_idx: usize,
     state: &mut AppState,
-    mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
+    gspace_tx: &mpsc::UnboundedSender<GSpaceEvent>,
 ) {
     let Some(spec) = gspace_ui::GSPACE_MODULES.get(module_idx) else {
         return;
     };
     let dir = state.paths.gspace_module_dir(spec.name);
-    if dir.exists()
-        && let Err(err) = std::fs::remove_dir_all(&dir)
-    {
-        state.push_system_notice(format!("Failed uninstalling `{}`: {err}", spec.name));
-        return;
-    }
-    if spec.is_mcp && state.config.mcp.servers.remove(spec.name).is_some() {
-        let _ = state.config.save_to_path(&state.paths.config_file());
-        spawn_mcp_configure(state, mcp_tx);
-    }
-    if spec.name == "g-hub" {
-        tokio::task::spawn_blocking(|| remove_desktop_shortcut("g-hub"));
-    }
-    state.push_system_notice(format!("Uninstalled `{}` from g-space.", spec.name));
+    let module_name = spec.name.to_string();
+    let tx = gspace_tx.clone();
+    state.push_system_notice(format!("Removing `{module_name}` from g-space..."));
+    // Recursive directory deletes can be slow (AV scans, network disks) —
+    // never block the UI thread on them.
+    tokio::task::spawn_blocking(move || {
+        let res = if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|err| err.to_string())
+        } else {
+            Ok(())
+        };
+        let _ = tx.send(GSpaceEvent::Uninstalled(module_name, res));
+    });
 }
 
 fn enable_gmodule_mcp(
@@ -2534,7 +2631,7 @@ fn trigger_gspace_install(
     state: &mut AppState,
     http_pool: &HttpPool,
     mcp_tx: &mpsc::UnboundedSender<Vec<McpServerSnapshot>>,
-    gspace_tx: &mpsc::UnboundedSender<(String, GSpaceInstallStage)>,
+    gspace_tx: &mpsc::UnboundedSender<GSpaceEvent>,
 ) {
     let Some(spec) = gspace_ui::GSPACE_MODULES.get(module_idx) else {
         return;
@@ -2565,17 +2662,26 @@ fn trigger_gspace_install(
             &module_name,
             Some(DEFAULT_RELEASE_REPO),
             move |stage| {
-                let _ = tx_stage.send((name_stage.clone(), stage));
+                let _ = tx_stage.send(GSpaceEvent::InstallStage(name_stage.clone(), stage));
             },
         )
         .await;
         match res {
             Ok(bin_path) => {
-                let _ = tx.send((module_name.clone(), GSpaceInstallStage::EnablingMcp));
-                let _ = tx.send((module_name, GSpaceInstallStage::Done { bin_path }));
+                let _ = tx.send(GSpaceEvent::InstallStage(
+                    module_name.clone(),
+                    GSpaceInstallStage::EnablingMcp,
+                ));
+                let _ = tx.send(GSpaceEvent::InstallStage(
+                    module_name,
+                    GSpaceInstallStage::Done { bin_path },
+                ));
             }
             Err(err) => {
-                let _ = tx.send((module_name, GSpaceInstallStage::Failed(err)));
+                let _ = tx.send(GSpaceEvent::InstallStage(
+                    module_name,
+                    GSpaceInstallStage::Failed(err),
+                ));
             }
         }
     });
@@ -3018,6 +3124,27 @@ fn spawn_gspace_auto_update(pool: &HttpPool, paths: AppPaths) {
     });
 }
 
+/// Reads the opt-in `auto_update_modules` top-level boolean from `config.toml`.
+/// Defaults to `false`: g-space module auto-updates only run with explicit user
+/// consent. (`AppConfig` in g-code-core has no such field yet, so the flag is
+/// read straight from the file until core owns the setting.)
+fn gspace_auto_updates_enabled(paths: &AppPaths) -> bool {
+    let Ok(raw) = std::fs::read_to_string(paths.config_file()) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            return false;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            return false;
+        };
+        key.trim() == "auto_update_modules"
+            && matches!(val.trim().trim_matches(['"', '\'']), "true" | "1" | "yes")
+    })
+}
+
 fn spawn_update_check(
     http_pool: &HttpPool,
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
@@ -3104,39 +3231,42 @@ fn apply_downloaded_update_and_prepare_restart(
     terminal: &mut Terminal<CrosstermBackend<ChannelStdout>>,
     release: ReleaseInfo,
     tmp_path: PathBuf,
-) -> Option<(PathBuf, String, Vec<OsString>)> {
-    let res = install_downloaded_binary(&tmp_path, &state.paths);
-    let _ = std::fs::remove_file(&tmp_path);
+    update_tx: &mpsc::UnboundedSender<UpdateEvent>,
+) {
+    let tag = release.tag_name.clone();
+    state.status_notice = format!("Installing {tag} — restarting...");
+    state.push_system_notice(format!("Installing {tag} — restarting g-code..."));
+    let _ = terminal.draw(|frame| ui::render(frame, state));
 
-    match res {
-        Ok(exe) => {
-            let _ = save_release_notes_after_update(
-                &state.paths.pending_release_notes_file(),
-                &state.paths.last_release_notes_file(),
-                version(),
-                &release,
-            );
-            let relaunch_args = build_relaunch_args(state);
-            state.status_notice = format!("Installed {} — restarting...", release.tag_name);
-            state.push_system_notice(format!(
-                "Installed {} ({}). Restarting g-code...",
-                release.tag_name,
-                exe.display(),
-            ));
-            let _ = terminal.draw(|frame| ui::render(frame, state));
-            std::thread::sleep(Duration::from_millis(450));
-            Some((exe, release.tag_name, relaunch_args))
+    // The multi-megabyte copy (plus a short settle delay) runs on a blocking
+    // thread; the UI stays responsive until the restart event arrives.
+    let paths = state.paths.clone();
+    let relaunch_args = build_relaunch_args(state);
+    let tx = update_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = install_downloaded_binary(&tmp_path, &paths);
+        let _ = std::fs::remove_file(&tmp_path);
+        match res {
+            Ok(exe) => {
+                let _ = save_release_notes_after_update(
+                    &paths.pending_release_notes_file(),
+                    &paths.last_release_notes_file(),
+                    version(),
+                    &release,
+                );
+                // Give the terminal a beat to flush the notice before relaunching.
+                std::thread::sleep(Duration::from_millis(450));
+                let _ = tx.send(UpdateEvent::InstallReady {
+                    exe,
+                    tag,
+                    relaunch_args,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UpdateEvent::InstallFailed { tag, err: err.to_string() });
+            }
         }
-        Err(err) => {
-            state.status_notice = "Ready".into();
-            state.push_system_notice(format!(
-                "Failed to install update {}: {err}",
-                release.tag_name
-            ));
-            let _ = terminal.draw(|frame| ui::render(frame, state));
-            None
-        }
-    }
+    });
 }
 
 fn sanitize_burst_event(
@@ -3171,7 +3301,10 @@ fn sanitize_burst_event(
                 let rapid_burst = *burst_chars >= 2
                     && last_char_at
                         .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_millis(10));
-                let modified = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+                // Only SHIFT counts as "modified": Alt+Enter and Ctrl+Enter are
+                // force-send shortcuts while streaming and must pass through
+                // untouched (see the KeyCode::Enter ALT|CONTROL arm).
+                let modified = key.modifiers.intersects(KeyModifiers::SHIFT);
                 if has_more_paste_keys || rapid_burst || modified {
                     *last_char_at = Some(now);
                     return Event::Key(KeyEvent::new_with_kind(
@@ -3642,6 +3775,14 @@ mod tests {
             sanitize_burst_event(&enter, &[], &mut 0, &mut None, now),
             enter
         );
+
+        // Alt+Enter must pass through untouched so the Alt+Enter force-send arm
+        // (submit while streaming) can actually fire.
+        let alt_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(
+            sanitize_burst_event(&alt_enter, &[], &mut 0, &mut None, now),
+            alt_enter
+        );
     }
 
     #[test]
@@ -3659,7 +3800,10 @@ mod tests {
             &TuiLaunchOptions::default(),
         );
 
-        // Fresh chat preserves active provider:model
+        // Fresh chat preserves the active provider:model target. Fresh installs
+        // keep the profile empty, so pin one explicitly for this check.
+        state.active_profile = "nvidia".into();
+        state.active_model = "nvidia/nemotron-3.5-super-vl-120b-a12b".into();
         assert_eq!(
             build_relaunch_args(&state),
             vec![OsString::from(format!(

@@ -336,7 +336,11 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 #[cfg(target_os = "windows")]
 fn update_windows_user_path(dir: &Path, add: bool) -> io::Result<bool> {
-    let current = read_windows_user_path().unwrap_or_default();
+    // Never proceed from an unknown base: reg-adding on top of an empty PATH would clobber
+    // the user's PATH down to only the g-code entry.
+    let current = read_windows_user_path().ok_or_else(|| {
+        io::Error::other("failed reading current user PATH from HKCU\\Environment; refusing to update it")
+    })?;
     let updated = if add {
         let Some(next) = add_to_path_value(&current, dir) else {
             return Ok(false);
@@ -350,7 +354,7 @@ fn update_windows_user_path(dir: &Path, add: bool) -> io::Result<bool> {
         next
     };
 
-    let status = Command::new("reg")
+    let status = Command::new(crate::sysbin::resolve("reg"))
         .args([
             "add",
             r"HKCU\Environment",
@@ -368,7 +372,7 @@ fn update_windows_user_path(dir: &Path, add: bool) -> io::Result<bool> {
         return Err(io::Error::other("failed to update HKCU\\Environment\\Path"));
     }
 
-    let _ = Command::new("powershell")
+    let _ = Command::new(crate::sysbin::resolve("powershell"))
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -423,7 +427,7 @@ fn files_identical(a: &Path, b: &Path) -> bool {
 
 #[cfg(target_os = "windows")]
 fn read_windows_user_path() -> Option<String> {
-    let out = Command::new("reg")
+    let out = Command::new(crate::sysbin::resolve("reg"))
         .args(["query", r"HKCU\Environment", "/v", "Path"])
         .output()
         .ok()?;

@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -150,12 +151,18 @@ impl LoadedSession {
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     dir: PathBuf,
+    /// Serializes appends across all clones of this store (Arc-shared) so concurrent
+    /// writers cannot interleave records in the same `.jsonl` file.
+    append_lock: Arc<Mutex<()>>,
 }
 
 impl SessionStore {
     /// Creates a store rooted at `dir`.
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            append_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -266,12 +273,14 @@ impl SessionStore {
         Ok(now)
     }
 
-    /// Appends a rich canonical [`Message`] (including tool calls or tool results) to a session.
+    /// Appends a rich canonical [`Message`] (including tool calls, tool results, or images) to a session.
     pub fn append_message(&self, session_id: &str, msg: &Message) -> io::Result<u64> {
-        let has_tools = msg.content.iter().any(|b| {
+        let has_rich_blocks = msg.content.iter().any(|b| {
             matches!(
                 b,
-                ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. }
+                ContentBlock::ToolCall { .. }
+                    | ContentBlock::ToolResult { .. }
+                    | ContentBlock::Image { .. }
             )
         });
         let thinking = msg
@@ -292,7 +301,7 @@ impl SessionStore {
                 role: msg.role.clone(),
                 thinking,
                 content,
-                blocks: if has_tools {
+                blocks: if has_rich_blocks {
                     msg.content.clone()
                 } else {
                     Vec::new()
@@ -334,14 +343,20 @@ impl SessionStore {
         let mut todos: Vec<crate::todo::TodoItem> = Vec::new();
         let mut checkpoints: Vec<(Option<String>, usize, usize)> = Vec::new();
 
-        for line_res in reader.lines() {
+        for (line_idx, line_res) in reader.lines().enumerate() {
             let line = line_res?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let Ok(record) = serde_json::from_str::<SessionRecord>(trimmed) else {
-                // Tolerate a truncated trailing line after an abrupt crash.
+                // Tolerate a truncated trailing line after an abrupt crash, but surface it
+                // so corruption does not silently swallow conversation turns.
+                eprintln!(
+                    "warning: session file {}:{}: skipping unparseable JSONL line",
+                    self.session_path(session_id).display(),
+                    line_idx + 1
+                );
                 continue;
             };
             match record {
@@ -496,13 +511,18 @@ impl SessionStore {
     }
 
     fn append_record(&self, session_id: &str, record: &SessionRecord) -> io::Result<()> {
+        let json = serde_json::to_string(record).map_err(io::Error::other)?;
+        // Build the full record as one atomic unit (json + newline) so a concurrent
+        // writer can never interleave mid-line, then hold the store-wide append lock.
+        let mut line = json;
+        line.push('\n');
+        let _append_guard = self.append_lock.lock().unwrap_or_else(|e| e.into_inner());
         fs::create_dir_all(&self.dir)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.session_path(session_id))?;
-        let json = serde_json::to_string(record).map_err(io::Error::other)?;
-        writeln!(file, "{json}")?;
+        file.write_all(line.as_bytes())?;
         file.flush()
     }
 }
@@ -787,6 +807,28 @@ mod tests {
         let latest = store.latest_session().unwrap().unwrap();
         assert_eq!(latest.id, newer.id);
         assert_eq!(latest.cwd, "/other-proj");
+
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn roundtrips_user_image_blocks_in_jsonl() {
+        let store = temp_store("image_blocks");
+        let meta = store
+            .create_session("Show a chart", "/work", "anthropic", "claude-sonnet-4-6")
+            .unwrap();
+
+        let user_msg = Message::user_with_images(
+            "Render this diagram",
+            vec![("image/png".into(), "aGVsbG8=".into(), None)],
+        );
+        store.append_message(&meta.id, &user_msg).unwrap();
+
+        let loaded = store.load_session(&meta.id).unwrap();
+        let msgs = loaded.to_messages();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0], user_msg);
+        assert!(matches!(msgs[0].content[1], ContentBlock::Image { .. }));
 
         let _ = fs::remove_dir_all(store.dir());
     }

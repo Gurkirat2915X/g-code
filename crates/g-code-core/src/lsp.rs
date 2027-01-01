@@ -154,7 +154,7 @@ fn query_stdio_lsp(
     let root_uri = path_to_file_uri(cwd);
     let file_uri = path_to_file_uri(file_path);
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(crate::sysbin::resolve(bin));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

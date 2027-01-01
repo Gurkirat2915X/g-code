@@ -16,6 +16,7 @@ pub struct SubagentsModalState {
     pub open: bool,
     pub selected_idx: usize,
     pub detail_scroll: u16,
+    pub detail_max_scroll: u16,
     pub modal_rect: Option<Rect>,
     pub close_rect: Option<Rect>,
     pub row_rects: Vec<(Rect, usize)>,
@@ -51,7 +52,10 @@ impl SubagentsModalState {
     }
 
     pub fn scroll_detail_down(&mut self, lines: u16) {
-        self.detail_scroll = self.detail_scroll.saturating_add(lines);
+        self.detail_scroll = self
+            .detail_scroll
+            .saturating_add(lines)
+            .min(self.detail_max_scroll);
     }
 
     pub fn clamp(&mut self, len: usize) {
@@ -273,7 +277,7 @@ fn render_agent_list(
 fn render_agent_detail(
     frame: &mut Frame,
     area: Rect,
-    modal: &SubagentsModalState,
+    modal: &mut SubagentsModalState,
     sel: &SubagentSnapshot,
     theme: &Theme,
 ) {
@@ -364,6 +368,14 @@ fn render_agent_detail(
             format!("  {p_line}"),
             Style::default().fg(theme.text),
         )));
+    }
+
+    // Clamp scrolling to the actual content length so the pane never runs past
+    // the end into blank space (mirrors the release-notes modal pattern).
+    let (total_rows, _) = crate::ui::measure_wrapped_lines(&lines, area.width.max(1) as usize);
+    modal.detail_max_scroll = total_rows.saturating_sub(area.height);
+    if modal.detail_scroll > modal.detail_max_scroll {
+        modal.detail_scroll = modal.detail_max_scroll;
     }
 
     frame.render_widget(

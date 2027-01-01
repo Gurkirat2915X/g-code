@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -135,6 +135,23 @@ pub fn local_data_dir() -> PathBuf {
     base
 }
 
+/// Install/uninstall gate: with %LOCALAPPDATA% unset the base falls back to
+/// `.`, which would create/delete directories relative to the CWD. Refuse
+/// to mutate anything in that environment.
+fn ensure_install_base() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_none()
+        {
+            return Err("Cannot determine install directory: %LOCALAPPDATA% is not set.".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn roaming_config_dir() -> PathBuf {
     let base = std::env::var("APPDATA")
         .ok()
@@ -199,12 +216,38 @@ fn read_exe_version(exe: &Path) -> Option<String> {
         .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let ver = text
-        .split_whitespace()
-        .find(|w| w.trim_start_matches('v').chars().next().is_some_and(|c| c.is_ascii_digit()))?;
-    Some(format!("v{}", ver.trim_start_matches('v')))
+    let mut child = cmd.spawn().ok()?;
+    // A hung old binary must never wedge the wizard: bound the probe and kill.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut text = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut text);
+                }
+                let ver = text
+                    .split_whitespace()
+                    .find(|w| w.trim_start_matches('v').chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+                return Some(format!("v{}", ver.trim_start_matches('v')));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
 }
 
 pub fn version_is_newer(remote: &str, local: &str) -> bool {
@@ -243,13 +286,13 @@ struct GhAsset {
 
 pub fn fetch_catalog() -> Result<RemoteCatalog, String> {
     let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases?per_page=10");
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(qualified_sys_bin("curl.exe"));
     cmd.args([
         "-fsSL",
         "--max-time",
         "20",
         "-H",
-        "User-Agent: g-code-setup/0.4.8",
+        "User-Agent: g-code-setup/0.4.10",
         "-H",
         "Accept: application/vnd.github+json",
         &url,
@@ -351,6 +394,7 @@ fn exec_apply(
     catalog_opt: Option<RemoteCatalog>,
     progress: &Arc<Mutex<OpProgress>>,
 ) -> Result<(), String> {
+    ensure_install_base()?;
     let catalog = match catalog_opt {
         Some(c) => c,
         None => {
@@ -475,6 +519,16 @@ fn install_component(
         let Some((tag, asset)) = catalog.find_asset(asset_name) else {
             return Err(format!("Asset `{asset_name}` not found in GitHub releases."));
         };
+        // Integrity gate: the release must publish a verifiable checksum
+        // (a `<asset>.sha256` sibling, or the release's `SHA256SUMS.txt`).
+        let Some((_, cs)) = catalog
+            .find_asset(&format!("{asset_name}.sha256"))
+            .or_else(|| catalog.find_asset("SHA256SUMS.txt"))
+        else {
+            return Err(format!(
+                "Release {tag} publishes no checksum for `{asset_name}` — refusing to install."
+            ));
+        };
         let sub_base = base_frac + idx as f32 * per_asset;
         set_step(progress, &format!("Downloading {asset_name} ({tag})…"), sub_base);
         log_msg(progress, format!("Downloading {asset_name} from {tag}…"));
@@ -483,7 +537,20 @@ fn install_component(
         let tmp_path = dest_dir.join(format!("{asset_name}.download"));
         download_file(&asset.url, asset.size, &tmp_path, progress, sub_base, per_asset * 0.85)?;
 
+        let cs_tmp = dest_dir.join(format!("{asset_name}.sha256.download"));
+        download_file(&cs.url, cs.size, &cs_tmp, progress, sub_base, 0.0)?;
+        let cs_raw = fs::read_to_string(&cs_tmp)
+            .map_err(|e| format!("Reading checksum for {asset_name} failed: {e}"))?;
+        let _ = fs::remove_file(&cs_tmp);
+        let expected = parse_expected_sha256(&cs_raw, asset_name).ok_or_else(|| {
+            format!("Checksum for `{asset_name}` is malformed — refusing to install.")
+        })?;
         let sha = sha256_file(&tmp_path)?;
+        if !sha.eq_ignore_ascii_case(&expected) {
+            return Err(format!(
+                "SHA-256 mismatch for {asset_name}: expected {expected}, got {sha} — refusing to install."
+            ));
+        }
         log_msg(progress, format!("Verified {asset_name} (sha256: {}…)", &sha[..10]));
 
         swap_file_safely(&tmp_path, &dest_path)?;
@@ -507,13 +574,13 @@ fn download_file(
     base_frac: f32,
     span_frac: f32,
 ) -> Result<(), String> {
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(qualified_sys_bin("curl.exe"));
     cmd.args([
         "-fsSL",
         "--max-time",
         "180",
         "-H",
-        "User-Agent: g-code-setup/0.4.8",
+        "User-Agent: g-code-setup/0.4.10",
         "-o",
         &tmp_path.to_string_lossy(),
         url,
@@ -572,24 +639,65 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn swap_file_safely(tmp: &Path, dest: &Path) -> Result<(), String> {
-    if dest.exists() {
-        if fs::remove_file(dest).is_err() {
-            let ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let old = dest.with_file_name(format!(
-                "{}.old.{}.{}",
-                dest.file_name().unwrap_or_default().to_string_lossy(),
-                std::process::id(),
-                ms
-            ));
-            fs::rename(dest, &old)
-                .map_err(|e| format!("File `{}` is locked and could not be rotated: {e}", dest.display()))?;
+/// Extracts the expected digest for `asset_name` from a downloaded checksum
+/// file — `SHA256SUMS.txt`-style `HASH  name` lines, or a bare `.sha256` file.
+fn parse_expected_sha256(raw: &str, asset_name: &str) -> Option<String> {
+    let raw = raw.trim_start_matches('\u{feff}');
+    for line in raw.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(digest) =
+            tokens.find(|t| t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        // `HASH  name` lines must name this asset; a bare digest has no name.
+        if line.contains(asset_name) || tokens.next().is_none() {
+            return Some(digest.to_ascii_lowercase());
         }
     }
-    fs::rename(tmp, dest).map_err(|e| format!("Failed installing {}: {e}", dest.display()))
+    None
+}
+
+fn swap_file_safely(tmp: &Path, dest: &Path) -> Result<(), String> {
+    // `.old`-rotation swap (matches the self-updater): never leave the machine
+    // without a binary — dest is renamed aside before the new file moves in.
+    let rotated = if dest.exists() {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let old = dest.with_file_name(format!(
+            "{}.old.{}.{}",
+            dest.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            ms
+        ));
+        match fs::rename(dest, &old) {
+            Ok(()) => Some(old),
+            // Dest vanished mid-swap — treat it as absent and install fresh.
+            Err(_) if !dest.exists() => None,
+            Err(e) => {
+                return Err(format!(
+                    "File `{}` is locked and could not be rotated: {e}",
+                    dest.display()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(e) = fs::rename(tmp, dest) {
+        // Put the old binary back so a failed install is never destructive.
+        if let Some(old) = &rotated {
+            let _ = fs::rename(old, dest);
+        }
+        return Err(format!("Failed installing {}: {e}", dest.display()));
+    }
+    if let Some(old) = &rotated {
+        // Best-effort cleanup; leftover `.old.*` files are swept next run.
+        let _ = fs::remove_file(old);
+    }
+    Ok(())
 }
 
 fn sweep_old_files(dir: &Path) {
@@ -605,6 +713,7 @@ fn sweep_old_files(dir: &Path) {
 }
 
 fn exec_uninstall(plan: &InstallPlan, progress: &Arc<Mutex<OpProgress>>) -> Result<(), String> {
+    ensure_install_base()?;
     set_step(progress, "Stopping running processes…", 0.15);
     stop_process("g-hub.exe");
     stop_process("g-code-browser.exe");
@@ -635,8 +744,25 @@ fn exec_uninstall(plan: &InstallPlan, progress: &Arc<Mutex<OpProgress>>) -> Resu
 // Windows helpers: Process stop, PATH, OneDrive-safe Desktop shortcuts
 // ---------------------------------------------------------------------------
 
+/// Qualifies a Windows system binary to an absolute System32 path so
+/// `CreateProcess` never searches the CWD — a bare name would let a planted
+/// `<name>.exe` in the folder the wizard was started in execute instead.
+/// Falls back to the bare file name (with a warning) when the path is missing.
+fn qualified_sys_bin(rel: &str) -> String {
+    let sys32 = std::env::var("SystemRoot")
+        .map(|root| format!("{root}\\System32"))
+        .unwrap_or_else(|_| "C:\\Windows\\System32".to_string());
+    let candidate = format!("{sys32}\\{rel}");
+    if Path::new(&candidate).is_file() {
+        candidate
+    } else {
+        eprintln!("warning: `{candidate}` not found; falling back to bare `{rel}`");
+        rel.rsplit('\\').next().unwrap_or(rel).to_string()
+    }
+}
+
 fn stop_process(image_name: &str) {
-    let mut cmd = Command::new("taskkill");
+    let mut cmd = Command::new(qualified_sys_bin("taskkill.exe"));
     cmd.args(["/IM", image_name, "/F", "/T"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -647,7 +773,7 @@ fn stop_process(image_name: &str) {
 }
 
 fn run_ps(script: &str) -> Result<(), String> {
-    let mut cmd = Command::new("powershell");
+    let mut cmd = Command::new(qualified_sys_bin(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -665,13 +791,17 @@ fn run_ps(script: &str) -> Result<(), String> {
 fn add_dir_to_user_path(dir: &Path) -> Result<(), String> {
     let dir_s = dir.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "$d = '{dir_s}'; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
-         if (-not $p) {{ $p = '' }}; \
+        "$d = '{dir_s}'; \
+         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
+         if ($null -eq $key) {{ Write-Error 'Could not open the user PATH registry key.'; exit 3 }}; \
+         $p = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
          $parts = $p -split ';' | Where-Object {{ $_ -ne '' }}; \
          if (-not ($parts | Where-Object {{ $_.TrimEnd('\\') -ieq $d.TrimEnd('\\') }})) {{ \
-           $new = ($parts + $d) -join ';'; \
-           [Environment]::SetEnvironmentVariable('Path', $new, 'User') \
-         }}"
+           $base = $p.TrimEnd(';'); \
+           $new = if ($base -eq '') {{ $d }} else {{ \"$base;$d\" }}; \
+           $key.SetValue('Path', $new, [Microsoft.Win32.RegistryValueKind]::ExpandString) \
+         }}; \
+         $key.Close()"
     );
     run_ps(&script)
 }
@@ -679,11 +809,15 @@ fn add_dir_to_user_path(dir: &Path) -> Result<(), String> {
 fn remove_dir_from_user_path(dir: &Path) -> Result<(), String> {
     let dir_s = dir.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "$d = '{dir_s}'.TrimEnd('\\'); $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+        "$d = '{dir_s}'.TrimEnd('\\'); \
+         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
+         if ($null -eq $key) {{ Write-Error 'Could not open the user PATH registry key.'; exit 3 }}; \
+         $p = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
          if ($p) {{ \
            $parts = $p -split ';' | Where-Object {{ $_ -ne '' -and $_.TrimEnd('\\') -ine $d }}; \
-           [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User') \
-         }}"
+           $key.SetValue('Path', ($parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString) \
+         }}; \
+         $key.Close()"
     );
     run_ps(&script)
 }
@@ -723,21 +857,46 @@ fn remove_desktop_shortcut(link_name: &str) {
     let _ = run_ps(&script);
 }
 
+/// True when the parsed config can host `[mcp.servers]`: the root is a table
+/// and any pre-existing `mcp` / `mcp.servers` values are tables too.
+fn mcp_shape_ok(doc: &toml::Value) -> bool {
+    doc.as_table().is_some()
+        && doc.get("mcp").map_or(true, |m| {
+            m.as_table().is_some()
+                && m.get("servers").map_or(true, |s| s.as_table().is_some())
+        })
+}
+
 fn register_browser_mcp(exe: &Path) {
     let cfg_path = roaming_config_dir().join("config.toml");
     let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
     let mut doc: toml::Value = raw.parse().unwrap_or_else(|_| toml::Value::Table(Default::default()));
-    let root = doc.as_table_mut().unwrap();
-    let mcp = root
+
+    // A corrupt or scalar config (`mcp = "x"`) parses but is not table-shaped;
+    // previously that panicked the worker thread. Back it up and register into
+    // a fresh document instead.
+    if !mcp_shape_ok(&doc) {
+        let bak = roaming_config_dir().join("config.toml.bak");
+        let _ = fs::remove_file(&bak);
+        let _ = fs::rename(&cfg_path, &bak);
+        doc = toml::Value::Table(Default::default());
+    }
+
+    let Some(root) = doc.as_table_mut() else { return };
+    let Some(mcp) = root
         .entry("mcp")
         .or_insert_with(|| toml::Value::Table(Default::default()))
         .as_table_mut()
-        .unwrap();
-    let servers = mcp
+    else {
+        return;
+    };
+    let Some(servers) = mcp
         .entry("servers")
         .or_insert_with(|| toml::Value::Table(Default::default()))
         .as_table_mut()
-        .unwrap();
+    else {
+        return;
+    };
     let mut entry = toml::map::Map::new();
     entry.insert("command".into(), toml::Value::String(exe.to_string_lossy().to_string()));
     entry.insert("args".into(), toml::Value::Array(vec![]));
@@ -778,7 +937,13 @@ pub fn launch_gcode() {
     let home_s = home.to_string_lossy().to_string();
     let exe_s = exe.to_string_lossy().to_string();
     // Prefer Windows Terminal for truecolor + crisp Unicode rendering.
-    let wt_ok = Command::new("wt.exe")
+    // Qualified via WindowsApps so CreateProcess never searches the CWD.
+    let wt = std::env::var("LOCALAPPDATA")
+        .map(|la| format!("{la}\\Microsoft\\WindowsApps\\wt.exe"))
+        .ok()
+        .filter(|p| Path::new(p).is_file())
+        .unwrap_or_else(|| "wt.exe".to_string());
+    let wt_ok = Command::new(wt)
         .args(["-d", &home_s, &exe_s])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -786,7 +951,7 @@ pub fn launch_gcode() {
         .spawn()
         .is_ok();
     if !wt_ok {
-        let _ = Command::new("cmd")
+        let _ = Command::new(qualified_sys_bin("cmd.exe"))
             .args(["/C", "start", "", "/D", &home_s, &exe_s])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

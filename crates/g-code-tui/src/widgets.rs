@@ -678,9 +678,12 @@ pub fn centered_rect(
     min_h: u16,
     max_h: u16,
 ) -> Rect {
-    let w = (area.width * pct_w / 100).clamp(min_w.min(area.width), max_w.min(area.width).max(1));
-    let h =
-        (area.height * pct_h / 100).clamp(min_h.min(area.height), max_h.min(area.height).max(1));
+    // Percentage math runs in u32 so very wide/tall areas (e.g. >780 columns at
+    // 84%) cannot overflow u16 before the clamp.
+    let w = ((area.width as u32 * pct_w as u32 / 100).min(u16::MAX as u32) as u16)
+        .clamp(min_w.min(area.width), max_w.min(area.width).max(1));
+    let h = ((area.height as u32 * pct_h as u32 / 100).min(u16::MAX as u32) as u16)
+        .clamp(min_h.min(area.height), max_h.min(area.height).max(1));
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h)

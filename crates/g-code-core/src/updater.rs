@@ -2,7 +2,8 @@
 
 use std::cmp::Ordering;
 use std::fs;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -314,14 +315,27 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads `release.asset_url` to `dest_path`, verifying SHA-256 if `.sha256` asset exists.
+/// Hard cap for streamed release-asset downloads (guards against hijacked/corrupted assets).
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Downloads `release.asset_url` to `dest_path` by streaming to a temp sibling with a hard
+/// size cap, verifying SHA-256 against the release's `.sha256` asset. A release without a
+/// `.sha256` asset fails explicitly — unverified binaries are never installed.
 pub async fn download_and_verify_release(
     pool: &HttpPool,
     release: &ReleaseInfo,
     dest_path: &Path,
     current_version: &str,
 ) -> Result<(), String> {
-    let bin_resp = pool
+    // A missing `.sha256` asset means the binary cannot be verified — refuse to install it.
+    let Some(sha_url) = release.sha256_url.as_deref() else {
+        return Err(format!(
+            "release `{}` lacks a `{}.sha256` checksum asset; refusing to install an unverified binary",
+            release.tag_name, release.asset_name
+        ));
+    };
+
+    let mut bin_resp = pool
         .client()
         .get(&release.asset_url)
         .timeout(Duration::from_secs(120))
@@ -334,45 +348,113 @@ pub async fn download_and_verify_release(
         return Err(format!("binary download HTTP {}", bin_resp.status()));
     }
 
-    let bytes = bin_resp
-        .bytes()
+    let sha_resp = pool
+        .client()
+        .get(sha_url)
+        .timeout(Duration::from_secs(15))
+        .header("User-Agent", format!("g-code/{current_version}"))
+        .send()
         .await
-        .map_err(|e| format!("failed reading downloaded binary: {e}"))?;
-    if bytes.is_empty() {
+        .map_err(|e| format!("checksum download failed: {e}"))?;
+    if !sha_resp.status().is_success() {
+        return Err(format!("checksum download HTTP {}", sha_resp.status()));
+    }
+    let sha_text = sha_resp
+        .text()
+        .await
+        .map_err(|e| format!("failed reading checksum file: {e}"))?;
+    let expected = parse_sha256_digest(&sha_text)
+        .ok_or_else(|| "invalid SHA-256 checksum format in release".to_string())?;
+
+    let tmp_path = temp_sibling(dest_path, ".part");
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+
+    // Stream to the temp file (never buffer the whole asset in memory) while hashing.
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut overflowed = false;
+    let mut stream_error: Option<String> = None;
+    {
+        let mut file = match fs::File::create(&tmp_path) {
+            Ok(f) => f,
+            Err(e) => return Err(format!("failed creating temp file: {e}")),
+        };
+        loop {
+            let chunk = match bin_resp.chunk().await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(e) => {
+                    stream_error = Some(format!("failed reading downloaded binary: {e}"));
+                    break;
+                }
+            };
+            total += chunk.len() as u64;
+            if total > MAX_DOWNLOAD_BYTES {
+                overflowed = true;
+                break;
+            }
+            hasher.update(&chunk);
+            if let Err(e) = file.write_all(&chunk) {
+                stream_error = Some(format!("failed writing downloaded binary: {e}"));
+                break;
+            }
+        }
+        if stream_error.is_none()
+            && let Err(e) = file.flush()
+        {
+            stream_error = Some(format!("failed flushing downloaded binary: {e}"));
+        }
+    } // file dropped here so the rename below never races an open handle
+    if let Some(err) = stream_error {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    let hash = hasher.finalize();
+    if overflowed {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "downloaded release binary exceeded {} MiB safety limit",
+            MAX_DOWNLOAD_BYTES / (1024 * 1024)
+        ));
+    }
+    if total == 0 {
+        let _ = fs::remove_file(&tmp_path);
         return Err("downloaded release binary was empty".into());
     }
-    if release.asset_size > 0 && bytes.len() as u64 != release.asset_size {
+    if release.asset_size > 0 && total != release.asset_size {
+        let _ = fs::remove_file(&tmp_path);
         return Err(format!(
-            "downloaded size mismatch (got {} bytes, expected {})",
-            bytes.len(),
+            "downloaded size mismatch (got {total} bytes, expected {})",
             release.asset_size
         ));
     }
 
-    if let Some(sha_url) = &release.sha256_url {
-        let sha_resp = pool
-            .client()
-            .get(sha_url)
-            .timeout(Duration::from_secs(15))
-            .header("User-Agent", format!("g-code/{current_version}"))
-            .send()
-            .await
-            .map_err(|e| format!("checksum download failed: {e}"))?;
-        if !sha_resp.status().is_success() {
-            return Err(format!("checksum download HTTP {}", sha_resp.status()));
-        }
-        let sha_text = sha_resp
-            .text()
-            .await
-            .map_err(|e| format!("failed reading checksum file: {e}"))?;
-        verify_sha256(&bytes, &sha_text)?;
+    let actual = format!("{hash:x}");
+    if actual != expected {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "checksum mismatch (expected {expected}, got {actual})"
+        ));
     }
 
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    // Atomic-ish install: rename over dest (remove first on Windows, where rename-over fails).
+    if fs::rename(&tmp_path, dest_path).is_err() {
+        let _ = fs::remove_file(dest_path);
+        if let Err(e) = fs::rename(&tmp_path, dest_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("write failed: {e}"));
+        }
     }
-    fs::write(dest_path, &bytes).map_err(|e| format!("write failed: {e}"))?;
     Ok(())
+}
+
+/// Appends `suffix` to `path`'s file name, keeping the result a sibling in the same directory.
+fn temp_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 #[cfg(test)]

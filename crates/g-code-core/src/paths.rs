@@ -32,7 +32,12 @@ impl AppPaths {
         };
 
         if is_windows {
-            let home = non_empty("USERPROFILE").unwrap_or_else(|| PathBuf::from("."));
+            let home = non_empty("USERPROFILE").unwrap_or_else(|| {
+                eprintln!(
+                    "warning: USERPROFILE is not set; config, auth, and session files will fall back to the current directory"
+                );
+                PathBuf::from(".")
+            });
             let roaming =
                 non_empty("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
             let local =
@@ -44,7 +49,12 @@ impl AppPaths {
             };
         }
 
-        let home = non_empty("HOME").unwrap_or_else(|| PathBuf::from("."));
+        let home = non_empty("HOME").unwrap_or_else(|| {
+            eprintln!(
+                "warning: HOME is not set; config, auth, and session files will fall back to the current directory"
+            );
+            PathBuf::from(".")
+        });
         if is_macos {
             let app_support = home
                 .join("Library")

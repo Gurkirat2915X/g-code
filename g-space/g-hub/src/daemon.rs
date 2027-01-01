@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Cap for the shared event queue: the UI drains per frame, so a minimized
+/// window during a long agent run must not grow memory without bound.
+const EVENT_QUEUE_CAP: usize = 10_000;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerInfo {
     pub url: String,
@@ -162,6 +166,9 @@ pub struct DaemonClient {
     http: reqwest::blocking::Client,
     active: Mutex<Option<ServerInfo>>,
     spawned_by_us: AtomicBool,
+    /// Held for the whole probe+spawn sequence so exactly one daemon spawns.
+    connecting: Mutex<()>,
+    sse_running: AtomicBool,
     pub events: Arc<Mutex<VecDeque<DaemonEvent>>>,
 }
 
@@ -175,6 +182,8 @@ impl Default for DaemonClient {
             http,
             active: Mutex::new(None),
             spawned_by_us: AtomicBool::new(false),
+            connecting: Mutex::new(()),
+            sse_running: AtomicBool::new(false),
             events: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
@@ -240,6 +249,25 @@ fn extract_error_msg(resp: reqwest::blocking::Response) -> Result<Value, String>
 impl DaemonClient {
     fn push(&self, ev: DaemonEvent) {
         if let Ok(mut q) = self.events.lock() {
+            if q.len() >= EVENT_QUEUE_CAP {
+                // Drop the oldest streaming delta first — the newest state
+                // matters more than early text — falling back to the oldest
+                // entry when the queue holds no deltas.
+                let oldest_delta = q.iter().position(|e| {
+                    matches!(
+                        e,
+                        DaemonEvent::ThinkingDelta { .. } | DaemonEvent::TextDelta { .. }
+                    )
+                });
+                match oldest_delta {
+                    Some(i) => {
+                        q.remove(i);
+                    }
+                    None => {
+                        q.pop_front();
+                    }
+                }
+            }
             q.push_back(ev);
         }
     }
@@ -262,7 +290,16 @@ impl DaemonClient {
         Some(val.get("version").and_then(Value::as_str).unwrap_or("?").to_string())
     }
 
-    fn ensure_connected(&self) -> Result<(ServerInfo, String), String> {
+    fn ensure_connected(self: &Arc<Self>) -> Result<(ServerInfo, String), String> {
+        if let Ok(g) = self.active.lock()
+            && let Some(info) = g.clone()
+        {
+            return Ok((info, String::new()));
+        }
+
+        // Serialize the whole probe+spawn sequence: the boot thread plus a
+        // user action inside the startup window must not spawn two daemons.
+        let _connecting = self.connecting.lock().unwrap_or_else(|p| p.into_inner());
         if let Ok(g) = self.active.lock()
             && let Some(info) = g.clone()
         {
@@ -275,6 +312,7 @@ impl DaemonClient {
             if let Ok(mut g) = self.active.lock() {
                 *g = Some(info.clone());
             }
+            self.start_sse_loop_if_needed(&info);
             return Ok((info, ver));
         }
 
@@ -299,6 +337,7 @@ impl DaemonClient {
                 if let Ok(mut g) = self.active.lock() {
                     *g = Some(info.clone());
                 }
+                self.start_sse_loop_if_needed(&info);
                 return Ok((info, ver));
             }
             std::thread::sleep(Duration::from_millis(120));
@@ -306,7 +345,19 @@ impl DaemonClient {
         Err("Timed out waiting for `g-code serve` daemon.".into())
     }
 
-    fn get_json(&self, path: &str) -> Result<Value, String> {
+    /// Starts the SSE event loop once, on any successful connect — not just
+    /// the boot success path — so reconnects after a boot ConnectionError
+    /// still receive deltas. The loop itself reconnects with a short backoff.
+    fn start_sse_loop_if_needed(self: &Arc<Self>, info: &ServerInfo) {
+        if self.sse_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = Arc::clone(self);
+        let info = info.clone();
+        std::thread::spawn(move || me.run_sse_loop(&info));
+    }
+
+    fn get_json(self: &Arc<Self>, path: &str) -> Result<Value, String> {
         let (info, _) = self.ensure_connected()?;
         let resp = self
             .http
@@ -317,7 +368,7 @@ impl DaemonClient {
         extract_error_msg(resp)
     }
 
-    fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+    fn post_json(self: &Arc<Self>, path: &str, body: &Value) -> Result<Value, String> {
         let (info, _) = self.ensure_connected()?;
         let resp = self
             .http
@@ -332,7 +383,7 @@ impl DaemonClient {
     pub fn spawn_boot(self: &Arc<Self>) {
         let me = Arc::clone(self);
         std::thread::spawn(move || match me.ensure_connected() {
-            Ok((info, ver)) => {
+            Ok((_info, ver)) => {
                 me.push(DaemonEvent::Connected { version: ver });
                 if let Ok(st) = me.get_json("/v1/state") {
                     me.push(DaemonEvent::StateLoaded(st));
@@ -342,7 +393,8 @@ impl DaemonClient {
                 {
                     me.push(DaemonEvent::SettingsLoaded(snap));
                 }
-                me.run_sse_loop(&info);
+                // The SSE loop is (re)started by `ensure_connected` on every
+                // successful connect, boot or later user-action reconnect.
             }
             Err(err) => me.push(DaemonEvent::ConnectionError(err)),
         });
@@ -631,7 +683,23 @@ impl DaemonClient {
         std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
             {
-                let mut cmd = Command::new("powershell");
+                // Fully-qualified so CreateProcess never searches the CWD — a bare
+                // `powershell` would run a planted powershell.exe from the folder
+                // g-hub was started in.
+                let sys_ps = std::env::var("SystemRoot")
+                    .map(|root| {
+                        format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+                    })
+                    .unwrap_or_else(|_| {
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+                            .to_string()
+                    });
+                let mut cmd = Command::new(if Path::new(&sys_ps).is_file() {
+                    sys_ps
+                } else {
+                    eprintln!("warning: `{sys_ps}` not found; falling back to bare `powershell`");
+                    "powershell".to_string()
+                });
                 cmd.args([
                     "-NoProfile",
                     "-Sta",
@@ -649,10 +717,22 @@ impl DaemonClient {
                     }
                 }
             }
+            // Honest failure instead of a silent no-op on other platforms.
+            #[cfg(not(target_os = "windows"))]
+            {
+                me.push(DaemonEvent::StatusNotice(
+                    "Folder picker is Windows-only for now.".into(),
+                ));
+            }
         });
     }
 
     pub fn shutdown_if_spawned(&self) {
+        // Only take down a daemon G-HUB itself spawned; an externally started
+        // daemon may be shared with the TUI and other clients.
+        if !self.spawned_by_us.load(Ordering::SeqCst) {
+            return;
+        }
         if let Ok(g) = self.active.lock()
             && let Some(info) = g.as_ref()
         {
@@ -664,6 +744,5 @@ impl DaemonClient {
                 .json(&json!({ "if_idle": true }))
                 .send();
         }
-        let _ = self.spawned_by_us.load(Ordering::SeqCst);
     }
 }

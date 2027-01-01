@@ -571,7 +571,7 @@ async fn run_exec_mode(
         && let Some(cmd) = verify_cmd
     {
         let status = if cfg!(windows) {
-            std::process::Command::new("powershell")
+            std::process::Command::new(g_code_core::sysbin::resolve("powershell"))
                 .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
                 .current_dir(&cwd)
                 .status()

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn silent_git() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(crate::sysbin::resolve("git"));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -116,7 +116,7 @@ impl SnapshotStore {
         if !add_ok {
             return None;
         }
-        let mut write_cmd = Command::new("git");
+        let mut write_cmd = Command::new(crate::sysbin::resolve("git"));
         write_cmd.stdin(Stdio::null());
         #[cfg(windows)]
         {
@@ -144,7 +144,7 @@ impl SnapshotStore {
         if !git_dir.join("HEAD").exists() {
             return Err("No snapshot store initialized for this workspace.".into());
         }
-        let mut read_cmd = Command::new("git");
+        let mut read_cmd = Command::new(crate::sysbin::resolve("git"));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -164,7 +164,7 @@ impl SnapshotStore {
                 String::from_utf8_lossy(&read_out.stderr).trim()
             ));
         }
-        let mut checkout_cmd = Command::new("git");
+        let mut checkout_cmd = Command::new(crate::sysbin::resolve("git"));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

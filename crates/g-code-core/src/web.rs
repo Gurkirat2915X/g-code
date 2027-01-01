@@ -267,8 +267,53 @@ pub fn url_host_label(raw_url: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
+/// Returns a per-hop client with DNS pinned to a validated address for `url`'s host.
+///
+/// Literal-IP hosts were already rejected/allowed by `validate_fetch_url`, so they reuse
+/// the shared no-redirect client. Hostnames are resolved via `lookup_host`, EVERY address
+/// is checked against [`is_blocked_ip`] (any blocked address rejects the hop), and the
+/// chosen address is pinned with reqwest's `.resolve()` override so the connection cannot
+/// be re-resolved (rebinding) between validation and connect.
+async fn pinned_client_for_url(
+    base: &reqwest::Client,
+    url: &reqwest::Url,
+) -> Result<reqwest::Client, String> {
+    let Some(host) = url.host_str() else {
+        return Ok(base.clone());
+    };
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(base.clone());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("DNS lookup for `{host}` failed: {e}"))?;
+    let mut chosen: Option<std::net::SocketAddr> = None;
+    for addr in addrs {
+        if is_blocked_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked access to private/loopback/metadata IP `{}` (resolved from `{host}`) for security.",
+                addr.ip()
+            ));
+        }
+        if chosen.is_none() {
+            chosen = Some(addr);
+        }
+    }
+    let Some(addr) = chosen else {
+        return Err(format!("DNS lookup for `{host}` returned no addresses."));
+    };
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(WEB_TIMEOUT)
+        .resolve(&host, addr)
+        .build()
+        .map_err(|e| format!("Failed building pinned fetch client for `{host}`: {e}"))
+}
+
 /// Executes `web_fetch(url, max_chars?, raw?)`.
-pub async fn exec_web_fetch(pool: &HttpPool, args: &Value) -> ToolExecutionOutput {
+pub async fn exec_web_fetch(_pool: &HttpPool, args: &Value) -> ToolExecutionOutput {
     let Some(raw_url) = args.get("url").and_then(Value::as_str) else {
         return ToolExecutionOutput::err("web_fetch", "Missing required string parameter `url`.");
     };
@@ -283,18 +328,36 @@ pub async fn exec_web_fetch(pool: &HttpPool, args: &Value) -> ToolExecutionOutpu
         .unwrap_or(DEFAULT_FETCH_CHARS);
     let raw_mode = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
 
+    // A dedicated no-redirect client is mandatory: falling back to the shared pool client
+    // would auto-follow redirects and silently bypass the per-hop validation loop below.
     let no_redir_client = match reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(WEB_TIMEOUT)
         .build()
     {
         Ok(c) => c,
-        Err(_) => pool.client().clone(),
+        Err(err) => {
+            return ToolExecutionOutput::err(
+                "web_fetch",
+                format!("Failed building fetch client: {err}"),
+            );
+        }
     };
     let mut cur_url = url.clone();
     let mut hops = 0usize;
     let resp = loop {
-        let r = match no_redir_client
+        // Resolve and validate this hop's DNS up front, pinning the chosen address on the
+        // per-hop client so a rebinding attack between check and connect is impossible.
+        let hop_client = match pinned_client_for_url(&no_redir_client, &cur_url).await {
+            Ok(c) => c,
+            Err(msg) => {
+                return ToolExecutionOutput::err(
+                    format!("web_fetch {}", cur_url.host_str().unwrap_or("url")),
+                    msg,
+                );
+            }
+        };
+        let r = match hop_client
             .get(cur_url.clone())
             .timeout(WEB_TIMEOUT)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
@@ -1355,6 +1418,41 @@ mod tests {
         assert!(validate_fetch_url("https://user:pass@example.com").is_err());
         assert!(validate_fetch_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_fetch_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+    }
+
+    #[test]
+    fn is_blocked_ip_covers_v4_v6_and_mapped_ranges() {
+        let parse = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        // IPv4 loopback / private / link-local (metadata) / unspecified / multicast.
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.9",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+        ] {
+            assert!(is_blocked_ip(parse(ip)), "{ip} should be blocked");
+        }
+        assert!(!is_blocked_ip(parse("8.8.8.8")));
+        assert!(!is_blocked_ip(parse("1.1.1.1")));
+        // IPv6 loopback / unspecified / multicast / link-local fe80::/10 / ULA fc00::/7.
+        for ip in ["::1", "::", "ff02::1", "fe80::1", "febf::1", "fc00::1", "fd12:3456::78"] {
+            assert!(is_blocked_ip(parse(ip)), "{ip} should be blocked");
+        }
+        assert!(!is_blocked_ip(parse("2606:4700::6810:84e4")));
+        // IPv4-mapped IPv6 addresses normalize before checking.
+        for ip in [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.5",
+            "::ffff:192.168.0.1",
+        ] {
+            assert!(is_blocked_ip(parse(ip)), "{ip} should be blocked");
+        }
+        assert!(!is_blocked_ip(parse("::ffff:8.8.8.8")));
     }
 
     #[test]

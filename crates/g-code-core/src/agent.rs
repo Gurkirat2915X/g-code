@@ -197,10 +197,14 @@ pub async fn run_agent_loop(
     if !config.is_subagent && !config.hooks.session_start.is_empty() {
         let cmds = config.hooks.session_start.clone();
         let cwd_h = cwd.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::hooks::run_event_hooks(&cmds, "session_start", &cwd_h)
-        })
-        .await;
+        report_hook_outcome(
+            "SessionStart",
+            tokio::task::spawn_blocking(move || {
+                crate::hooks::run_event_hooks(&cmds, "session_start", &cwd_h)
+            })
+            .await,
+            &tx,
+        );
     }
 
     let effective_context_window = if config.context_window == DEFAULT_CONTEXT_WINDOW {
@@ -217,7 +221,7 @@ pub async fn run_agent_loop(
     for step in 0..config.max_steps {
         if *cancel_rx.borrow() {
             cancel_bg_subagents(&mut bg_subagents);
-            run_stop_hook(&config, &cwd).await;
+            run_stop_hook(&config, &cwd, &tx).await;
             let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
             return;
         }
@@ -282,7 +286,7 @@ pub async fn run_agent_loop(
             let _ = tx.send(AgentUiEvent::StatusNotice(
                 "Context reached 75% — compacting earlier turns…".into(),
             ));
-            run_pre_compact_hook(&config, &cwd).await;
+            run_pre_compact_hook(&config, &cwd, &tx).await;
             let obs = crate::compact::extract_observations(&history, 24);
             let obs_note = if obs.is_empty() {
                 None
@@ -292,7 +296,7 @@ pub async fn run_agent_loop(
                     obs.join("\n")
                 ))
             };
-            if let Ok(outcome) = compact_messages_with_provider(
+            match compact_messages_with_provider(
                 provider.as_ref(),
                 &config.model,
                 Some(&config.system_prompt),
@@ -303,18 +307,24 @@ pub async fn run_agent_loop(
             )
             .await
             {
-                let kept_count = outcome.compacted_messages.len().saturating_sub(1);
-                history = outcome.compacted_messages.clone();
-                last_input_tokens = estimate_history_tokens(&config.system_prompt, &history);
-                auto_compact_retries += 1;
-                let _ = tx.send(AgentUiEvent::ContextCompacted {
-                    summary: outcome.summary,
-                    compacted_messages: outcome.compacted_messages,
-                    dropped_count: outcome.dropped_count,
-                    kept_count,
-                });
-            } else {
-                auto_compact_retries += 1;
+                Ok(outcome) => {
+                    let kept_count = outcome.compacted_messages.len().saturating_sub(1);
+                    history = outcome.compacted_messages.clone();
+                    last_input_tokens = estimate_history_tokens(&config.system_prompt, &history);
+                    auto_compact_retries += 1;
+                    let _ = tx.send(AgentUiEvent::ContextCompacted {
+                        summary: outcome.summary,
+                        compacted_messages: outcome.compacted_messages,
+                        dropped_count: outcome.dropped_count,
+                        kept_count,
+                    });
+                }
+                Err(err) => {
+                    auto_compact_retries += 1;
+                    let _ = tx.send(AgentUiEvent::StatusNotice(format!(
+                        "Auto-compaction failed: {err} — continuing with full history."
+                    )));
+                }
             }
         }
 
@@ -333,7 +343,7 @@ pub async fn run_agent_loop(
         let llm_started = std::time::Instant::now();
         let stream_res = stream_chat_with_retry(provider.as_ref(), &req, &tx, &mut cancel_rx).await;
         let Some(stream_res) = stream_res else {
-            run_stop_hook(&config, &cwd).await;
+            run_stop_hook(&config, &cwd, &tx).await;
             let _ = tx.send(AgentUiEvent::Cancelled { steps: step });
             return;
         };
@@ -458,7 +468,8 @@ pub async fn run_agent_loop(
                 .as_ref()
                 .map(|u| (u.input_tokens, u.cached_tokens, u.output_tokens))
                 .unwrap_or((0, 0, 0));
-            tw.record(crate::trace::TraceSpan {
+            let tw = tw.clone();
+            let span = crate::trace::TraceSpan {
                 timestamp_ms: 0,
                 session_id: String::new(),
                 kind: "llm_turn".into(),
@@ -469,7 +480,10 @@ pub async fn run_agent_loop(
                 output_tokens: out_tok,
                 is_error: false,
                 detail: config.model.clone(),
-            });
+            };
+            // TraceWriter::record re-opens the JSONL per event; keep the blocking
+            // fs work off the async loop.
+            let _ = tokio::task::spawn_blocking(move || tw.record(span)).await;
         }
 
         if tool_calls.is_empty() {
@@ -486,7 +500,7 @@ pub async fn run_agent_loop(
                 continue;
             }
             cancel_bg_subagents(&mut bg_subagents);
-            run_stop_hook(&config, &cwd).await;
+            run_stop_hook(&config, &cwd, &tx).await;
             let _ = tx.send(AgentUiEvent::Completed {
                 stop_reason,
                 steps: step + 1,
@@ -648,7 +662,8 @@ pub async fn run_agent_loop(
                         config.trace.as_ref(),
                         &mut history,
                         &tx,
-                    );
+                    )
+                    .await;
                 }
                 idx = batch_end;
                 continue;
@@ -686,7 +701,8 @@ pub async fn run_agent_loop(
                     config.trace.as_ref(),
                     &mut history,
                     &tx,
-                );
+                )
+                .await;
                 continue;
             }
 
@@ -695,11 +711,23 @@ pub async fn run_agent_loop(
                 let cwd_h = cwd.clone();
                 let name_h = name.clone();
                 let target_h = summarize_tool_target(name, arguments);
-                let outcome = tokio::task::spawn_blocking(move || {
+                // A panicking PreToolUse hook is a user-configured gate: fail closed
+                // (deny the tool call) instead of letting it pass unchecked.
+                let outcome = match tokio::task::spawn_blocking(move || {
                     crate::hooks::run_pre_tool_hooks(&hook_cfg, &cwd_h, &name_h, &target_h)
                 })
                 .await
-                .unwrap_or(crate::hooks::HookOutcome::Continue);
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        let _ = tx.send(AgentUiEvent::StatusNotice(format!(
+                            "PreToolUse hook panicked — denying `{name}`: {err}"
+                        )));
+                        crate::hooks::HookOutcome::Blocked(format!(
+                            "PreToolUse hook panicked: {err}"
+                        ))
+                    }
+                };
                 if let crate::hooks::HookOutcome::Blocked(reason) = outcome {
                     emit_tool_result(
                         call_id,
@@ -712,7 +740,8 @@ pub async fn run_agent_loop(
                         config.trace.as_ref(),
                         &mut history,
                         &tx,
-                    );
+                    )
+                    .await;
                     continue;
                 }
             }
@@ -730,7 +759,8 @@ pub async fn run_agent_loop(
                     config.trace.as_ref(),
                     &mut history,
                     &tx,
-                );
+                )
+                .await;
                 continue;
             }
             if name == "todoread" {
@@ -743,7 +773,8 @@ pub async fn run_agent_loop(
                     config.trace.as_ref(),
                     &mut history,
                     &tx,
-                );
+                )
+                .await;
                 continue;
             }
             if config.chat_only && !is_chat_only_tool(name) {
@@ -760,7 +791,8 @@ pub async fn run_agent_loop(
                     config.trace.as_ref(),
                     &mut history,
                     &tx,
-                );
+                )
+                .await;
                 continue;
             }
             if name == "task_control" {
@@ -773,7 +805,8 @@ pub async fn run_agent_loop(
                     config.trace.as_ref(),
                     &mut history,
                     &tx,
-                );
+                )
+                .await;
                 continue;
             }
             if name == "task" {
@@ -819,7 +852,17 @@ pub async fn run_agent_loop(
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         let (sub_cwd, created_worktree) = if use_worktree {
-                            match create_temp_worktree(&cwd, call_id) {
+                            // `git worktree add` is a blocking subprocess; keep it off the async loop.
+                            let cwd_w = cwd.clone();
+                            let call_id_w = call_id.clone();
+                            let created =
+                                tokio::task::spawn_blocking(move || {
+                                    create_temp_worktree(&cwd_w, &call_id_w)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                            match created {
                                 Some(wt) => (wt.clone(), Some(wt)),
                                 None => (cwd.clone(), None),
                             }
@@ -857,7 +900,12 @@ pub async fn run_agent_loop(
                                 )
                                 .await;
                                 if let Some(wt) = created_worktree {
-                                    let summary = cleanup_temp_worktree(&cwd_parent, &wt);
+                                    let summary =
+                                        tokio::task::spawn_blocking(move || {
+                                            cleanup_temp_worktree(&cwd_parent, &wt)
+                                        })
+                                        .await
+                                        .unwrap_or_default();
                                     if !summary.is_empty() {
                                         sub_out
                                             .output
@@ -904,7 +952,12 @@ pub async fn run_agent_loop(
                             )
                             .await;
                             if let Some(wt) = created_worktree {
-                                let summary = cleanup_temp_worktree(&cwd, &wt);
+                                let cwd_w = cwd.clone();
+                                let summary = tokio::task::spawn_blocking(move || {
+                                    cleanup_temp_worktree(&cwd_w, &wt)
+                                })
+                                .await
+                                .unwrap_or_default();
                                 if !summary.is_empty() {
                                     sub_out
                                         .output
@@ -923,7 +976,8 @@ pub async fn run_agent_loop(
                     config.trace.as_ref(),
                     &mut history,
                     &tx,
-                );
+                )
+                .await;
                 continue;
             }
 
@@ -1078,10 +1132,20 @@ pub async fn run_agent_loop(
                 let name_h = name.clone();
                 let target_h = summarize_tool_target(name, arguments);
                 let is_err = result.is_error;
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::hooks::run_post_tool_hooks(&hook_cfg, &cwd_h, &name_h, &target_h, is_err)
-                })
-                .await;
+                report_hook_outcome(
+                    "PostToolUse",
+                    tokio::task::spawn_blocking(move || {
+                        crate::hooks::run_post_tool_hooks(
+                            &hook_cfg,
+                            &cwd_h,
+                            &name_h,
+                            &target_h,
+                            is_err,
+                        )
+                    })
+                    .await,
+                    &tx,
+                );
             }
             if !path_rules.is_empty()
                 && matches!(name.as_str(), "read_file" | "edit_file" | "write_file")
@@ -1130,12 +1194,13 @@ pub async fn run_agent_loop(
                 config.trace.as_ref(),
                 &mut history,
                 &tx,
-            );
+            )
+            .await;
         }
     }
 
     cancel_bg_subagents(&mut bg_subagents);
-    run_stop_hook(&config, &cwd).await;
+    run_stop_hook(&config, &cwd, &tx).await;
     let _ = tx.send(AgentUiEvent::Failed(format!(
         "Agent reached the step limit ({} steps).",
         config.max_steps
@@ -1145,11 +1210,16 @@ pub async fn run_agent_loop(
 /// Infers an approximate context window (tokens) from common model family names.
 pub fn infer_context_window(model: &str) -> u64 {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("gpt-4.1") || lower.contains("gemini-2") || lower.contains("gemini-3") {
+    // All Gemini generations have ~1M context; match the family name so e.g.
+    // `gemini-1.5-*` is not caught by the "mini" heuristic below ("gemini"
+    // contains "mini") and starved of 96% of its real budget.
+    if lower.contains("gpt-4.1") || lower.contains("gemini") {
         1_000_000
     } else if lower.contains("claude") || lower.contains("sonnet") || lower.contains("opus") {
         200_000
-    } else if lower.contains("8b") || lower.contains("7b") || lower.contains("mini") {
+    } else if (lower.contains("8b") || lower.contains("7b") || lower.contains("mini"))
+        && !lower.contains("gemini")
+    {
         32_000
     } else if lower.contains("30b") || lower.contains("32b") || lower.contains("qwen") {
         128_000
@@ -1158,29 +1228,67 @@ pub fn infer_context_window(model: &str) -> u64 {
     }
 }
 
-async fn run_pre_compact_hook(config: &AgentConfig, cwd: &PathBuf) {
+async fn run_pre_compact_hook(
+    config: &AgentConfig,
+    cwd: &PathBuf,
+    tx: &mpsc::UnboundedSender<AgentUiEvent>,
+) {
     if !config.is_subagent && !config.hooks.pre_compact.is_empty() {
         let cmds = config.hooks.pre_compact.clone();
         let cwd_h = cwd.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::hooks::run_event_hooks(&cmds, "pre_compact", &cwd_h)
-        })
-        .await;
+        report_hook_outcome(
+            "PreCompact",
+            tokio::task::spawn_blocking(move || {
+                crate::hooks::run_event_hooks(&cmds, "pre_compact", &cwd_h)
+            })
+            .await,
+            tx,
+        );
     }
 }
 
-async fn run_stop_hook(config: &AgentConfig, cwd: &PathBuf) {
+async fn run_stop_hook(
+    config: &AgentConfig,
+    cwd: &PathBuf,
+    tx: &mpsc::UnboundedSender<AgentUiEvent>,
+) {
     if !config.is_subagent && !config.hooks.stop.is_empty() {
         let cmds = config.hooks.stop.clone();
         let cwd_h = cwd.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::hooks::run_event_hooks(&cmds, "stop", &cwd_h)
-        })
-        .await;
+        report_hook_outcome(
+            "Stop",
+            tokio::task::spawn_blocking(move || {
+                crate::hooks::run_event_hooks(&cmds, "stop", &cwd_h)
+            })
+            .await,
+            tx,
+        );
     }
 }
 
-fn emit_tool_result(
+/// Surfaces event-hook exit-2 blocks and hook panics through the UI status line
+/// instead of silently discarding the hook result.
+fn report_hook_outcome(
+    event: &str,
+    outcome: Result<crate::hooks::HookOutcome, tokio::task::JoinError>,
+    tx: &mpsc::UnboundedSender<AgentUiEvent>,
+) {
+    match outcome {
+        Ok(crate::hooks::HookOutcome::Continue) => {}
+        Ok(crate::hooks::HookOutcome::Blocked(reason)) => {
+            let _ = tx.send(AgentUiEvent::StatusNotice(format!(
+                "{event} hook blocked: {reason}"
+            )));
+        }
+        Err(err) => {
+            let _ = tx.send(AgentUiEvent::StatusNotice(format!(
+                "{event} hook panicked: {err}"
+            )));
+        }
+    }
+}
+
+async fn emit_tool_result(
     call_id: &str,
     name: &str,
     result: ToolExecutionOutput,
@@ -1189,26 +1297,47 @@ fn emit_tool_result(
     history: &mut Vec<Message>,
     tx: &mpsc::UnboundedSender<AgentUiEvent>,
 ) {
-    let (final_output, _spilled) = crate::sandbox::spill_or_truncate_output(
-        cwd,
-        call_id,
-        &result.output,
-        crate::sandbox::DEFAULT_SPILL_THRESHOLD_BYTES,
-    );
-    if let Some(tw) = trace {
-        tw.record(crate::trace::TraceSpan {
-            timestamp_ms: 0,
-            session_id: String::new(),
-            kind: "tool".into(),
-            name: name.to_string(),
-            duration_ms: 0,
-            input_tokens: 0,
-            cached_tokens: 0,
-            output_tokens: 0,
-            is_error: result.is_error,
-            detail: result.summary.clone(),
-        });
-    }
+    // Spill-to-disk writes and the per-event trace file re-open are blocking fs
+    // work; run them off the async event loop.
+    let output = result.output;
+    let cwd_c = cwd.clone();
+    let call_id_c = call_id.to_string();
+    let trace_span = trace.map(|tw| {
+        (
+            tw.clone(),
+            crate::trace::TraceSpan {
+                timestamp_ms: 0,
+                session_id: String::new(),
+                kind: "tool".into(),
+                name: name.to_string(),
+                duration_ms: 0,
+                input_tokens: 0,
+                cached_tokens: 0,
+                output_tokens: 0,
+                is_error: result.is_error,
+                detail: result.summary.clone(),
+            },
+        )
+    });
+    let (final_output, _spilled) = tokio::task::spawn_blocking(move || {
+        let (final_output, spilled) = crate::sandbox::spill_or_truncate_output(
+            &cwd_c,
+            &call_id_c,
+            &output,
+            crate::sandbox::DEFAULT_SPILL_THRESHOLD_BYTES,
+        );
+        if let Some((tw, span)) = trace_span {
+            tw.record(span);
+        }
+        (final_output, spilled)
+    })
+    .await
+    .unwrap_or_else(|err| {
+        let _ = tx.send(AgentUiEvent::StatusNotice(format!(
+            "Saving `{name}` output failed: {err}"
+        )));
+        (String::new(), None)
+    });
     let _ = tx.send(AgentUiEvent::ToolFinished {
         id: call_id.to_string(),
         name: name.to_string(),
@@ -1246,7 +1375,7 @@ fn create_temp_worktree(cwd: &PathBuf, call_id: &str) -> Option<PathBuf> {
     if let Some(parent) = wt_dir.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut add_cmd = std::process::Command::new("git");
+    let mut add_cmd = std::process::Command::new(crate::sysbin::resolve("git"));
     add_cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1271,7 +1400,7 @@ fn create_temp_worktree(cwd: &PathBuf, call_id: &str) -> Option<PathBuf> {
 }
 
 fn cleanup_temp_worktree(cwd: &PathBuf, wt_dir: &PathBuf) -> String {
-    let mut stat_cmd = std::process::Command::new("git");
+    let mut stat_cmd = std::process::Command::new(crate::sysbin::resolve("git"));
     stat_cmd.stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -1286,7 +1415,7 @@ fn cleanup_temp_worktree(cwd: &PathBuf, wt_dir: &PathBuf) -> String {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    let mut rm_cmd = std::process::Command::new("git");
+    let mut rm_cmd = std::process::Command::new(crate::sysbin::resolve("git"));
     rm_cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2431,5 +2560,18 @@ mod tests {
         assert!(!cyc.record_and_check(b));
         assert!(!cyc.record_and_check(a));
         assert!(cyc.record_and_check(b)); // A-B-A-B-A-B cycle triggers!
+    }
+
+    #[test]
+    fn infer_context_window_budgets_gemini_models_at_1m_not_mini_32k() {
+        // "gemini" contains "mini" but must not hit the small-model 32k budget.
+        assert_eq!(infer_context_window("gemini-1.5-flash"), 1_000_000);
+        assert_eq!(infer_context_window("google/gemini-2.0-flash"), 1_000_000);
+        assert_eq!(infer_context_window("gemini-3-pro"), 1_000_000);
+        // Non-gemini "mini" models still get the small budget.
+        assert_eq!(infer_context_window("phi-3-mini"), 32_000);
+        // Unrelated families keep their existing budgets.
+        assert_eq!(infer_context_window("claude-sonnet-4-6"), 200_000);
+        assert_eq!(infer_context_window("gpt-4.1-mini"), 1_000_000);
     }
 }

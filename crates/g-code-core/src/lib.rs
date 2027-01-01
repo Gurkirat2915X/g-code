@@ -30,6 +30,7 @@ pub mod snapshot;
 pub mod sound;
 pub mod sse;
 pub mod storage;
+pub mod sysbin;
 pub mod todo;
 pub mod tools;
 pub mod toolset;

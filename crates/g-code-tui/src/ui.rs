@@ -1787,8 +1787,12 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(98, 26)).unwrap();
         let mut dotenv = BTreeMap::new();
         dotenv.insert("NVIDIA_API_KEY".into(), "nvapi-test".into());
+        let mut config = AppConfig::default();
+        // Pin an explicit working target (fresh installs keep the active
+        // profile empty until /setup runs).
+        config.default_profile = "nvidia".into();
         let mut state = AppState::new(
-            AppConfig::default(),
+            config,
             dotenv,
             AuthStore::default(),
             AppPaths::detect(),

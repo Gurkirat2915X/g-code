@@ -15,6 +15,10 @@ pub const MAX_IMAGE_DIM: u32 = 1568;
 pub const MAX_IMAGE_RAW_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum raw payload threshold below which already-valid small images keep original encoding.
 const PASS_THROUGH_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Hard decode-time dimension cap (guards against decompression bombs before pixels allocate).
+const MAX_DECODE_DIM: u32 = 16_384;
+/// Hard decode-time allocation cap (matches the image crate's documented 512 MiB default).
+const MAX_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Normalized multimodal image ready for wire transmission & session storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +86,17 @@ pub fn encode_image_bytes(raw: &[u8], label: &str) -> Result<EncodedImage, Strin
         }
     };
 
-    let decoded =
-        image::load_from_memory(raw).map_err(|e| format!("failed decoding image: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    let mut reader = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| format!("unsupported image format: {e}"))?;
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|e| format!("failed decoding image (size limits {MAX_DECODE_DIM}px/{MAX_DECODE_DIM}px): {e}"))?;
     let (w, h) = decoded.dimensions();
 
     if w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM && raw.len() <= PASS_THROUGH_MAX_BYTES {

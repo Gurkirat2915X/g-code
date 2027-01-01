@@ -7,15 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use g_code_core::storage::unix_now_secs;
 use g_code_core::{
     AgentUiEvent, AppConfig, AppPaths, ApprovalDecision, ApprovalPreview, AuthStore, ContentBlock,
     EncodedImage, McpManager, McpTrustStore, Message, PermissionMode, PolicyEngine, ProviderEvent,
-    ProviderProfile, Role, ServiceManager, SessionStore, SkillCatalog, SnapshotStore, SoundEvent,
-    StopReason, StreamAccumulator, SubagentSnapshot, TodoItem, TokenUsage,
-    build_agent_system_prompt_with_extras, encode_image_file, estimate_history_tokens,
+    ProviderProfile, Role, ServiceManager, SessionStore, SessionSummary, SkillCatalog,
+    SnapshotStore, SoundEvent, StopReason, StreamAccumulator, SubagentSnapshot, TodoItem,
+    TokenUsage, build_agent_system_prompt_with_extras, encode_image_file, estimate_history_tokens,
     format_todo_list, load_global_instructions, load_last_release_notes, play_sound_for_event,
     play_sound_force, summarize_tool_target, take_pending_release_notes, unquote_dragged_path,
 };
@@ -353,6 +353,9 @@ pub struct AppState {
     pub launch_cwd: String,
     pub current_cwd: String,
     pub session_store: Option<SessionStore>,
+    /// Off-thread session-listing channel; when set, `open_session_picker` lists
+    /// sessions on a blocking thread and the picker opens once the list arrives.
+    pub session_list_tx: Option<mpsc::UnboundedSender<Vec<SessionSummary>>>,
     pub active_session_id: Option<String>,
     pub secret_mode: bool,
     pub active_profile: String,
@@ -497,6 +500,7 @@ impl AppState {
             launch_cwd: current_cwd.clone(),
             current_cwd,
             session_store,
+            session_list_tx: None,
             active_session_id: None,
             secret_mode: opts.secret_mode,
             active_profile,
@@ -761,8 +765,23 @@ impl AppState {
         self.clear_chat();
     }
 
-    /// Opens the Session Resume picker populated from `SessionStore`.
+    /// Opens the Session Resume picker. When a background listing channel is
+    /// wired up (TUI runtime), sessions are listed off the UI thread and the
+    /// picker opens once the list is ready; otherwise it falls back to a
+    /// synchronous listing (tests / storage disabled).
     pub fn open_session_picker(&mut self) {
+        if self.session_store.is_some()
+            && let Some(tx) = self.session_list_tx.clone()
+        {
+            let sessions_dir = self.paths.sessions_dir();
+            tokio::task::spawn_blocking(move || {
+                let sessions = SessionStore::new(sessions_dir)
+                    .list_sessions()
+                    .unwrap_or_default();
+                let _ = tx.send(sessions);
+            });
+            return;
+        }
         let sessions = self
             .session_store
             .as_ref()
@@ -897,7 +916,8 @@ impl AppState {
                 }
                 self.subagents.clear();
                 self.refresh_workspace_context();
-                self.secret_mode = false;
+                // Preserve the user's requested privacy mode: `g-code --secret -c`
+                // or `--secret -r <id>` must not silently re-enable disk persistence.
                 self.scroll_from_bottom = 0;
                 self.last_usage = None;
                 self.session_usage = TokenUsage::default();
@@ -1132,10 +1152,17 @@ impl AppState {
         }
     }
 
-    /// Pops the oldest queued prompt and starts it as a normal user turn.
-    pub fn take_next_queued_prompt(&mut self) -> Option<SubmitAction> {
-        let next = self.queued_prompts.pop_front()?;
-        self.submit_user_prompt(next.clone(), next)
+    /// Pops the oldest queued prompt into the composer so the caller submits it
+    /// through the same path as direct input (slash commands like `/model`,
+    /// `/new`, or `/undo` are executed, not sent verbatim to the LLM).
+    pub fn take_next_queued_prompt(&mut self) -> bool {
+        match self.queued_prompts.pop_front() {
+            Some(next) => {
+                self.composer.set(next);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn toggle_thinking(&mut self) {
@@ -1147,6 +1174,7 @@ impl AppState {
         self.entries.clear();
         self.hidden_older_entries.clear();
         self.pending_images.clear();
+        self.queued_prompts.clear();
         self.todos.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -2888,8 +2916,13 @@ mod tests {
         dotenv.insert("NVIDIA_API_KEY".into(), "nvapi-test".into());
         dotenv.insert("OPENROUTER_API_KEY".into(), "sk-or-test".into());
         let paths = AppPaths::detect();
+        let mut config = AppConfig::default();
+        // Fresh installs keep the active profile empty until /setup runs; these
+        // tests exercise chat flows, so pin an explicit working target whose
+        // key exists in `dotenv`.
+        config.default_profile = "nvidia".into();
         AppState::new(
-            AppConfig::default(),
+            config,
             dotenv,
             AuthStore::default(),
             paths,
@@ -2970,8 +3003,12 @@ mod tests {
             ..Default::default()
         };
 
+        let mut config = AppConfig::default();
+        // Pin an explicit working target (fresh installs keep the active
+        // profile empty until /setup runs).
+        config.default_profile = "nvidia".into();
         let mut state = AppState::new(
-            AppConfig::default(),
+            config,
             dotenv,
             AuthStore::default(),
             paths,
@@ -3120,8 +3157,12 @@ mod tests {
         dotenv.insert("NVIDIA_API_KEY".into(), "nvapi-test".into());
         dotenv.insert("OPENROUTER_API_KEY".into(), "sk-or-test".into());
 
+        let mut config = AppConfig::default();
+        // Pin an explicit working target (fresh installs keep the active
+        // profile empty until /setup runs).
+        config.default_profile = "nvidia".into();
         let mut state = AppState::new(
-            AppConfig::default(),
+            config,
             dotenv.clone(),
             AuthStore::default(),
             paths.clone(),
@@ -3149,8 +3190,10 @@ mod tests {
         );
 
         // Fresh startup also uses global default rather than leaking Chat 1's switch.
+        let mut fresh_config = AppConfig::default();
+        fresh_config.default_profile = "nvidia".into();
         let fresh = AppState::new(
-            AppConfig::default(),
+            fresh_config,
             dotenv,
             AuthStore::default(),
             paths,
@@ -3272,8 +3315,14 @@ mod tests {
         state.move_command_up();
         assert_eq!(state.selected_command(), Some("/sessions"));
 
-        state.move_command_down();
-        state.move_command_down();
+        // `/settings` and other `/s*` commands sit between the early items and
+        // `/setup`; jump to it by index instead of counting navigation hops.
+        let setup_idx = state
+            .matching_commands()
+            .iter()
+            .position(|(c, _)| *c == "/setup")
+            .expect("/setup present in palette matches");
+        state.command_selected_idx = setup_idx;
         assert_eq!(state.selected_command(), Some("/setup"));
         assert!(matches!(
             state.submit_input(),

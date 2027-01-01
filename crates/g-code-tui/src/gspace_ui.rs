@@ -50,12 +50,22 @@ pub struct GSpaceInstallState {
     pub started_tick: usize,
 }
 
+/// Cached per-module disk state (installed flag + resolved display version),
+/// loaded once per modal open and invalidated after install/uninstall actions
+/// so the render loop never touches the filesystem per frame.
+#[derive(Debug, Clone)]
+pub struct GModuleDiskState {
+    pub installed: bool,
+    pub display_version: String,
+}
+
 /// UI state for the `/g-space` modal overlay.
 #[derive(Debug, Default)]
 pub struct GSpaceModalState {
     pub open: bool,
     pub selected_idx: usize,
     pub installing: Option<GSpaceInstallState>,
+    pub module_cache: Vec<GModuleDiskState>,
     pub modal_rect: Option<Rect>,
     pub install_btn_rects: Vec<(Rect, usize)>,
     pub uninstall_btn_rects: Vec<(Rect, usize)>,
@@ -65,6 +75,26 @@ impl GSpaceModalState {
     pub fn open_modal(&mut self) {
         self.open = true;
         self.selected_idx = self.selected_idx.min(GSPACE_MODULES.len().saturating_sub(1));
+        // Force a lazy reload of installed/version state on next render.
+        self.module_cache.clear();
+    }
+
+    /// Reloads installed/version state from disk (called lazily once per modal
+    /// open and after install/uninstall completions).
+    pub fn refresh_module_cache(&mut self, paths: &AppPaths) {
+        self.module_cache = GSPACE_MODULES
+            .iter()
+            .map(|m| {
+                let installed = paths.gspace_module_bin(m.name).exists();
+                let display_version = g_code_core::load_gmodule_manifest(paths, m.name)
+                    .map(|man| man.tag.trim_start_matches('v').to_string())
+                    .unwrap_or_else(|| m.version.to_string());
+                GModuleDiskState {
+                    installed,
+                    display_version,
+                }
+            })
+            .collect();
     }
 
     pub fn close(&mut self) {
@@ -117,6 +147,12 @@ pub fn render_gspace_modal(
     if let Some(inst) = modal.installing.clone() {
         render_gspace_installing_fullscreen(frame, &inst, tick_count);
         return;
+    }
+
+    // One disk load per modal open (or after install/uninstall); frames after
+    // this read only the in-memory cache.
+    if modal.module_cache.len() != GSPACE_MODULES.len() {
+        modal.refresh_module_cache(paths);
     }
 
     let mut modal_rect = None;
@@ -194,8 +230,10 @@ pub fn render_gspace_modal(
         if y + 3 > list_area.y + list_area.height {
             break;
         }
-        let bin = paths.gspace_module_bin(m.name);
-        let installed = bin.exists();
+        let (installed, display_version) = match modal.module_cache.get(idx) {
+            Some(info) => (info.installed, info.display_version.clone()),
+            None => (false, m.version.to_string()),
+        };
         let mcp_enabled = config.mcp.servers.contains_key(m.name);
         let (r, g, b) = m.accent_rgb;
         let icon_color = Color::Rgb(r, g, b);
@@ -228,9 +266,6 @@ pub fn render_gspace_modal(
         };
 
         let marker = if selected { "▸ " } else { "  " };
-        let display_version = g_code_core::load_gmodule_manifest(paths, m.name)
-            .map(|man| man.tag.trim_start_matches('v').to_string())
-            .unwrap_or_else(|| m.version.to_string());
         let header_line = Line::from(vec![
             Span::styled(
                 marker,
